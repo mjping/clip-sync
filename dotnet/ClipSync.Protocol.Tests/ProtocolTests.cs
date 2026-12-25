@@ -1,0 +1,185 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using ClipSync.Protocol.Crypto;
+using ClipSync.Protocol.Discovery;
+using ClipSync.Protocol.Sync;
+using ClipSync.Protocol.Wire;
+using Xunit;
+
+namespace ClipSync.Protocol.Tests;
+
+public class ProtocolTests
+{
+    [Fact]
+    public void KeyDerivationAndCrypto_MatchesProtocolVectors()
+    {
+        var vectorPath = FindRepoFile(Path.Combine("spec", "protocol-vectors.json"));
+        var json = File.ReadAllText(vectorPath);
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        var syncKey = root.GetProperty("syncKey").GetString()!;
+        var keys = SyncCrypto.DeriveKeys(syncKey);
+
+        Assert.Equal(root.GetProperty("expectedGroupId").GetString(), keys.GroupId);
+        Assert.Equal(root.GetProperty("expectedAuthKeyHex").GetString(), Convert.ToHexString(keys.AuthKey).ToLowerInvariant());
+        Assert.Equal(root.GetProperty("expectedEncKeyHex").GetString(), Convert.ToHexString(keys.EncKey).ToLowerInvariant());
+
+        var auth = root.GetProperty("authVector");
+        var clientSig = SyncCrypto.ComputeClientAuthSignature(
+            keys.AuthKey,
+            auth.GetProperty("nonce").GetString()!,
+            keys.GroupId,
+            auth.GetProperty("deviceId").GetString()!,
+            auth.GetProperty("platform").GetString()!);
+        Assert.Equal(auth.GetProperty("expectedClientSig").GetString(), clientSig);
+
+        var serverSig = SyncCrypto.ComputeServerAuthSignature(
+            keys.AuthKey,
+            auth.GetProperty("nonce").GetString()!,
+            keys.GroupId,
+            auth.GetProperty("serverDeviceId").GetString()!);
+        Assert.Equal(auth.GetProperty("expectedServerSig").GetString(), serverSig);
+
+        var relaySig = SyncCrypto.ComputeRelayAuthSignature(
+            auth.GetProperty("relayToken").GetString()!,
+            auth.GetProperty("nonce").GetString()!,
+            keys.GroupId,
+            auth.GetProperty("deviceId").GetString()!,
+            auth.GetProperty("platform").GetString()!);
+        Assert.Equal(auth.GetProperty("expectedRelaySig").GetString(), relaySig);
+
+        var disc = root.GetProperty("discoveryVector");
+        var discSig = SyncCrypto.ComputeDiscoverySignature(
+            keys.AuthKey,
+            disc.GetProperty("type").GetString()!,
+            keys.GroupId,
+            disc.GetProperty("deviceId").GetString()!,
+            disc.GetProperty("wsPort").GetInt32(),
+            disc.GetProperty("ts").GetInt64());
+        Assert.Equal(disc.GetProperty("expectedSig").GetString(), discSig);
+
+        var enc = root.GetProperty("encryptTextVector");
+        var nonce = Convert.FromHexString(enc.GetProperty("nonceHex").GetString()!);
+        var payload = ClipboardPayload.CreateText(
+            enc.GetProperty("eventId").GetString()!,
+            enc.GetProperty("senderId").GetString()!,
+            enc.GetProperty("senderName").GetString()!,
+            enc.GetProperty("ts").GetInt64(),
+            enc.GetProperty("text").GetString()!);
+
+        Assert.Equal(enc.GetProperty("expectedSha256Hex").GetString(), payload.Sha256Hex);
+
+        var envelope = SyncCrypto.EncryptPayload(keys, payload, nonce);
+        Assert.Equal(
+            enc.GetProperty("expectedCiphertextAndTagHex").GetString(),
+            Convert.ToHexString(envelope.CiphertextAndTag).ToLowerInvariant());
+
+        var decrypted = SyncCrypto.DecryptEnvelope(keys, envelope);
+        Assert.Equal(payload.EventId, decrypted.EventId);
+        Assert.Equal(payload.SenderName, decrypted.SenderName);
+        Assert.Equal(payload.GetTextUtf8(), decrypted.GetTextUtf8());
+    }
+
+    [Fact]
+    public void EncryptDecrypt_WrongKeyOrTamperedCiphertext_Fails()
+    {
+        var keys1 = SyncCrypto.DeriveKeys("correct-secret-key-1234567890");
+        var keys2 = SyncCrypto.DeriveKeys("wrong-secret-key-0987654321");
+
+        var payload = ClipboardPayload.CreateText("evt-1", "dev-1", "PC", 1735100000000L, "Hello ClipSync 你好世界");
+        var envelope = SyncCrypto.EncryptPayload(keys1, payload);
+
+        Assert.ThrowsAny<CryptographicException>(() => SyncCrypto.DecryptEnvelope(keys2, envelope));
+
+        var tamperedBytes = envelope.CiphertextAndTag.ToArray();
+        tamperedBytes[0] ^= 0xFF;
+        var tampered = envelope with { CiphertextAndTag = tamperedBytes };
+        Assert.ThrowsAny<CryptographicException>(() => SyncCrypto.DecryptEnvelope(keys1, tampered));
+    }
+
+    [Fact]
+    public void BinaryChunkCodec_LargeImage_OutOfOrderAndDuplicateChunks_ReassemblesCleanly()
+    {
+        var keys = SyncCrypto.DeriveKeys(SyncCrypto.GenerateSyncKey());
+        var imageBytes = RandomNumberGenerator.GetBytes(700 * 1024); // 700 KiB -> 3 chunks
+        var payload = ClipboardPayload.CreateImage("evt-img-1", "android-1", "Pixel", 1735100001000L, ProtocolConstants.MimeImagePng, imageBytes);
+        var envelope = SyncCrypto.EncryptPayload(keys, payload);
+
+        var frames = BinaryChunkCodec.SplitIntoFrames(envelope, excludeDeviceIds: ["win-1"]);
+        Assert.Equal(3, frames.Count);
+
+        var reassembler = new ChunkReassembler();
+        // Deliver out of order + duplicate chunk 1
+        Assert.Null(reassembler.AddFrame(frames[2]));
+        Assert.Null(reassembler.AddFrame(frames[0]));
+        Assert.Null(reassembler.AddFrame(frames[0])); // duplicate ignored
+        var done = reassembler.AddFrame(frames[1]);
+
+        Assert.NotNull(done);
+        Assert.Equal(envelope.EventId, done!.Envelope.EventId);
+        var decrypted = SyncCrypto.DecryptEnvelope(keys, done.Envelope);
+        Assert.Equal(imageBytes, decrypted.Data);
+        Assert.Equal(ProtocolConstants.MimeImagePng, decrypted.Mime);
+    }
+
+    [Fact]
+    public void PairingUri_RoundTrip_PreservesFields()
+    {
+        var uri = PairingUri.Encode("myKey_123-abc", "wss://relay.example.com/ws", "tok+123", "192.168.1.10:19527");
+        Assert.True(PairingUri.TryParse(uri, out var info, out var error));
+        Assert.Null(error);
+        Assert.NotNull(info);
+        Assert.Equal("myKey_123-abc", info!.SyncKey);
+        Assert.Equal("wss://relay.example.com/ws", info.RelayUrl);
+        Assert.Equal("tok+123", info.RelayToken);
+        Assert.Equal("192.168.1.10:19527", info.LanEndpoint);
+    }
+
+    [Fact]
+    public void LanDiscoveryPacket_SignVerifyAndReplayCheck()
+    {
+        var keys = SyncCrypto.DeriveKeys("lan-discovery-test-key");
+        var otherKeys = SyncCrypto.DeriveKeys("other-group-key");
+        var now = 1735100000000L;
+
+        var bytes = LanDiscoveryPacket.EncodeSigned(keys, LanDiscoveryPacket.TypeAnnounce, "win-1", "WorkPC", "windows", 19527, now);
+
+        Assert.True(LanDiscoveryPacket.TryDecodeAndVerify(bytes, keys, out var pkt, now + 5000));
+        Assert.Equal("WorkPC", pkt!.DeviceName);
+        Assert.False(LanDiscoveryPacket.TryDecodeAndVerify(bytes, otherKeys, out _, now + 5000));
+        Assert.False(LanDiscoveryPacket.TryDecodeAndVerify(bytes, keys, out _, now + 600_000)); // replay expired
+    }
+
+    [Fact]
+    public void LoopGuardAndDeduplicationCache_PreventEchoes()
+    {
+        var dedup = new DeduplicationCache(16);
+        Assert.True(dedup.TryMarkSeen("e1"));
+        Assert.False(dedup.TryMarkSeen("e1"));
+        Assert.True(dedup.HasSeen("e1"));
+
+        var guard = new LoopGuard(windowMs: 5_000);
+        var t0 = DateTimeOffset.UtcNow;
+        guard.RecordRemoteApply("e1", "abc123", t0);
+
+        Assert.True(guard.ShouldSuppress("e1", null, t0.AddSeconds(1)));
+        Assert.True(guard.ShouldSuppress(null, "abc123", t0.AddSeconds(2)));
+        Assert.False(guard.ShouldSuppress("e2", "other", t0.AddSeconds(2)));
+        Assert.False(guard.ShouldSuppress("e1", "abc123", t0.AddSeconds(10))); // expired
+    }
+
+    private static string FindRepoFile(string relativePath)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, relativePath);
+            if (File.Exists(candidate))
+                return candidate;
+            dir = dir.Parent;
+        }
+        throw new FileNotFoundException($"Could not find {relativePath} above {AppContext.BaseDirectory}");
+    }
+}

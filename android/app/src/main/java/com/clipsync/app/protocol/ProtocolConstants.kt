@@ -1,0 +1,38 @@
+package com.clipsync.app.protocol
+
+object ProtocolConstants {
+    const val PROTOCOL_VERSION = 1
+    const val PLAINTEXT_FORMAT_VERSION: Byte = 1
+    const val BINARY_FRAME_TYPE_CLIP_CHUNK: Byte = 0x01
+
+    const val DEFAULT_LAN_WS_PORT = 19527
+    const val DEFAULT_LAN_UDP_PORT = 19528
+
+    const val MAX_TEXT_BYTES = 2 * 1024 * 1024
+    const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
+    const val MAX_ENCRYPTED_BLOB_BYTES = 10 * 1024 * 1024 + 64 * 1024
+    const val CHUNK_SIZE_BYTES = 256 * 1024
+    const val MAX_WS_FRAME_BYTES = 512 * 1024
+
+    const val HEARTBEAT_INTERVAL_MS = 25_000L
+    const val PONG_TIMEOUT_MS = 10_000L
+    const val READ_IDLE_TIMEOUT_MS = 60_000L
+    const val CONNECT_TIMEOUT_MS = 8_000L
+    const val LAN_ACK_FALLBACK_TEXT_TIMEOUT_MS = 2_000L
+    const val LAN_ACK_FALLBACK_IMAGE_TIMEOUT_MS = 8_000L
+    const val DISCOVERY_REPLAY_WINDOW_MS = 300_000L
+    const val REASSEMBLY_TIMEOUT_MS = 30_000L
+
+    const val KIND_TEXT = "text"
+    const val KIND_IMAGE = "image"
+
+    const val PLATFORM_WINDOWS = "windows"
+    const val PLATFORM_ANDROID = "android"
+
+    const val MIME_TEXT_PLAIN = "text/plain;charset=utf-8"
+    const val MIME_IMAGE_PNG = "image/png"
+    const val MIME_IMAGE_JPEG = "image/jpeg"
+    const val MIME_IMAGE_WEBP = "image/webp"
+
+    fun isSupportedKind(kind: String?): Boolean = kind == KIND_TEXT || kind == KIND_IMAGE
+}

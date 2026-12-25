@@ -1,0 +1,18 @@
+[Unit]
+Description=ClipSync Lightweight WebSocket Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/clipsync-relay
+ExecStart=/opt/clipsync-relay/ClipSync.Relay
+Environment=CLIPSYNC_BIND_URL=http://127.0.0.1:8787
+Environment=CLIPSYNC_ACCESS_TOKEN=
+Environment=CLIPSYNC_ALLOWED_GROUPS=
+Restart=always
+RestartSec=3
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

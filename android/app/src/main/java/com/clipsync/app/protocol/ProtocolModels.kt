@@ -1,0 +1,156 @@
+package com.clipsync.app.protocol
+
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.util.Base64
+
+@OptIn(ExperimentalSerializationApi::class)
+object ProtocolJson {
+    val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    fun peekType(raw: String): String? {
+        return try {
+            val obj = json.parseToJsonElement(raw) as? JsonObject ?: return null
+            obj["t"]?.jsonPrimitive?.content
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    inline fun <reified T> encode(value: T): String = json.encodeToString(value)
+    inline fun <reified T> decode(raw: String): T = json.decodeFromString(raw)
+}
+
+@Serializable
+data class PeerInfo(
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String
+)
+
+@Serializable
+data class LatestItemMeta(
+    val eventId: String,
+    val senderId: String,
+    val ts: Long,
+    val kind: String,
+    val totalSize: Int,
+    val nonce: String
+)
+
+@Serializable
+data class ChallengeMessage(
+    val t: String = "challenge",
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val nonce: String,
+    val serverTime: Long,
+    val serverDeviceId: String? = null,
+    val requireRelayAuth: Boolean = false
+)
+
+@Serializable
+data class AuthMessage(
+    val t: String = "auth",
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val groupId: String,
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String,
+    val latestEventId: String? = null,
+    val latestTs: Long = 0,
+    val sig: String,
+    val relaySig: String? = null
+)
+
+@Serializable
+data class AuthOkMessage(
+    val t: String = "auth_ok",
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val sessionId: String,
+    val serverDeviceId: String? = null,
+    val serverSig: String? = null,
+    val peers: List<PeerInfo> = emptyList(),
+    val latestMeta: LatestItemMeta? = null
+)
+
+@Serializable
+data class AuthErrorMessage(
+    val t: String = "auth_err",
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val code: String,
+    val message: String
+)
+
+@Serializable
+data class PeersMessage(
+    val t: String = "peers",
+    val peers: List<PeerInfo> = emptyList()
+)
+
+@Serializable
+data class PingMessage(
+    val t: String = "ping",
+    val seq: Long,
+    val ts: Long
+)
+
+@Serializable
+data class PongMessage(
+    val t: String = "pong",
+    val seq: Long,
+    val ts: Long
+)
+
+@Serializable
+data class AckMessage(
+    val t: String = "ack",
+    val eventId: String,
+    val receiverId: String,
+    val ts: Long
+)
+
+@Serializable
+data class PullLatestMessage(
+    val t: String = "pull_latest",
+    val eventId: String
+)
+
+@Serializable
+data class ChunkHeader(
+    val eventId: String,
+    val senderId: String,
+    val ts: Long,
+    val kind: String,
+    val totalSize: Int,
+    val chunkIndex: Int,
+    val totalChunks: Int,
+    val nonce: String,
+    val excludeDeviceIds: List<String>? = null,
+    val isBackfill: Boolean = false
+)
+
+data class EncryptedBlobEnvelope(
+    val eventId: String,
+    val senderId: String,
+    val ts: Long,
+    val kind: String,
+    val nonce: ByteArray,
+    val ciphertextAndTag: ByteArray
+) {
+    fun toLatestMeta(): LatestItemMeta = LatestItemMeta(
+        eventId = eventId,
+        senderId = senderId,
+        ts = ts,
+        kind = kind,
+        totalSize = ciphertextAndTag.size,
+        nonce = Base64.getEncoder().encodeToString(nonce)
+    )
+}

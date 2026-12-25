@@ -1,0 +1,28 @@
+namespace ClipSync.Relay;
+
+public sealed class RelayOptions
+{
+    public string? AccessToken { get; set; }
+    public string? AllowedGroups { get; set; }
+    public int MaxGroups { get; set; } = 1000;
+    public long MaxCacheTotalBytes { get; set; } = 128L * 1024 * 1024;
+    public int LatestCacheTtlMinutes { get; set; } = 24 * 60;
+    public int ReadIdleTimeoutMs { get; set; } = 60_000;
+    public int AuthTimeoutMs { get; set; } = 10_000;
+
+    public HashSet<string> GetAllowedGroupSet()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(AllowedGroups)) return set;
+
+        foreach (var part in AllowedGroups.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (part.Length > 0)
+                set.Add(part);
+        }
+
+        return set;
+    }
+
+    public bool RequiresAccessToken => !string.IsNullOrWhiteSpace(AccessToken);
+}

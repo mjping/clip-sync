@@ -1,0 +1,375 @@
+using System.Collections.Concurrent;
+using ClipSync.Protocol.Transport;
+using ClipSync.Protocol.Wire;
+
+namespace ClipSync.Relay.Hub;
+
+public sealed class RelayPeerSession : IAsyncDisposable
+{
+    public string SessionId { get; } = Guid.NewGuid().ToString("N")[..12];
+    public string GroupId { get; }
+    public string DeviceId { get; }
+    public string DeviceName { get; }
+    public string Platform { get; }
+    public WebSocketConnection Connection { get; }
+    public ChunkReassembler Reassembler { get; } = new();
+    public ConcurrentDictionary<string, HashSet<string>> EventExcludes { get; } = new(StringComparer.Ordinal);
+
+    public RelayPeerSession(string groupId, string deviceId, string deviceName, string platform, WebSocketConnection connection)
+    {
+        GroupId = groupId;
+        DeviceId = deviceId;
+        DeviceName = deviceName;
+        Platform = platform;
+        Connection = connection;
+    }
+
+    public PeerInfo ToPeerInfo() => new(DeviceId, DeviceName, Platform);
+
+    public ValueTask DisposeAsync() => Connection.DisposeAsync();
+}
+
+public sealed record CachedLatestEntry(EncryptedBlobEnvelope Envelope, DateTimeOffset StoredAtUtc)
+{
+    public int SizeBytes => Envelope.CiphertextAndTag.Length;
+}
+
+public sealed class GroupRoom
+{
+    public string GroupId { get; }
+    public Lock Gate { get; } = new();
+    public Dictionary<string, RelayPeerSession> Peers { get; } = new(StringComparer.Ordinal);
+    public CachedLatestEntry? Latest { get; set; }
+    public DateTimeOffset LastActivityUtc { get; set; } = DateTimeOffset.UtcNow;
+
+    public GroupRoom(string groupId)
+    {
+        GroupId = groupId;
+    }
+}
+
+public sealed class GroupRoomManager
+{
+    private readonly Lock _globalGate = new();
+    private readonly Dictionary<string, GroupRoom> _rooms = new(StringComparer.OrdinalIgnoreCase);
+    private readonly RelayOptions _options;
+    private readonly ILogger<GroupRoomManager> _logger;
+    private long _totalCachedBytes;
+
+    public GroupRoomManager(RelayOptions options, ILogger<GroupRoomManager> logger)
+    {
+        _options = options;
+        _logger = logger;
+    }
+
+    public (int ActiveGroups, int ActivePeers, long CachedBytes) GetStats()
+    {
+        lock (_globalGate)
+        {
+            var peerCount = 0;
+            foreach (var room in _rooms.Values)
+            {
+                lock (room.Gate)
+                {
+                    peerCount += room.Peers.Count;
+                }
+            }
+            return (_rooms.Count, peerCount, _totalCachedBytes);
+        }
+    }
+
+    public async Task<(GroupRoom Room, List<PeerInfo> OtherPeers, LatestItemMeta? LatestMeta)> JoinAsync(
+        RelayPeerSession session,
+        CancellationToken ct)
+    {
+        GroupRoom room;
+        RelayPeerSession? replaced = null;
+        List<PeerInfo> otherPeers;
+        LatestItemMeta? latestMeta;
+
+        lock (_globalGate)
+        {
+            if (!_rooms.TryGetValue(session.GroupId, out room!))
+            {
+                if (_rooms.Count >= _options.MaxGroups)
+                    EvictIdleRoomLocked();
+
+                room = new GroupRoom(session.GroupId);
+                _rooms[session.GroupId] = room;
+            }
+        }
+
+        lock (room.Gate)
+        {
+            room.LastActivityUtc = DateTimeOffset.UtcNow;
+            if (room.Peers.TryGetValue(session.DeviceId, out var existing))
+                replaced = existing;
+
+            room.Peers[session.DeviceId] = session;
+            otherPeers = room.Peers.Values
+                .Where(p => !string.Equals(p.DeviceId, session.DeviceId, StringComparison.Ordinal))
+                .Select(p => p.ToPeerInfo())
+                .ToList();
+
+            latestMeta = GetValidLatestLocked(room)?.Envelope.ToLatestMeta();
+        }
+
+        if (replaced is not null)
+        {
+            _logger.LogInformation("Replacing stale session {OldSession} for device {DeviceId} in group {GroupId}",
+                replaced.SessionId, session.DeviceId, session.GroupId[..8]);
+            await replaced.Connection.TryCloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "replaced_by_new_session").ConfigureAwait(false);
+        }
+
+        await BroadcastPeersAsync(room, excludeDeviceId: session.DeviceId, ct).ConfigureAwait(false);
+        return (room, otherPeers, latestMeta);
+    }
+
+    public async Task LeaveAsync(GroupRoom room, RelayPeerSession session)
+    {
+        var removed = false;
+        lock (room.Gate)
+        {
+            if (room.Peers.TryGetValue(session.DeviceId, out var current) && ReferenceEquals(current, session))
+            {
+                room.Peers.Remove(session.DeviceId);
+                room.LastActivityUtc = DateTimeOffset.UtcNow;
+                removed = true;
+            }
+        }
+
+        if (removed)
+        {
+            await BroadcastPeersAsync(room, excludeDeviceId: null, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    public async Task HandleIncomingChunkAsync(
+        GroupRoom room,
+        RelayPeerSession sender,
+        byte[] rawFrame,
+        DecodedChunkFrame decoded,
+        CancellationToken ct)
+    {
+        var header = decoded.Header;
+        if (header.ChunkIndex == 0)
+        {
+            if (header.ExcludeDeviceIds is { Count: > 0 })
+                sender.EventExcludes[header.EventId] = new HashSet<string>(header.ExcludeDeviceIds, StringComparer.Ordinal);
+            else
+                sender.EventExcludes.TryRemove(header.EventId, out _);
+        }
+
+        sender.EventExcludes.TryGetValue(header.EventId, out var excludes);
+
+        List<RelayPeerSession> targets;
+        lock (room.Gate)
+        {
+            room.LastActivityUtc = DateTimeOffset.UtcNow;
+            targets = room.Peers.Values
+                .Where(p => !string.Equals(p.DeviceId, sender.DeviceId, StringComparison.Ordinal) &&
+                            (excludes is null || !excludes.Contains(p.DeviceId)))
+                .ToList();
+        }
+
+        foreach (var target in targets)
+        {
+            try
+            {
+                if (target.Connection.IsOpen)
+                    await target.Connection.SendBinaryAsync(rawFrame, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed forwarding chunk {EventId}#{Idx} to {Target}",
+                    header.EventId, header.ChunkIndex, target.DeviceId);
+            }
+        }
+
+        var reassembled = sender.Reassembler.AddChunk(decoded);
+        if (reassembled is not null)
+        {
+            sender.EventExcludes.TryRemove(header.EventId, out _);
+            if (!header.IsBackfill)
+                StoreLatest(room, reassembled.Envelope);
+        }
+    }
+
+    public async Task ForwardAckAsync(GroupRoom room, RelayPeerSession from, AckMessage ack, CancellationToken ct)
+    {
+        List<RelayPeerSession> targets;
+        lock (room.Gate)
+        {
+            targets = room.Peers.Values
+                .Where(p => !string.Equals(p.DeviceId, from.DeviceId, StringComparison.Ordinal))
+                .ToList();
+        }
+
+        foreach (var target in targets)
+        {
+            try
+            {
+                if (target.Connection.IsOpen)
+                    await target.Connection.SendControlAsync(ack, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Target disconnect will be handled by its own receive loop.
+            }
+        }
+    }
+
+    public async Task HandlePullLatestAsync(GroupRoom room, RelayPeerSession requester, string requestedEventId, CancellationToken ct)
+    {
+        EncryptedBlobEnvelope? envelope;
+        lock (room.Gate)
+        {
+            var latest = GetValidLatestLocked(room);
+            if (latest is null)
+                return;
+
+            if (!string.Equals(requestedEventId, "*", StringComparison.Ordinal) &&
+                !string.Equals(latest.Envelope.EventId, requestedEventId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            envelope = latest.Envelope;
+        }
+
+        var frames = BinaryChunkCodec.SplitIntoFrames(envelope, isBackfill: true);
+        foreach (var frame in frames)
+        {
+            if (!requester.Connection.IsOpen) break;
+            await requester.Connection.SendBinaryAsync(frame, ct).ConfigureAwait(false);
+        }
+    }
+
+    private void StoreLatest(GroupRoom room, EncryptedBlobEnvelope envelope)
+    {
+        lock (_globalGate)
+        {
+            lock (room.Gate)
+            {
+                if (room.Latest is not null && envelope.Ts < room.Latest.Envelope.Ts)
+                    return;
+
+                var oldSize = room.Latest?.SizeBytes ?? 0;
+                var newEntry = new CachedLatestEntry(envelope, DateTimeOffset.UtcNow);
+                room.Latest = newEntry;
+                room.LastActivityUtc = newEntry.StoredAtUtc;
+                _totalCachedBytes = Math.Max(0, _totalCachedBytes - oldSize + newEntry.SizeBytes);
+            }
+
+            while (_totalCachedBytes > _options.MaxCacheTotalBytes)
+            {
+                if (!EvictOldestCacheEntryLocked(room.GroupId))
+                    break;
+            }
+        }
+    }
+
+    private CachedLatestEntry? GetValidLatestLocked(GroupRoom room)
+    {
+        if (room.Latest is null) return null;
+        var ttl = TimeSpan.FromMinutes(Math.Max(1, _options.LatestCacheTtlMinutes));
+        if (DateTimeOffset.UtcNow - room.Latest.StoredAtUtc > ttl)
+        {
+            var expiredSize = room.Latest.SizeBytes;
+            room.Latest = null;
+            Interlocked.Add(ref _totalCachedBytes, -expiredSize);
+            return null;
+        }
+        return room.Latest;
+    }
+
+    private bool EvictOldestCacheEntryLocked(string protectedGroupId)
+    {
+        GroupRoom? victim = null;
+        DateTimeOffset oldest = DateTimeOffset.MaxValue;
+
+        foreach (var candidate in _rooms.Values)
+        {
+            if (string.Equals(candidate.GroupId, protectedGroupId, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            lock (candidate.Gate)
+            {
+                if (candidate.Latest is not null && candidate.Latest.StoredAtUtc < oldest)
+                {
+                    oldest = candidate.Latest.StoredAtUtc;
+                    victim = candidate;
+                }
+            }
+        }
+
+        if (victim is null) return false;
+        lock (victim.Gate)
+        {
+            if (victim.Latest is not null)
+            {
+                _totalCachedBytes = Math.Max(0, _totalCachedBytes - victim.Latest.SizeBytes);
+                victim.Latest = null;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void EvictIdleRoomLocked()
+    {
+        string? victimKey = null;
+        DateTimeOffset oldest = DateTimeOffset.MaxValue;
+
+        foreach (var kv in _rooms)
+        {
+            lock (kv.Value.Gate)
+            {
+                if (kv.Value.Peers.Count == 0 && kv.Value.LastActivityUtc < oldest)
+                {
+                    oldest = kv.Value.LastActivityUtc;
+                    victimKey = kv.Key;
+                }
+            }
+        }
+
+        if (victimKey is not null && _rooms.Remove(victimKey, out var removed))
+        {
+            lock (removed.Gate)
+            {
+                if (removed.Latest is not null)
+                    _totalCachedBytes = Math.Max(0, _totalCachedBytes - removed.Latest.SizeBytes);
+            }
+        }
+    }
+
+    private async Task BroadcastPeersAsync(GroupRoom room, string? excludeDeviceId, CancellationToken ct)
+    {
+        List<RelayPeerSession> snapshot;
+        lock (room.Gate)
+        {
+            snapshot = room.Peers.Values.ToList();
+        }
+
+        foreach (var recipient in snapshot)
+        {
+            if (excludeDeviceId is not null && string.Equals(recipient.DeviceId, excludeDeviceId, StringComparison.Ordinal))
+                continue;
+
+            var others = snapshot
+                .Where(p => !string.Equals(p.DeviceId, recipient.DeviceId, StringComparison.Ordinal))
+                .Select(p => p.ToPeerInfo())
+                .ToList();
+
+            try
+            {
+                if (recipient.Connection.IsOpen)
+                    await recipient.Connection.SendControlAsync(PeersMessage.Create(others), ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Handled by recipient loop.
+            }
+        }
+    }
+}

@@ -1,0 +1,15 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS build
+WORKDIR /src
+COPY dotnet/Directory.Build.props dotnet/
+COPY dotnet/ClipSync.Protocol/ dotnet/ClipSync.Protocol/
+COPY dotnet/ClipSync.Relay/ dotnet/ClipSync.Relay/
+RUN dotnet publish dotnet/ClipSync.Relay/ClipSync.Relay.csproj -c Release -o /app/publish --no-self-contained
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine
+WORKDIR /app
+COPY --from=build /app/publish ./
+ENV ASPNETCORE_URLS=http://0.0.0.0:8787
+ENV CLIPSYNC_ACCESS_TOKEN=""
+ENV CLIPSYNC_ALLOWED_GROUPS=""
+EXPOSE 8787
+ENTRYPOINT ["dotnet", "ClipSync.Relay.dll"]

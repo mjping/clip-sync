@@ -1,0 +1,321 @@
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using ClipSync.Protocol.Crypto;
+using ClipSync.Protocol.Transport;
+using ClipSync.Protocol.Wire;
+
+namespace ClipSync.Windows.Network;
+
+public sealed class LanPeerConnection
+{
+    public string DeviceId { get; }
+    public string DeviceName { get; }
+    public string Platform { get; }
+    public WebSocketConnection Connection { get; }
+    public ChunkReassembler Reassembler { get; } = new();
+
+    public LanPeerConnection(string deviceId, string deviceName, string platform, WebSocketConnection connection)
+    {
+        DeviceId = deviceId;
+        DeviceName = deviceName;
+        Platform = platform;
+        Connection = connection;
+    }
+
+    public PeerInfo ToPeerInfo() => new(DeviceId, DeviceName, Platform);
+}
+
+/// <summary>
+/// Lightweight RFC 6455 WebSocket server over TcpListener (no Admin / netsh urlacl required on Windows).
+/// </summary>
+public sealed class LanWsServer : IAsyncDisposable
+{
+    private const string WsMagicGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    private readonly int _port;
+    private readonly string _localDeviceId;
+    private readonly string _localDeviceName;
+    private readonly DerivedKeys _keys;
+    private readonly Func<EncryptedBlobEnvelope?> _getLatestEnvelope;
+    private readonly ConcurrentDictionary<string, LanPeerConnection> _peers = new(StringComparer.Ordinal);
+
+    private TcpListener? _listener;
+    private CancellationTokenSource? _cts;
+    private Task? _acceptLoop;
+
+    public event Action? PeersChanged;
+    public event Action<EncryptedBlobEnvelope, string, Func<AckMessage, CancellationToken, Task>>? EnvelopeReceived;
+    public event Action<AckMessage>? AckReceived;
+
+    public LanWsServer(
+        int port,
+        string localDeviceId,
+        string localDeviceName,
+        DerivedKeys keys,
+        Func<EncryptedBlobEnvelope?> getLatestEnvelope)
+    {
+        _port = port;
+        _localDeviceId = localDeviceId;
+        _localDeviceName = localDeviceName;
+        _keys = keys;
+        _getLatestEnvelope = getLatestEnvelope;
+    }
+
+    public IReadOnlyList<LanPeerConnection> GetConnectedPeers() =>
+        _peers.Values.Where(p => p.Connection.IsOpen).ToList();
+
+    public void Start()
+    {
+        _cts = new CancellationTokenSource();
+        _listener = new TcpListener(IPAddress.Any, _port);
+        _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        _listener.Start();
+        _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && _listener is not null)
+        {
+            TcpClient? tcp = null;
+            try
+            {
+                tcp = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                tcp.NoDelay = true;
+                _ = Task.Run(() => HandleClientAsync(tcp, ct), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                tcp?.Dispose();
+                break;
+            }
+            catch
+            {
+                tcp?.Dispose();
+                await Task.Delay(200, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient tcp, CancellationToken ct)
+    {
+        LanPeerConnection? peer = null;
+        try
+        {
+            using (tcp)
+            await using (var stream = tcp.GetStream())
+            {
+                using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                handshakeCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+                var wsKey = await ReadWebSocketUpgradeKeyAsync(stream, handshakeCts.Token).ConfigureAwait(false);
+                if (wsKey is null)
+                {
+                    var badResp = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"u8.ToArray();
+                    await stream.WriteAsync(badResp, handshakeCts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                var acceptKey = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(wsKey + WsMagicGuid)));
+                var upgradeResp =
+                    "HTTP/1.1 101 Switching Protocols\r\n" +
+                    "Upgrade: websocket\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    $"Sec-WebSocket-Accept: {acceptKey}\r\n\r\n";
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(upgradeResp), handshakeCts.Token).ConfigureAwait(false);
+
+                using var ws = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions
+                {
+                    IsServer = true,
+                    KeepAliveInterval = TimeSpan.FromSeconds(25)
+                });
+                await using var conn = new WebSocketConnection(ws);
+
+                var nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+                await conn.SendControlAsync(
+                    ChallengeMessage.Create(nonce, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), _localDeviceId),
+                    ct).ConfigureAwait(false);
+
+                var authRaw = await conn.ReceiveMessageAsync(10_000, ct).ConfigureAwait(false);
+                if (authRaw is null || authRaw.Value.MessageType != WebSocketMessageType.Text)
+                    return;
+
+                var authJson = authRaw.Value.AsUtf8Text();
+                if (ControlMessageParser.PeekType(authJson) != "auth")
+                    return;
+
+                var auth = ControlMessageParser.Deserialize<AuthMessage>(authJson);
+                if (auth.V != ProtocolConstants.ProtocolVersion ||
+                    !string.Equals(auth.GroupId, _keys.GroupId, StringComparison.OrdinalIgnoreCase) ||
+                    string.IsNullOrWhiteSpace(auth.DeviceId))
+                {
+                    await conn.SendControlAsync(AuthErrorMessage.Create("INVALID_AUTH", "Group mismatch."), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                var expectedSig = SyncCrypto.ComputeClientAuthSignature(_keys.AuthKey, nonce, _keys.GroupId, auth.DeviceId.Trim(), auth.Platform.Trim().ToLowerInvariant());
+                if (!SyncCrypto.VerifyHexSignature(expectedSig, auth.Sig))
+                {
+                    await conn.SendControlAsync(AuthErrorMessage.Create("INVALID_AUTH", "Invalid LAN signature."), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                peer = new LanPeerConnection(
+                    auth.DeviceId.Trim(),
+                    string.IsNullOrWhiteSpace(auth.DeviceName) ? auth.DeviceId : auth.DeviceName.Trim(),
+                    auth.Platform.Trim().ToLowerInvariant(),
+                    conn);
+
+                if (_peers.TryGetValue(peer.DeviceId, out var oldPeer))
+                    await oldPeer.Connection.TryCloseAsync(WebSocketCloseStatus.NormalClosure, "replaced").ConfigureAwait(false);
+
+                _peers[peer.DeviceId] = peer;
+                PeersChanged?.Invoke();
+
+                var serverSig = SyncCrypto.ComputeServerAuthSignature(_keys.AuthKey, nonce, _keys.GroupId, _localDeviceId);
+                var latestMeta = _getLatestEnvelope()?.ToLatestMeta();
+                var selfPeer = new List<PeerInfo> { new(_localDeviceId, _localDeviceName, ProtocolConstants.PlatformWindows) };
+
+                await conn.SendControlAsync(
+                    AuthOkMessage.Create(Guid.NewGuid().ToString("N")[..12], selfPeer, latestMeta, _localDeviceId, serverSig),
+                    ct).ConfigureAwait(false);
+
+                while (conn.IsOpen && !ct.IsCancellationRequested)
+                {
+                    var incoming = await conn.ReceiveMessageAsync(ProtocolConstants.ReadIdleTimeoutMs, ct).ConfigureAwait(false);
+                    if (incoming is null) break;
+
+                    if (incoming.Value.MessageType == WebSocketMessageType.Text)
+                    {
+                        var json = incoming.Value.AsUtf8Text();
+                        switch (ControlMessageParser.PeekType(json))
+                        {
+                            case "ping":
+                            {
+                                var ping = ControlMessageParser.Deserialize<PingMessage>(json);
+                                await conn.SendControlAsync(PongMessage.Create(ping.Seq, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), ct).ConfigureAwait(false);
+                                break;
+                            }
+                            case "ack":
+                            {
+                                var ack = ControlMessageParser.Deserialize<AckMessage>(json);
+                                AckReceived?.Invoke(ack);
+                                break;
+                            }
+                            case "pull_latest":
+                            {
+                                var pull = ControlMessageParser.Deserialize<PullLatestMessage>(json);
+                                var latest = _getLatestEnvelope();
+                                if (latest is not null &&
+                                    (pull.EventId == "*" || string.Equals(latest.EventId, pull.EventId, StringComparison.Ordinal)))
+                                {
+                                    foreach (var frame in BinaryChunkCodec.SplitIntoFrames(latest, isBackfill: true))
+                                        await conn.SendBinaryAsync(frame, ct).ConfigureAwait(false);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    else if (incoming.Value.MessageType == WebSocketMessageType.Binary)
+                    {
+                        var completed = peer.Reassembler.AddFrame(incoming.Value.Payload);
+                        if (completed is not null)
+                        {
+                            EnvelopeReceived?.Invoke(
+                                completed.Envelope,
+                                peer.DeviceId,
+                                (ackMsg, token) => conn.SendControlAsync(ackMsg, token));
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Peer disconnected or invalid handshake.
+        }
+        finally
+        {
+            if (peer is not null && _peers.TryGetValue(peer.DeviceId, out var current) && ReferenceEquals(current, peer))
+            {
+                _peers.TryRemove(peer.DeviceId, out _);
+                PeersChanged?.Invoke();
+            }
+        }
+    }
+
+    private static async Task<string?> ReadWebSocketUpgradeKeyAsync(NetworkStream stream, CancellationToken ct)
+    {
+        var buffer = new byte[8192];
+        var total = 0;
+        var headerEnd = -1;
+
+        while (total < buffer.Length)
+        {
+            var n = await stream.ReadAsync(buffer.AsMemory(total, buffer.Length - total), ct).ConfigureAwait(false);
+            if (n <= 0) return null;
+            total += n;
+
+            for (var i = Math.Max(0, total - n - 3); i <= total - 4; i++)
+            {
+                if (buffer[i] == '\r' && buffer[i + 1] == '\n' && buffer[i + 2] == '\r' && buffer[i + 3] == '\n')
+                {
+                    headerEnd = i + 4;
+                    break;
+                }
+            }
+
+            if (headerEnd > 0) break;
+        }
+
+        if (headerEnd <= 0) return null;
+
+        var headerText = Encoding.ASCII.GetString(buffer, 0, headerEnd);
+        var lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0 || !lines[0].StartsWith("GET ", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        string? wsKey = null;
+        var isUpgrade = false;
+        foreach (var line in lines.Skip(1))
+        {
+            var colon = line.IndexOf(':');
+            if (colon <= 0) continue;
+            var name = line[..colon].Trim();
+            var value = line[(colon + 1)..].Trim();
+
+            if (name.Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
+                wsKey = value;
+            else if (name.Equals("Upgrade", StringComparison.OrdinalIgnoreCase) &&
+                     value.Contains("websocket", StringComparison.OrdinalIgnoreCase))
+                isUpgrade = true;
+        }
+
+        return isUpgrade && !string.IsNullOrWhiteSpace(wsKey) ? wsKey : null;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_cts is not null)
+        {
+            await _cts.CancelAsync().ConfigureAwait(false);
+            _cts.Dispose();
+        }
+
+        try { _listener?.Stop(); } catch { }
+
+        foreach (var peer in _peers.Values)
+            await peer.Connection.DisposeAsync().ConfigureAwait(false);
+        _peers.Clear();
+
+        if (_acceptLoop is not null)
+        {
+            try { await _acceptLoop.ConfigureAwait(false); } catch { }
+        }
+    }
+}

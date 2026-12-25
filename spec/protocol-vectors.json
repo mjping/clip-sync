@@ -1,0 +1,33 @@
+{
+  "syncKey": "ClipSync-Test-Vector-Key-2026_v1",
+  "expectedGroupId": "d1f263d7bea2e6263c80ca044557be82",
+  "expectedAuthKeyHex": "bb3f1303fa3f9b195f9f5d49430ecea63f8d848c4483246c755af95e3cb9ca20",
+  "expectedEncKeyHex": "5b075e1b026db4092e5a73bc3621a4acfcddc009be5448221e4038ce199fd78f",
+  "authVector": {
+    "nonce": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+    "deviceId": "android-test-01",
+    "platform": "android",
+    "serverDeviceId": "win-test-01",
+    "relayToken": "my-relay-secret-token",
+    "expectedClientSig": "fd0c860413d9735c8e67308f0b1a814ab3db171e4ceb161b6fb8250a72081f9d",
+    "expectedServerSig": "c8f6b660d21a3c98d8d2605a0195529cc231ee4b831e7d07a6ec89480449a332",
+    "expectedRelaySig": "5d510da0e9f14cf14421d32ada6d47c23ed4638dc088f9e7187c124f1d95c5d8"
+  },
+  "discoveryVector": {
+    "type": "announce",
+    "deviceId": "win-test-01",
+    "wsPort": 19527,
+    "ts": 1735100000000,
+    "expectedSig": "62d26e3ceca176a5a06eac9d261b656c6a152b31d18731f779371428b7fefc21"
+  },
+  "encryptTextVector": {
+    "eventId": "01948a12bc34-deadbeef",
+    "senderId": "win-test-01",
+    "senderName": "WorkPC",
+    "ts": 1735100001234,
+    "text": "Hello ClipSync 你好世界! 123456",
+    "nonceHex": "000102030405060708090a0b",
+    "expectedSha256Hex": "c2a8c07a9e4d81584ce9d304b732b171c77099744b15311e3b78ff8d242bb06a",
+    "expectedCiphertextAndTagHex": "701d345ba1be0bd27f78e4f8c1c390665e42d55e660957e9c590988fbf7953597864d9a5fbf0f5c56dcbf9213b129c3345f16a63d2c54e9086af7430b6a156f60d4748e8db7981a987c582a64a5a08b8df7eb112c8be70092d7782c7a4d3a7076c61bedf350671825d37671a7dd8bace91db788cd758a13dc2a3e54f009d977cd79e325dd654682cd56742ef5596dbf071b91bfadd1269692f477bd180cfeddb9c6426d7eea71564dcfc61270a64b0bf7afda235c073a6a7926ab630190d1a1cd94dce9390046a58e05b974280b2da9fe9a373d9ceea7959f25e1b3317fd1b97c0be0aa90db50d06654d4334aafaade9bd923a1f3fe77479751c3cb0925139362ae24169beac0059d25a76fb021adeb43b2d9045ada54a"
+  }
+}

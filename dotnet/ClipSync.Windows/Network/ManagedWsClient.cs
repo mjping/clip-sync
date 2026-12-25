@@ -1,0 +1,351 @@
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net.WebSockets;
+using ClipSync.Protocol.Crypto;
+using ClipSync.Protocol.Transport;
+using ClipSync.Protocol.Wire;
+
+namespace ClipSync.Windows.Network;
+
+public enum WsClientState
+{
+    Disconnected,
+    Connecting,
+    Authenticating,
+    Ready,
+    Reconnecting,
+    AuthFailed
+}
+
+public sealed class ManagedWsClient : IAsyncDisposable
+{
+    private static readonly int[] BackoffSeconds = [1, 2, 4, 8, 15, 30];
+
+    private readonly Uri _endpoint;
+    private readonly DerivedKeys _keys;
+    private readonly string _deviceId;
+    private readonly string _deviceName;
+    private readonly string? _relayToken;
+    private readonly bool _isLanDirect;
+    private readonly Func<(string? EventId, long Ts)> _getLatestLocalInfo;
+
+    private readonly CancellationTokenSource _rootCts = new();
+    private readonly ChunkReassembler _reassembler = new();
+    private readonly ConcurrentDictionary<long, TaskCompletionSource<bool>> _pendingPongs = new();
+
+    private volatile WebSocketConnection? _activeConn;
+    private volatile WsClientState _state = WsClientState.Disconnected;
+    private volatile string _lastError = string.Empty;
+    private CancellationTokenSource? _reconnectWakeCts;
+    private List<PeerInfo> _peers = [];
+    private Task? _runTask;
+    private long _pingSeq;
+
+    public WsClientState State => _state;
+    public string LastError => _lastError;
+    public IReadOnlyList<PeerInfo> Peers => _peers;
+    public bool IsReady => _state == WsClientState.Ready && _activeConn is { IsOpen: true };
+
+    public event Action<WsClientState, string>? StateChanged;
+    public event Action<IReadOnlyList<PeerInfo>>? PeersChanged;
+    public event Action<AuthOkMessage>? Authenticated;
+    public event Action<EncryptedBlobEnvelope>? EnvelopeReceived;
+    public event Action<AckMessage>? AckReceived;
+
+    public ManagedWsClient(
+        Uri endpoint,
+        DerivedKeys keys,
+        string deviceId,
+        string deviceName,
+        bool isLanDirect,
+        string? relayToken,
+        Func<(string? EventId, long Ts)> getLatestLocalInfo)
+    {
+        _endpoint = endpoint;
+        _keys = keys;
+        _deviceId = deviceId;
+        _deviceName = deviceName;
+        _isLanDirect = isLanDirect;
+        _relayToken = relayToken;
+        _getLatestLocalInfo = getLatestLocalInfo;
+    }
+
+    public void Start()
+    {
+        _runTask ??= Task.Run(() => RunLoopAsync(_rootCts.Token));
+    }
+
+    public void TriggerImmediateReconnect()
+    {
+        var wake = Interlocked.Exchange(ref _reconnectWakeCts, null);
+        try { wake?.Cancel(); } catch { }
+        try { wake?.Dispose(); } catch { }
+    }
+
+    public async Task<bool> SendEnvelopeAsync(
+        EncryptedBlobEnvelope envelope,
+        IReadOnlyList<string>? excludeDeviceIds,
+        bool isBackfill,
+        CancellationToken ct)
+    {
+        var conn = _activeConn;
+        if (conn is null || !conn.IsOpen || _state != WsClientState.Ready)
+            return false;
+
+        try
+        {
+            var frames = BinaryChunkCodec.SplitIntoFrames(envelope, excludeDeviceIds, isBackfill);
+            foreach (var frame in frames)
+                await conn.SendBinaryAsync(frame, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task SendControlAsync<T>(T message, CancellationToken ct)
+    {
+        var conn = _activeConn;
+        if (conn is not null && conn.IsOpen)
+            await conn.SendControlAsync(message, ct).ConfigureAwait(false);
+    }
+
+    private async Task RunLoopAsync(CancellationToken ct)
+    {
+        var attempt = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            if (_state == WsClientState.AuthFailed)
+            {
+                await WaitReconnectSignalAsync(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+                attempt = 0;
+                continue;
+            }
+
+            SetState(WsClientState.Connecting, string.Empty);
+
+            using var ws = new ClientWebSocket();
+            ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
+            using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+            try
+            {
+                using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    connectCts.CancelAfter(ProtocolConstants.ConnectTimeoutMs);
+                    await ws.ConnectAsync(_endpoint, connectCts.Token).ConfigureAwait(false);
+                }
+
+                await using var conn = new WebSocketConnection(ws);
+                SetState(WsClientState.Authenticating, string.Empty);
+
+                var challengeRaw = await conn.ReceiveMessageAsync(10_000, sessionCts.Token).ConfigureAwait(false);
+                if (challengeRaw is null || challengeRaw.Value.MessageType != WebSocketMessageType.Text)
+                    throw new IOException("Expected challenge frame.");
+
+                var challenge = ControlMessageParser.Deserialize<ChallengeMessage>(challengeRaw.Value.AsUtf8Text());
+                var (latestId, latestTs) = _getLatestLocalInfo();
+                var clientSig = SyncCrypto.ComputeClientAuthSignature(_keys.AuthKey, challenge.Nonce, _keys.GroupId, _deviceId, ProtocolConstants.PlatformWindows);
+                var relaySig = !_isLanDirect && !string.IsNullOrWhiteSpace(_relayToken)
+                    ? SyncCrypto.ComputeRelayAuthSignature(_relayToken, challenge.Nonce, _keys.GroupId, _deviceId, ProtocolConstants.PlatformWindows)
+                    : null;
+
+                await conn.SendControlAsync(
+                    AuthMessage.Create(_keys.GroupId, _deviceId, _deviceName, ProtocolConstants.PlatformWindows, latestId, latestTs, clientSig, relaySig),
+                    sessionCts.Token).ConfigureAwait(false);
+
+                var authRespRaw = await conn.ReceiveMessageAsync(10_000, sessionCts.Token).ConfigureAwait(false);
+                if (authRespRaw is null || authRespRaw.Value.MessageType != WebSocketMessageType.Text)
+                    throw new IOException("No auth response received.");
+
+                var authRespJson = authRespRaw.Value.AsUtf8Text();
+                var respType = ControlMessageParser.PeekType(authRespJson);
+                if (respType == "auth_err")
+                {
+                    var err = ControlMessageParser.Deserialize<AuthErrorMessage>(authRespJson);
+                    SetState(WsClientState.AuthFailed, $"{err.Code}: {err.Message}");
+                    continue;
+                }
+
+                if (respType != "auth_ok")
+                    throw new IOException($"Unexpected auth response: {respType}");
+
+                var authOk = ControlMessageParser.Deserialize<AuthOkMessage>(authRespJson);
+                if (_isLanDirect)
+                {
+                    if (string.IsNullOrWhiteSpace(authOk.ServerDeviceId) || string.IsNullOrWhiteSpace(authOk.ServerSig))
+                        throw new IOException("Missing LAN server signature.");
+
+                    var expectedSrv = SyncCrypto.ComputeServerAuthSignature(_keys.AuthKey, challenge.Nonce, _keys.GroupId, authOk.ServerDeviceId);
+                    if (!SyncCrypto.VerifyHexSignature(expectedSrv, authOk.ServerSig))
+                    {
+                        SetState(WsClientState.AuthFailed, "局域网对端密钥不匹配");
+                        continue;
+                    }
+                }
+
+                _activeConn = conn;
+                _reassembler.Clear();
+                attempt = 0;
+                _peers = authOk.Peers ?? [];
+                SetState(WsClientState.Ready, string.Empty);
+                PeersChanged?.Invoke(_peers);
+                Authenticated?.Invoke(authOk);
+
+                var heartbeatTask = Task.Run(() => HeartbeatLoopAsync(conn, sessionCts), sessionCts.Token);
+                try
+                {
+                    await ReceiveLoopAsync(conn, sessionCts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await sessionCts.CancelAsync().ConfigureAwait(false);
+                    try { await heartbeatTask.ConfigureAwait(false); } catch { }
+                    _activeConn = null;
+                    _peers = [];
+                    PeersChanged?.Invoke(_peers);
+                    ClearPendingPongs();
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                if (_state == WsClientState.AuthFailed)
+                    continue;
+
+                var delaySec = BackoffSeconds[Math.Min(attempt, BackoffSeconds.Length - 1)];
+                attempt++;
+                var jitterMs = Random.Shared.Next(50, 450);
+                SetState(WsClientState.Reconnecting, ex.Message);
+                await WaitReconnectSignalAsync(TimeSpan.FromSeconds(delaySec) + TimeSpan.FromMilliseconds(jitterMs), ct).ConfigureAwait(false);
+            }
+        }
+
+        SetState(WsClientState.Disconnected, string.Empty);
+    }
+
+    private async Task HeartbeatLoopAsync(WebSocketConnection conn, CancellationTokenSource sessionCts)
+    {
+        var ct = sessionCts.Token;
+        while (!ct.IsCancellationRequested && conn.IsOpen)
+        {
+            await Task.Delay(ProtocolConstants.HeartbeatIntervalMs, ct).ConfigureAwait(false);
+            var seq = Interlocked.Increment(ref _pingSeq);
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingPongs[seq] = tcs;
+
+            try
+            {
+                await conn.SendControlAsync(PingMessage.Create(seq, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), ct).ConfigureAwait(false);
+                using var pongTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                pongTimeout.CancelAfter(ProtocolConstants.PongTimeoutMs);
+                await tcs.Task.WaitAsync(pongTimeout.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                _pendingPongs.TryRemove(seq, out _);
+                await sessionCts.CancelAsync().ConfigureAwait(false);
+                return;
+            }
+        }
+    }
+
+    private async Task ReceiveLoopAsync(WebSocketConnection conn, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && conn.IsOpen)
+        {
+            var incoming = await conn.ReceiveMessageAsync(ProtocolConstants.ReadIdleTimeoutMs, ct).ConfigureAwait(false);
+            if (incoming is null) break;
+
+            if (incoming.Value.MessageType == WebSocketMessageType.Text)
+            {
+                var json = incoming.Value.AsUtf8Text();
+                switch (ControlMessageParser.PeekType(json))
+                {
+                    case "pong":
+                    {
+                        var pong = ControlMessageParser.Deserialize<PongMessage>(json);
+                        if (_pendingPongs.TryRemove(pong.Seq, out var tcs))
+                            tcs.TrySetResult(true);
+                        break;
+                    }
+                    case "ping":
+                    {
+                        var ping = ControlMessageParser.Deserialize<PingMessage>(json);
+                        await conn.SendControlAsync(PongMessage.Create(ping.Seq, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), ct).ConfigureAwait(false);
+                        break;
+                    }
+                    case "peers":
+                    {
+                        var peers = ControlMessageParser.Deserialize<PeersMessage>(json);
+                        _peers = peers.Peers ?? [];
+                        PeersChanged?.Invoke(_peers);
+                        break;
+                    }
+                    case "ack":
+                    {
+                        var ack = ControlMessageParser.Deserialize<AckMessage>(json);
+                        AckReceived?.Invoke(ack);
+                        break;
+                    }
+                }
+            }
+            else if (incoming.Value.MessageType == WebSocketMessageType.Binary)
+            {
+                var completed = _reassembler.AddFrame(incoming.Value.Payload);
+                if (completed is not null)
+                    EnvelopeReceived?.Invoke(completed.Envelope);
+            }
+        }
+    }
+
+    private async Task WaitReconnectSignalAsync(TimeSpan delay, CancellationToken ct)
+    {
+        var wake = new CancellationTokenSource();
+        var prev = Interlocked.Exchange(ref _reconnectWakeCts, wake);
+        prev?.Dispose();
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, wake.Token);
+        try
+        {
+            await Task.Delay(delay, linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Either woke early or stopping.
+        }
+    }
+
+    private void ClearPendingPongs()
+    {
+        foreach (var kv in _pendingPongs)
+        {
+            if (_pendingPongs.TryRemove(kv.Key, out var tcs))
+                tcs.TrySetCanceled();
+        }
+    }
+
+    private void SetState(WsClientState state, string error)
+    {
+        _state = state;
+        _lastError = error;
+        StateChanged?.Invoke(state, error);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _rootCts.CancelAsync().ConfigureAwait(false);
+        TriggerImmediateReconnect();
+        if (_runTask is not null)
+        {
+            try { await _runTask.ConfigureAwait(false); } catch { }
+        }
+        _rootCts.Dispose();
+    }
+}

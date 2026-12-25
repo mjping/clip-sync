@@ -1,0 +1,227 @@
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using ClipSync.Protocol.Crypto;
+using ClipSync.Protocol.Transport;
+using ClipSync.Protocol.Wire;
+
+namespace ClipSync.Relay.Hub;
+
+public sealed class RelayConnectionHandler
+{
+    private readonly GroupRoomManager _rooms;
+    private readonly RelayOptions _options;
+    private readonly ILogger<RelayConnectionHandler> _logger;
+
+    public RelayConnectionHandler(GroupRoomManager rooms, RelayOptions options, ILogger<RelayConnectionHandler> logger)
+    {
+        _rooms = rooms;
+        _options = options;
+        _logger = logger;
+    }
+
+    public async Task HandleAsync(HttpContext context)
+    {
+        if (!context.WebSockets.IsWebSocketRequest)
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await context.Response.WriteAsync("WebSocket upgrade required.").ConfigureAwait(false);
+            return;
+        }
+
+        using var ws = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
+        await using var conn = new WebSocketConnection(ws);
+        var ct = context.RequestAborted;
+
+        GroupRoom? joinedRoom = null;
+        RelayPeerSession? session = null;
+
+        try
+        {
+            var nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+            await conn.SendControlAsync(
+                ChallengeMessage.Create(nonce, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), requireRelayAuth: _options.RequiresAccessToken),
+                ct).ConfigureAwait(false);
+
+            var authMsgRaw = await conn.ReceiveMessageAsync(_options.AuthTimeoutMs, ct).ConfigureAwait(false);
+            if (authMsgRaw is null || authMsgRaw.Value.MessageType != WebSocketMessageType.Text)
+                return;
+
+            var authJson = authMsgRaw.Value.AsUtf8Text();
+            if (ControlMessageParser.PeekType(authJson) != "auth")
+            {
+                await SendAuthErrorAndCloseAsync(conn, "PROTOCOL_ERROR", "Expected auth frame.", ct).ConfigureAwait(false);
+                return;
+            }
+
+            var auth = ControlMessageParser.Deserialize<AuthMessage>(authJson);
+            if (!ValidateAuth(auth, nonce, out var errCode, out var errMessage))
+            {
+                await SendAuthErrorAndCloseAsync(conn, errCode, errMessage, ct).ConfigureAwait(false);
+                return;
+            }
+
+            session = new RelayPeerSession(
+                auth.GroupId.ToLowerInvariant(),
+                auth.DeviceId.Trim(),
+                string.IsNullOrWhiteSpace(auth.DeviceName) ? auth.DeviceId : auth.DeviceName.Trim(),
+                auth.Platform.Trim().ToLowerInvariant(),
+                conn);
+
+            var (room, otherPeers, latestMeta) = await _rooms.JoinAsync(session, ct).ConfigureAwait(false);
+            joinedRoom = room;
+
+            await conn.SendControlAsync(
+                AuthOkMessage.Create(session.SessionId, otherPeers, latestMeta),
+                ct).ConfigureAwait(false);
+
+            _logger.LogInformation("Peer connected: device={Device} platform={Platform} group={Group} peers={Count}",
+                session.DeviceId, session.Platform, session.GroupId[..8], otherPeers.Count + 1);
+
+            while (conn.IsOpen && !ct.IsCancellationRequested)
+            {
+                var incoming = await conn.ReceiveMessageAsync(_options.ReadIdleTimeoutMs, ct).ConfigureAwait(false);
+                if (incoming is null)
+                    break;
+
+                if (incoming.Value.MessageType == WebSocketMessageType.Text)
+                {
+                    await HandleControlFrameAsync(room, session, incoming.Value.AsUtf8Text(), ct).ConfigureAwait(false);
+                }
+                else if (incoming.Value.MessageType == WebSocketMessageType.Binary)
+                {
+                    var decoded = BinaryChunkCodec.DecodeFrame(incoming.Value.Payload);
+                    if (!string.Equals(decoded.Header.SenderId, session.DeviceId, StringComparison.Ordinal))
+                    {
+                        _logger.LogWarning("Rejected spoofed senderId {Claimed} from {Actual}", decoded.Header.SenderId, session.DeviceId);
+                        continue;
+                    }
+
+                    await _rooms.HandleIncomingChunkAsync(room, session, incoming.Value.Payload, decoded, ct).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Read idle timeout or client shutdown.
+            if (session is not null)
+                _logger.LogInformation("Peer timed out or cancelled: device={Device}", session.DeviceId);
+        }
+        catch (Exception ex) when (ex is WebSocketException or InvalidDataException)
+        {
+            if (session is not null)
+                _logger.LogInformation("Peer disconnected ({Reason}): device={Device}", ex.Message, session.DeviceId);
+        }
+        finally
+        {
+            if (joinedRoom is not null && session is not null)
+            {
+                await _rooms.LeaveAsync(joinedRoom, session).ConfigureAwait(false);
+                _logger.LogInformation("Peer left: device={Device} group={Group}", session.DeviceId, session.GroupId[..8]);
+            }
+        }
+    }
+
+    private async Task HandleControlFrameAsync(GroupRoom room, RelayPeerSession session, string json, CancellationToken ct)
+    {
+        var type = ControlMessageParser.PeekType(json);
+        switch (type)
+        {
+            case "ping":
+            {
+                var ping = ControlMessageParser.Deserialize<PingMessage>(json);
+                await session.Connection.SendControlAsync(
+                    PongMessage.Create(ping.Seq, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                    ct).ConfigureAwait(false);
+                break;
+            }
+            case "ack":
+            {
+                var ack = ControlMessageParser.Deserialize<AckMessage>(json);
+                await _rooms.ForwardAckAsync(room, session, ack, ct).ConfigureAwait(false);
+                break;
+            }
+            case "pull_latest":
+            {
+                var pull = ControlMessageParser.Deserialize<PullLatestMessage>(json);
+                await _rooms.HandlePullLatestAsync(room, session, pull.EventId, ct).ConfigureAwait(false);
+                break;
+            }
+        }
+    }
+
+    private bool ValidateAuth(AuthMessage auth, string nonce, out string errCode, out string errMsg)
+    {
+        errCode = string.Empty;
+        errMsg = string.Empty;
+
+        if (auth.V != ProtocolConstants.ProtocolVersion)
+        {
+            errCode = "UNSUPPORTED_VERSION";
+            errMsg = $"Protocol version {auth.V} is not supported.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(auth.GroupId) || auth.GroupId.Length != 32 || !IsHex(auth.GroupId))
+        {
+            errCode = "INVALID_GROUP";
+            errMsg = "GroupId must be a 32-character hex string.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(auth.DeviceId) || auth.DeviceId.Length > 64)
+        {
+            errCode = "INVALID_DEVICE";
+            errMsg = "Invalid deviceId.";
+            return false;
+        }
+
+        var allowed = _options.GetAllowedGroupSet();
+        if (allowed.Count > 0 && !allowed.Contains(auth.GroupId))
+        {
+            errCode = "GROUP_NOT_ALLOWED";
+            errMsg = "Group is not in relay allowlist.";
+            return false;
+        }
+
+        if (_options.RequiresAccessToken)
+        {
+            var expected = SyncCrypto.ComputeRelayAuthSignature(
+                _options.AccessToken!,
+                nonce,
+                auth.GroupId.ToLowerInvariant(),
+                auth.DeviceId.Trim(),
+                auth.Platform.Trim().ToLowerInvariant());
+
+            if (!SyncCrypto.VerifyHexSignature(expected, auth.RelaySig))
+            {
+                errCode = "INVALID_RELAY_TOKEN";
+                errMsg = "Invalid relay access token.";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsHex(string value)
+    {
+        foreach (var ch in value)
+        {
+            if (!Uri.IsHexDigit(ch)) return false;
+        }
+        return true;
+    }
+
+    private static async Task SendAuthErrorAndCloseAsync(WebSocketConnection conn, string code, string message, CancellationToken ct)
+    {
+        try
+        {
+            await conn.SendControlAsync(AuthErrorMessage.Create(code, message), ct).ConfigureAwait(false);
+            await conn.TryCloseAsync(WebSocketCloseStatus.PolicyViolation, code).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Ignore write errors during rejection.
+        }
+    }
+}

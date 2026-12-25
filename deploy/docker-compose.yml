@@ -1,0 +1,16 @@
+services:
+  clipsync-relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.relay
+    container_name: clipsync-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - ASPNETCORE_URLS=http://0.0.0.0:8787
+      # Optional: set an access token if you want to restrict VPS relay usage
+      - CLIPSYNC_ACCESS_TOKEN=
+      # Optional: comma-separated groupIds (shown in Windows Settings) to whitelist
+      - CLIPSYNC_ALLOWED_GROUPS=
+    mem_limit: 128m

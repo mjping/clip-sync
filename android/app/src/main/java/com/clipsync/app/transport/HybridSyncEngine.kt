@@ -1,0 +1,556 @@
+package com.clipsync.app.transport
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import com.clipsync.app.clipboard.AndroidClipboardController
+import com.clipsync.app.clipboard.LocalCapturedClip
+import com.clipsync.app.crypto.ClipboardPayload
+import com.clipsync.app.crypto.DerivedKeys
+import com.clipsync.app.crypto.SyncCrypto
+import com.clipsync.app.data.AppConfig
+import com.clipsync.app.data.AppConfigStore
+import com.clipsync.app.data.HistoryStore
+import com.clipsync.app.data.SyncHistoryItem
+import com.clipsync.app.protocol.AckMessage
+import com.clipsync.app.protocol.AuthOkMessage
+import com.clipsync.app.protocol.DeduplicationCache
+import com.clipsync.app.protocol.EncryptedBlobEnvelope
+import com.clipsync.app.protocol.EventIdGenerator
+import com.clipsync.app.protocol.ProtocolConstants
+import com.clipsync.app.protocol.ProtocolJson
+import com.clipsync.app.protocol.PullLatestMessage
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
+
+enum class StatusLevel {
+    Unconfigured,
+    LanDirect,
+    RelayOnline,
+    Connecting,
+    Paused,
+    Error
+}
+
+data class SyncStatusSnapshot(
+    val level: StatusLevel,
+    val summaryText: String,
+    val detailText: String,
+    val groupId: String
+)
+
+class HybridSyncEngine(
+    private val context: Context,
+    private val configStore: AppConfigStore,
+    private val historyStore: HistoryStore,
+    private val clipboardController: AndroidClipboardController
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lanDiscovery = LanDiscoveryClient(context)
+    private val dedup = DeduplicationCache(256)
+    private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val lanClients = ConcurrentHashMap<String, ManagedWsClient>() // key = endpoint host:port
+
+    private val latestGate = Any()
+    private var latestEnvelope: EncryptedBlobEnvelope? = null
+
+    @Volatile
+    private var keys: DerivedKeys? = null
+
+    @Volatile
+    private var relayClient: ManagedWsClient? = null
+
+    private var discoveryJob: Job? = null
+    private var networkCallbackRegistered = false
+
+    private val _status = MutableStateFlow(
+        SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫描 Windows 端二维码或手动填写同步密钥", "")
+    )
+    val status: StateFlow<SyncStatusSnapshot> = _status.asStateFlow()
+
+    private val connectivityManager: ConnectivityManager
+        get() = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            triggerReconnectAndProbe()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                scope.launch { probeLanPeersNow() }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            triggerReconnectAndProbe()
+        }
+    }
+
+    fun start() {
+        registerNetworkCallback()
+        applyConfigAndRestart(configStore.current)
+    }
+
+    fun applyConfigAndRestart(config: AppConfig) {
+        stopClientsOnly()
+
+        if (config.syncKey.isBlank()) {
+            keys = null
+            _status.value = SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请先扫描电脑端二维码完成配对", "")
+            return
+        }
+
+        val derived = runCatching { SyncCrypto.deriveKeys(config.syncKey) }.getOrNull()
+        if (derived == null) {
+            keys = null
+            _status.value = SyncStatusSnapshot(StatusLevel.Error, "密钥无效", "请重新扫码或输入同步密钥", "")
+            return
+        }
+        keys = derived
+
+        // Start Relay client if configured
+        if (config.relayUrl.startsWith("ws://", ignoreCase = true) ||
+            config.relayUrl.startsWith("wss://", ignoreCase = true)
+        ) {
+            val client = createManagedClient(
+                endpointUrl = config.relayUrl.trim(),
+                derived = derived,
+                config = config,
+                isLanDirect = false
+            )
+            relayClient = client
+            client.start()
+        }
+
+        // Immediately try known LAN hint / last LAN endpoint if on Wi-Fi
+        val hintEndpoints = linkedSetOf<String>()
+        if (config.lanHint.isNotBlank()) hintEndpoints.add(config.lanHint.trim())
+        configStore.getLastLanEndpoint()?.let { hintEndpoints.add(it) }
+        for (ep in hintEndpoints) {
+            ensureLanClient(ep, derived, config)
+        }
+
+        // Periodic lightweight LAN probe loop when on Wi-Fi and no LAN client is currently ready
+        discoveryJob = scope.launch {
+            while (isActive) {
+                if (isOnWifi() && !hasReadyLanClient()) {
+                    probeLanPeersNow()
+                }
+                delay(15_000L)
+            }
+        }
+
+        emitStatus()
+    }
+
+    fun triggerReconnectAndProbe() {
+        relayClient?.triggerImmediateReconnect()
+        lanClients.values.forEach { it.triggerImmediateReconnect() }
+        scope.launch {
+            if (isOnWifi()) probeLanPeersNow()
+            emitStatus()
+        }
+    }
+
+    fun publishLocalCapture(captured: LocalCapturedClip) {
+        scope.launch { publishLocalCaptureSuspend(captured) }
+    }
+
+    private suspend fun publishLocalCaptureSuspend(captured: LocalCapturedClip) {
+        val config = configStore.current
+        val derived = keys ?: return
+        if (!config.syncEnabled) return
+
+        val nowMs = System.currentTimeMillis()
+        val eventId = EventIdGenerator.next(nowMs)
+        val payload = if (captured.kind == ProtocolConstants.KIND_IMAGE) {
+            ClipboardPayload.createImage(eventId, config.deviceId, config.deviceName, nowMs, captured.mime, captured.data)
+        } else {
+            ClipboardPayload.createText(eventId, config.deviceId, config.deviceName, nowMs, captured.text ?: "")
+        }
+
+        dedup.tryMarkSeen(eventId)
+        val envelope = SyncCrypto.encryptPayload(derived, payload)
+        updateLatestEnvelope(envelope)
+
+        val savedFile = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
+            historyStore.saveImageFile(eventId, payload.mime, payload.data)
+        } else null
+
+        val preview = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
+            "[图片 ${payload.data.size / 1024} KB]"
+        } else {
+            collapsePreview(payload.getTextUtf8())
+        }
+
+        historyStore.add(
+            SyncHistoryItem(
+                eventId = eventId,
+                timeMillis = nowMs,
+                isIncoming = false,
+                kind = payload.kind,
+                mime = payload.mime,
+                senderName = config.deviceName,
+                previewText = preview,
+                fullText = if (payload.kind == ProtocolConstants.KIND_TEXT) payload.getTextUtf8() else null,
+                imageFilePath = savedFile?.absolutePath,
+                byteSize = payload.data.size,
+                transportLabel = "发送中",
+                statusLabel = "发送中..."
+            )
+        )
+
+        // 1. Send over all Ready LAN links
+        val readyLan = lanClients.values.filter { it.isReady }
+        val lanPeerIds = linkedSetOf<String>()
+        val ackWaiters = linkedMapOf<String, CompletableDeferred<Boolean>>()
+
+        for (client in readyLan) {
+            val targetIds = client.peers.map { it.deviceId }.ifEmpty { listOf("lan-host") }
+            for (pid in targetIds) {
+                lanPeerIds.add(pid)
+                val deferred = CompletableDeferred<Boolean>()
+                pendingAcks["$eventId|$pid"] = deferred
+                ackWaiters[pid] = deferred
+            }
+            val ok = client.sendEnvelope(envelope, excludeDeviceIds = null, isBackfill = false)
+            if (!ok) {
+                for (pid in targetIds) {
+                    pendingAcks.remove("$eventId|$pid")?.complete(false)
+                }
+            }
+        }
+
+        // 2. Check if Relay send is needed immediately (no LAN peers, or extra non-LAN peers exist on Relay)
+        val relay = relayClient
+        val relayReady = relay?.isReady == true
+        val relayPeerIds = relay?.peers?.map { it.deviceId }?.toSet() ?: emptySet()
+        val hasNonLanPeers = relayPeerIds.any { it !in lanPeerIds }
+        var sentToRelay = false
+
+        if (relayReady && (lanPeerIds.isEmpty() || hasNonLanPeers)) {
+            sentToRelay = relay!!.sendEnvelope(
+                envelope,
+                excludeDeviceIds = lanPeerIds.toList().takeIf { it.isNotEmpty() },
+                isBackfill = false
+            )
+        }
+
+        // 3. Await LAN ACKs; if any LAN peer silently dropped, immediately fail over to Relay!
+        val ackedLanPeers = linkedSetOf<String>()
+        if (ackWaiters.isNotEmpty()) {
+            val timeoutMs = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
+                ProtocolConstants.LAN_ACK_FALLBACK_IMAGE_TIMEOUT_MS
+            } else {
+                ProtocolConstants.LAN_ACK_FALLBACK_TEXT_TIMEOUT_MS
+            }
+            withTimeoutOrNull(timeoutMs) {
+                for ((_, waiter) in ackWaiters) {
+                    waiter.await()
+                }
+            }
+            for ((pid, waiter) in ackWaiters) {
+                pendingAcks.remove("$eventId|$pid")
+                if (waiter.isCompleted && runCatching { waiter.getCompleted() }.getOrDefault(false)) {
+                    ackedLanPeers.add(pid)
+                }
+            }
+
+            val failedLan = lanPeerIds.filter { it !in ackedLanPeers }
+            if (failedLan.isNotEmpty() && relay?.isReady == true) {
+                val fallbackOk = relay.sendEnvelope(
+                    envelope,
+                    excludeDeviceIds = ackedLanPeers.toList().takeIf { it.isNotEmpty() },
+                    isBackfill = false
+                )
+                sentToRelay = sentToRelay || fallbackOk
+            }
+        }
+
+        when {
+            ackedLanPeers.isNotEmpty() && sentToRelay ->
+                historyStore.updateStatus(eventId, "局域网+中转", "已同步")
+            ackedLanPeers.isNotEmpty() ->
+                historyStore.updateStatus(eventId, "局域网", "已直连送达")
+            sentToRelay ->
+                historyStore.updateStatus(eventId, "中转", if (relayPeerIds.isNotEmpty()) "已中转发送" else "已缓存(待重连补发)")
+            else ->
+                historyStore.updateStatus(eventId, "离线", "当前离线(重连后补发)", isError = true)
+        }
+    }
+
+    private suspend fun probeLanPeersNow() {
+        val derived = keys ?: return
+        val config = configStore.current
+        if (!config.syncEnabled || !isOnWifi()) return
+
+        val peers = lanDiscovery.probeOnce(derived, config.deviceId, config.deviceName, config.lanUdpPort)
+        for (peer in peers) {
+            val ep = "${peer.host}:${peer.wsPort}"
+            configStore.saveLastLanEndpoint(ep)
+            ensureLanClient(ep, derived, config)
+        }
+        emitStatus()
+    }
+
+    private fun ensureLanClient(hostPort: String, derived: DerivedKeys, config: AppConfig) {
+        if (lanClients.containsKey(hostPort)) return
+        val wsUrl = if (hostPort.startsWith("ws://") || hostPort.startsWith("wss://")) hostPort else "ws://$hostPort/ws"
+        val client = createManagedClient(wsUrl, derived, config, isLanDirect = true)
+        if (lanClients.putIfAbsent(hostPort, client) == null) {
+            client.start()
+        } else {
+            client.stop()
+        }
+    }
+
+    private fun createManagedClient(
+        endpointUrl: String,
+        derived: DerivedKeys,
+        config: AppConfig,
+        isLanDirect: Boolean
+    ): ManagedWsClient {
+        lateinit var client: ManagedWsClient
+        client = ManagedWsClient(
+            endpointUrl = endpointUrl,
+            keys = derived,
+            deviceId = config.deviceId,
+            deviceName = config.deviceName,
+            isLanDirect = isLanDirect,
+            relayToken = if (isLanDirect) null else config.relayToken,
+            getLatestLocalMeta = {
+                synchronized(latestGate) { Pair(latestEnvelope?.eventId, latestEnvelope?.ts ?: 0L) }
+            },
+            onStateChanged = { _, _ -> emitStatus() },
+            onPeersChanged = { emitStatus() },
+            onAuthenticated = { authOk -> handleAuthenticated(client, authOk, config) },
+            onEnvelopeReceived = { env ->
+                handleIncomingEnvelope(env, if (isLanDirect) "局域网" else "中转") { ackJson ->
+                    client.sendControlJson(ackJson)
+                }
+            },
+            onAckReceived = { ack -> handleAck(ack) }
+        )
+        return client
+    }
+
+    private fun handleAuthenticated(client: ManagedWsClient, authOk: AuthOkMessage, config: AppConfig) {
+        val remoteLatest = authOk.latestMeta
+        val localLatest = synchronized(latestGate) { latestEnvelope }
+
+        // Latest-1 reconnect backfill rule
+        if (remoteLatest != null &&
+            remoteLatest.senderId != config.deviceId &&
+            !dedup.hasSeen(remoteLatest.eventId) &&
+            (localLatest == null || remoteLatest.ts > localLatest.ts)
+        ) {
+            client.sendControlJson(ProtocolJson.encode(PullLatestMessage(eventId = remoteLatest.eventId)))
+            return
+        }
+
+        // Push local latest copy made while offline (within 30 min)
+        if (localLatest != null &&
+            localLatest.senderId == config.deviceId &&
+            (remoteLatest == null || localLatest.ts > remoteLatest.ts) &&
+            System.currentTimeMillis() - localLatest.ts <= 30 * 60 * 1000L
+        ) {
+            client.sendEnvelope(localLatest, excludeDeviceIds = null, isBackfill = false)
+        }
+    }
+
+    private fun handleIncomingEnvelope(
+        envelope: EncryptedBlobEnvelope,
+        transportLabel: String,
+        sendAckJson: (String) -> Boolean
+    ) {
+        val config = configStore.current
+        val derived = keys ?: return
+        if (!config.syncEnabled) return
+        if (envelope.senderId == config.deviceId) return
+        if (!dedup.tryMarkSeen(envelope.eventId)) return
+
+        try {
+            val payload = SyncCrypto.decryptEnvelope(derived, envelope)
+            updateLatestEnvelope(envelope)
+
+            sendAckJson(
+                ProtocolJson.encode(
+                    AckMessage(eventId = payload.eventId, receiverId = config.deviceId, ts = System.currentTimeMillis())
+                )
+            )
+
+            val savedFile = clipboardController.applyRemotePayload(payload)
+            val preview = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
+                "[图片 ${payload.data.size / 1024} KB]"
+            } else {
+                collapsePreview(payload.getTextUtf8())
+            }
+
+            historyStore.add(
+                SyncHistoryItem(
+                    eventId = payload.eventId,
+                    timeMillis = System.currentTimeMillis(),
+                    isIncoming = true,
+                    kind = payload.kind,
+                    mime = payload.mime,
+                    senderName = payload.senderName,
+                    previewText = preview,
+                    fullText = if (payload.kind == ProtocolConstants.KIND_TEXT) payload.getTextUtf8() else null,
+                    imageFilePath = savedFile?.absolutePath,
+                    byteSize = payload.data.size,
+                    transportLabel = transportLabel,
+                    statusLabel = "已静默写入剪贴板"
+                )
+            )
+        } catch (t: Throwable) {
+            historyStore.add(
+                SyncHistoryItem(
+                    eventId = envelope.eventId,
+                    timeMillis = System.currentTimeMillis(),
+                    isIncoming = true,
+                    kind = envelope.kind,
+                    mime = "",
+                    senderName = envelope.senderId,
+                    previewText = "解密/校验失败: ${t.message}",
+                    fullText = null,
+                    imageFilePath = null,
+                    byteSize = envelope.ciphertextAndTag.size,
+                    transportLabel = transportLabel,
+                    statusLabel = "失败",
+                    isError = true
+                )
+            )
+        }
+    }
+
+    private fun handleAck(ack: AckMessage) {
+        pendingAcks.remove("${ack.eventId}|${ack.receiverId}")?.complete(true)
+        pendingAcks.remove("${ack.eventId}|lan-host")?.complete(true)
+    }
+
+    private fun emitStatus() {
+        val config = configStore.current
+        val derived = keys
+        if (derived == null) {
+            _status.value = SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫描电脑端二维码完成配对", "")
+            return
+        }
+        if (!config.syncEnabled) {
+            _status.value = SyncStatusSnapshot(StatusLevel.Paused, "同步已暂停", "点击恢复即可继续同步", derived.groupId)
+            return
+        }
+
+        val readyLan = lanClients.values.filter { it.isReady }
+        val relay = relayClient
+
+        if (relay?.state == WsClientState.AuthFailed) {
+            _status.value = SyncStatusSnapshot(StatusLevel.Error, "中转认证失败", relay.lastError, derived.groupId)
+            return
+        }
+
+        if (readyLan.isNotEmpty()) {
+            val lanCount = readyLan.sumOf { it.peers.size.coerceAtLeast(1) }
+            _status.value = SyncStatusSnapshot(
+                StatusLevel.LanDirect,
+                "局域网直连 (${lanCount}台)",
+                "同局域网零外网流量直连中",
+                derived.groupId
+            )
+            return
+        }
+
+        if (relay != null) {
+            if (relay.isReady) {
+                val count = relay.peers.size
+                _status.value = SyncStatusSnapshot(
+                    StatusLevel.RelayOnline,
+                    "中转在线 (${count}台)",
+                    if (count > 0) "已通过中转站连接同组 $count 台设备" else "已连接中转站，等待电脑端上线",
+                    derived.groupId
+                )
+            } else {
+                _status.value = SyncStatusSnapshot(
+                    StatusLevel.Connecting,
+                    "重连中...",
+                    relay.lastError.ifBlank { "正在连接中转服务..." },
+                    derived.groupId
+                )
+            }
+            return
+        }
+
+        _status.value = SyncStatusSnapshot(
+            StatusLevel.Connecting,
+            "搜索局域网电脑中...",
+            if (isOnWifi()) "当前未配置中转，正在探测局域网 Windows 端" else "当前不在 Wi-Fi，请配置中转地址支持 5G 同步",
+            derived.groupId
+        )
+    }
+
+    private fun hasReadyLanClient(): Boolean = lanClients.values.any { it.isReady }
+
+    private fun isOnWifi(): Boolean {
+        return runCatching {
+            val active = connectivityManager.activeNetwork ?: return false
+            val caps = connectivityManager.getNetworkCapabilities(active) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        }.getOrDefault(false)
+    }
+
+    private fun updateLatestEnvelope(env: EncryptedBlobEnvelope) {
+        synchronized(latestGate) {
+            if (latestEnvelope == null || env.ts >= latestEnvelope!!.ts) {
+                latestEnvelope = env
+            }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallbackRegistered) return
+        runCatching {
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            connectivityManager.registerNetworkCallback(req, networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun stopClientsOnly() {
+        discoveryJob?.cancel()
+        discoveryJob = null
+        relayClient?.stop()
+        relayClient = null
+        for (c in lanClients.values) c.stop()
+        lanClients.clear()
+    }
+
+    fun stop() {
+        if (networkCallbackRegistered) {
+            runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
+            networkCallbackRegistered = false
+        }
+        stopClientsOnly()
+        scope.cancel()
+    }
+
+    private fun collapsePreview(text: String): String {
+        val single = text.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ').trim()
+        return if (single.length <= 80) single else single.substring(0, 80) + "…"
+    }
+}

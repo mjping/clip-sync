@@ -1,0 +1,3 @@
+-keep class com.clipsync.app.clipboard.ShizukuClipboardUserService { *; }
+-keep class com.clipsync.app.IClipboardMonitorService** { *; }
+-keep class com.clipsync.app.IClipboardEventCallback** { *; }

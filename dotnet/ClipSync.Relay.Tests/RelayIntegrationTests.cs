@@ -1,0 +1,243 @@
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using ClipSync.Protocol.Crypto;
+using ClipSync.Protocol.Sync;
+using ClipSync.Protocol.Transport;
+using ClipSync.Protocol.Wire;
+using ClipSync.Relay;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace ClipSync.Relay.Tests;
+
+public class RelayIntegrationTests
+{
+    [Fact]
+    public async Task EndToEnd_TextImageChunking_ExcludeAndReconnectLatest1Backfill()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        var keys = SyncCrypto.DeriveKeys("integration-test-sync-key-001");
+
+        // 1. Connect Windows and Android peers
+        await using var win = await ConnectAndAuthAsync(factory, keys, "win-1", "OfficePC", ProtocolConstants.PlatformWindows);
+        await using var android = await ConnectAndAuthAsync(factory, keys, "android-1", "Pixel", ProtocolConstants.PlatformAndroid);
+
+        // Windows should receive peers update with android-1
+        var peersMsg = await ExpectControlAsync<PeersMessage>(win.Conn, "peers");
+        Assert.Single(peersMsg.Peers);
+        Assert.Equal("android-1", peersMsg.Peers[0].DeviceId);
+
+        // 2. Send a multi-chunk image (> 600 KiB = 3 chunks) from Windows -> Android
+        var imageBytes = RandomNumberGenerator.GetBytes(640 * 1024);
+        var imgPayload = ClipboardPayload.CreateImage(EventIdGenerator.Next(), "win-1", "OfficePC", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ProtocolConstants.MimeImagePng, imageBytes);
+        var imgEnv = SyncCrypto.EncryptPayload(keys, imgPayload);
+        foreach (var frame in BinaryChunkCodec.SplitIntoFrames(imgEnv))
+            await win.Conn.SendBinaryAsync(frame, CancellationToken.None);
+
+        var reassembler = new ChunkReassembler();
+        ReassembledTransfer? completed = null;
+        while (completed is null)
+        {
+            var msg = await android.Conn.ReceiveMessageAsync(5000, CancellationToken.None);
+            Assert.NotNull(msg);
+            Assert.Equal(WebSocketMessageType.Binary, msg!.Value.MessageType);
+            completed = reassembler.AddFrame(msg.Value.Payload);
+        }
+
+        var decryptedImg = SyncCrypto.DecryptEnvelope(keys, completed.Envelope);
+        Assert.Equal(imageBytes, decryptedImg.Data);
+
+        // Android ACKs back -> Windows receives ACK
+        await android.Conn.SendControlAsync(AckMessage.Create(decryptedImg.EventId, "android-1", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), CancellationToken.None);
+        var ack = await ExpectControlAsync<AckMessage>(win.Conn, "ack");
+        Assert.Equal(decryptedImg.EventId, ack.EventId);
+        Assert.Equal("android-1", ack.ReceiverId);
+
+        // 3. Disconnect Android (simulate screen off / offline), Windows copies 2 texts
+        await android.Conn.DisposeAsync();
+        var peersAfterLeave = await ExpectControlAsync<PeersMessage>(win.Conn, "peers");
+        Assert.Empty(peersAfterLeave.Peers);
+
+        var t1 = ClipboardPayload.CreateText(EventIdGenerator.Next(), "win-1", "OfficePC", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), "older offline text");
+        foreach (var frame in BinaryChunkCodec.SplitIntoFrames(SyncCrypto.EncryptPayload(keys, t1)))
+            await win.Conn.SendBinaryAsync(frame, CancellationToken.None);
+
+        await Task.Delay(25);
+        var t2 = ClipboardPayload.CreateText(EventIdGenerator.Next(), "win-1", "OfficePC", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 50, "latest offline text 最终版");
+        foreach (var frame in BinaryChunkCodec.SplitIntoFrames(SyncCrypto.EncryptPayload(keys, t2)))
+            await win.Conn.SendBinaryAsync(frame, CancellationToken.None);
+
+        // Small pause to let relay finish storing t2
+        await Task.Delay(50);
+
+        // 4. Android reconnects -> auth_ok must report ONLY latest 1 (t2), pull_latest returns t2
+        await using var android2 = await ConnectAndAuthAsync(factory, keys, "android-1", "Pixel", ProtocolConstants.PlatformAndroid);
+        Assert.NotNull(android2.AuthOk.LatestMeta);
+        Assert.Equal(t2.EventId, android2.AuthOk.LatestMeta!.EventId);
+
+        await android2.Conn.SendControlAsync(PullLatestMessage.Create(t2.EventId), CancellationToken.None);
+        var backfillRaw = await android2.Conn.ReceiveMessageAsync(5000, CancellationToken.None);
+        Assert.NotNull(backfillRaw);
+        Assert.Equal(WebSocketMessageType.Binary, backfillRaw!.Value.MessageType);
+        var backfillCompleted = new ChunkReassembler().AddFrame(backfillRaw.Value.Payload);
+        Assert.NotNull(backfillCompleted);
+        Assert.True(backfillCompleted!.LastHeader.IsBackfill);
+
+        var decryptedLatest = SyncCrypto.DecryptEnvelope(keys, backfillCompleted.Envelope);
+        Assert.Equal("latest offline text 最终版", decryptedLatest.GetTextUtf8());
+    }
+
+    [Fact]
+    public async Task ExcludeDeviceIds_PreventsDuplicateForwarding()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        var keys = SyncCrypto.DeriveKeys("exclude-test-key");
+
+        await using var win = await ConnectAndAuthAsync(factory, keys, "win-1", "OfficePC", ProtocolConstants.PlatformWindows);
+        await using var lanPeer = await ConnectAndAuthAsync(factory, keys, "android-lan", "PhoneOnWifi", ProtocolConstants.PlatformAndroid);
+        await using var remotePeer = await ConnectAndAuthAsync(factory, keys, "win-home", "HomePC", ProtocolConstants.PlatformWindows);
+
+        // Drain presence notifications
+        await Task.Delay(50);
+
+        var text = ClipboardPayload.CreateText(EventIdGenerator.Next(), "win-1", "OfficePC", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), "only for remote");
+        var env = SyncCrypto.EncryptPayload(keys, text);
+        foreach (var frame in BinaryChunkCodec.SplitIntoFrames(env, excludeDeviceIds: ["android-lan"]))
+            await win.Conn.SendBinaryAsync(frame, CancellationToken.None);
+
+        // remotePeer MUST receive binary frame
+        var remoteMsg = await ReceiveFirstBinaryAsync(remotePeer.Conn, 3000);
+        Assert.NotNull(remoteMsg);
+
+        // lanPeer MUST NOT receive binary frame (send ping to verify no queued binary ahead of pong)
+        await lanPeer.Conn.SendControlAsync(PingMessage.Create(99, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), CancellationToken.None);
+        var pong = await ExpectControlAsync<PongMessage>(lanPeer.Conn, "pong");
+        Assert.Equal(99, pong.Seq);
+    }
+
+    [Fact]
+    public async Task AccessTokenAuth_RejectsWrongToken_AcceptsValidToken()
+    {
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
+        {
+            b.ConfigureServices(services =>
+            {
+                var descriptor = services.Single(d => d.ServiceType == typeof(RelayOptions));
+                services.Remove(descriptor);
+                services.AddSingleton(new RelayOptions { AccessToken = "top-secret-vps-token" });
+            });
+        });
+
+        var keys = SyncCrypto.DeriveKeys("token-test-key");
+
+        // Wrong token rejected
+        var wsClient = factory.Server.CreateWebSocketClient();
+        var rawWs = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None);
+        await using var badConn = new WebSocketConnection(rawWs);
+        var challenge = await ExpectControlAsync<ChallengeMessage>(badConn, "challenge");
+        Assert.True(challenge.RequireRelayAuth);
+
+        var badSig = SyncCrypto.ComputeRelayAuthSignature("wrong-token", challenge.Nonce, keys.GroupId, "dev-1", ProtocolConstants.PlatformWindows);
+        var clientSig = SyncCrypto.ComputeClientAuthSignature(keys.AuthKey, challenge.Nonce, keys.GroupId, "dev-1", ProtocolConstants.PlatformWindows);
+        await badConn.SendControlAsync(AuthMessage.Create(keys.GroupId, "dev-1", "PC", ProtocolConstants.PlatformWindows, null, 0, clientSig, badSig), CancellationToken.None);
+        var authErr = await ExpectControlAsync<AuthErrorMessage>(badConn, "auth_err");
+        Assert.Equal("INVALID_RELAY_TOKEN", authErr.Code);
+
+        // Valid token accepted
+        await using var good = await ConnectAndAuthAsync(factory, keys, "dev-1", "PC", ProtocolConstants.PlatformWindows, relayToken: "top-secret-vps-token");
+        Assert.NotEmpty(good.AuthOk.SessionId);
+    }
+
+    [Fact]
+    public async Task ZombieSilentPeer_IsEvictedAfterReadIdleTimeout_AndPeersNotified()
+    {
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
+        {
+            b.ConfigureServices(services =>
+            {
+                var descriptor = services.Single(d => d.ServiceType == typeof(RelayOptions));
+                services.Remove(descriptor);
+                services.AddSingleton(new RelayOptions { ReadIdleTimeoutMs = 450 });
+            });
+        });
+
+        var keys = SyncCrypto.DeriveKeys("zombie-timeout-test-key");
+        await using var activeWin = await ConnectAndAuthAsync(factory, keys, "win-1", "PC", ProtocolConstants.PlatformWindows);
+        await using var zombiePhone = await ConnectAndAuthAsync(factory, keys, "android-zombie", "GhostPhone", ProtocolConstants.PlatformAndroid);
+
+        var joined = await ExpectControlAsync<PeersMessage>(activeWin.Conn, "peers");
+        Assert.Single(joined.Peers);
+
+        // Keep activeWin alive with pings while zombiePhone sends nothing
+        var keepAliveTask = Task.Run(async () =>
+        {
+            for (var seq = 1; seq <= 4; seq++)
+            {
+                await Task.Delay(200);
+                await activeWin.Conn.SendControlAsync(PingMessage.Create(seq, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), CancellationToken.None);
+            }
+        });
+
+        var afterEvict = await ExpectControlAsync<PeersMessage>(activeWin.Conn, "peers");
+        Assert.Empty(afterEvict.Peers);
+        await keepAliveTask;
+    }
+
+    private sealed record ConnectedPeer(WebSocketConnection Conn, AuthOkMessage AuthOk) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => Conn.DisposeAsync();
+    }
+
+    private static async Task<ConnectedPeer> ConnectAndAuthAsync(
+        WebApplicationFactory<Program> factory,
+        DerivedKeys keys,
+        string deviceId,
+        string deviceName,
+        string platform,
+        string? relayToken = null)
+    {
+        var wsClient = factory.Server.CreateWebSocketClient();
+        var ws = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None);
+        var conn = new WebSocketConnection(ws);
+
+        var challenge = await ExpectControlAsync<ChallengeMessage>(conn, "challenge");
+        var clientSig = SyncCrypto.ComputeClientAuthSignature(keys.AuthKey, challenge.Nonce, keys.GroupId, deviceId, platform);
+        var relaySig = string.IsNullOrWhiteSpace(relayToken)
+            ? null
+            : SyncCrypto.ComputeRelayAuthSignature(relayToken, challenge.Nonce, keys.GroupId, deviceId, platform);
+
+        await conn.SendControlAsync(
+            AuthMessage.Create(keys.GroupId, deviceId, deviceName, platform, null, 0, clientSig, relaySig),
+            CancellationToken.None);
+
+        var authOk = await ExpectControlAsync<AuthOkMessage>(conn, "auth_ok");
+        return new ConnectedPeer(conn, authOk);
+    }
+
+    private static async Task<T> ExpectControlAsync<T>(WebSocketConnection conn, string expectedType)
+    {
+        for (var i = 0; i < 10; i++)
+        {
+            var msg = await conn.ReceiveMessageAsync(5000, CancellationToken.None);
+            Assert.NotNull(msg);
+            if (msg!.Value.MessageType != WebSocketMessageType.Text) continue;
+            var json = msg.Value.AsUtf8Text();
+            if (ControlMessageParser.PeekType(json) == expectedType)
+                return ControlMessageParser.Deserialize<T>(json);
+        }
+        throw new TimeoutException($"Did not receive control message '{expectedType}'.");
+    }
+
+    private static async Task<byte[]?> ReceiveFirstBinaryAsync(WebSocketConnection conn, int timeoutMs)
+    {
+        for (var i = 0; i < 10; i++)
+        {
+            var msg = await conn.ReceiveMessageAsync(timeoutMs, CancellationToken.None);
+            if (msg is null) return null;
+            if (msg.Value.MessageType == WebSocketMessageType.Binary)
+                return msg.Value.Payload;
+        }
+        return null;
+    }
+}

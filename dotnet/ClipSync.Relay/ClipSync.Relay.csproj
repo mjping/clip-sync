@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>ClipSync.Relay</RootNamespace>
+    <AssemblyName>ClipSync.Relay</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ClipSync.Protocol\ClipSync.Protocol.csproj" />
+  </ItemGroup>
+</Project>

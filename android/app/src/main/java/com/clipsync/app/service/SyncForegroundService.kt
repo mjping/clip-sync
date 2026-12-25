@@ -1,0 +1,147 @@
+package com.clipsync.app.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.clipsync.app.ClipSyncApplication
+import com.clipsync.app.R
+import com.clipsync.app.ui.MainActivity
+import com.clipsync.app.ui.QuickSyncActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+
+class SyncForegroundService : Service() {
+
+    companion object {
+        private const val CHANNEL_ID = "clipsync_status"
+        private const val NOTIFICATION_ID = 1001
+        const val ACTION_START = "com.clipsync.app.ACTION_START"
+        const val ACTION_RECONNECT = "com.clipsync.app.ACTION_RECONNECT"
+        const val ACTION_STOP = "com.clipsync.app.ACTION_STOP"
+
+        fun start(context: Context) {
+            val intent = Intent(context, SyncForegroundService::class.java).apply { action = ACTION_START }
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var startedEngine = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        val notification = buildNotification("ClipSync 启动中", "正在连接同步通道...")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        val app = application as ClipSyncApplication
+        if (!startedEngine) {
+            startedEngine = true
+            app.syncEngine.start()
+            app.shizukuBridge.start()
+        }
+
+        scope.launch {
+            combine(app.syncEngine.status, app.shizukuBridge.status) { net, shizuku ->
+                val title = "ClipSync · ${net.summaryText}"
+                val shizukuTag = if (shizuku.monitorActive) "Shizuku 后台监听中" else "Shizuku 未激活(可点下方按钮同步)"
+                Pair(title, "$shizukuTag · ${net.detailText}")
+            }.collect { (title, content) ->
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIFICATION_ID, buildNotification(title, content))
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = application as ClipSyncApplication
+        when (intent?.action) {
+            ACTION_RECONNECT -> {
+                app.syncEngine.triggerReconnectAndProbe()
+                app.shizukuBridge.refreshAndBind()
+            }
+            ACTION_STOP -> {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun createNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "ClipSync 同步状态",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "显示局域网/中转连接与 Shizuku 监听状态"
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(title: String, content: String): Notification {
+        val openPending = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val quickSyncPending = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, QuickSyncActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val reconnectPending = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, SyncForegroundService::class.java).apply { action = ACTION_RECONNECT },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_tile_clip)
+            .setContentTitle(title)
+            .setContentText(content)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(content))
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openPending)
+            .addAction(0, "同步当前剪贴板", quickSyncPending)
+            .addAction(0, "重连", reconnectPending)
+            .build()
+    }
+}
