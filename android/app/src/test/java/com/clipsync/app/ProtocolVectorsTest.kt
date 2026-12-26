@@ -538,17 +538,18 @@ class ProtocolVectorsTest {
             assertEquals(2, kept)
             assertEquals(listOf("u1", "p1"), pinStore.items.value.map { it.eventId })
 
-            // Verify SQLite FTS5 trigram query planner vs short-token fallback (no status/direction alias pollution)
+            // Verify SQLite FTS5 trigram query planner vs short-token fallback (content-only search)
             val trigramPlan = HistoryQueryPlanner.buildQuery("订单9527 ClipSync", "text", 100, 0, HistoryFtsMode.TRIGRAM)
             assertTrue(trigramPlan.usesFtsTrigram)
             assertTrue(trigramPlan.sql.contains("clipboard_history_fts MATCH ?"))
-            assertTrue(trigramPlan.args.contains("\"订单9527\" AND \"ClipSync\""))
+            assertTrue(trigramPlan.args.contains("content_text : \"订单9527\" AND content_text : \"ClipSync\""))
 
             val shortPlan = HistoryQueryPlanner.buildQuery("密码", "all", 100, 0, HistoryFtsMode.TRIGRAM)
             val shortWhere = shortPlan.sql.substringAfter("WHERE ").substringBefore(" ORDER BY")
             assertFalse(shortPlan.usesFtsTrigram)
             assertTrue(shortPlan.sql.contains("LEFT JOIN clipboard_history_body b"))
             assertFalse(shortWhere.contains("transport_label"))
+            assertFalse(shortWhere.contains("sender_name"))
             assertTrue(shortPlan.sql.contains("LIMIT ? OFFSET ?"))
 
             // Status / direction words must be searched as plain text only (never as metadata clauses in WHERE)

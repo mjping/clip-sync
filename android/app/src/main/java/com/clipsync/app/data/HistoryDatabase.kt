@@ -95,15 +95,15 @@ object HistoryQueryPlanner {
         }
 
         if (useFts) {
-            val ftsMatch = ftsTokens.joinToString(" AND ") { escapeFtsPhrase(it) }
+            val ftsMatch = ftsTokens.joinToString(" AND ") { "content_text : ${escapeFtsPhrase(it)}" }
             where.add("clipboard_history_fts MATCH ?")
             args.add(ftsMatch)
         }
 
         for (tok in filterTokens) {
             val likeArg = "%${escapeLike(tok)}%"
-            where.add("(h.preview_text LIKE ? ESCAPE '\\' OR h.sender_name LIKE ? ESCAPE '\\' OR b.full_text LIKE ? ESCAPE '\\')")
-            repeat(3) { args.add(likeArg) }
+            where.add("(h.preview_text LIKE ? ESCAPE '\\' OR b.full_text LIKE ? ESCAPE '\\')")
+            repeat(2) { args.add(likeArg) }
         }
 
         if (where.isNotEmpty()) {
@@ -292,7 +292,7 @@ class HistoryDatabaseHelper(
             val ftsCv = ContentValues().apply {
                 put("rowid", rowId)
                 put("content_text", item.fullText ?: preview)
-                put("sender_name", item.senderName)
+                put("sender_name", "")
             }
             db.insert("clipboard_history_fts", null, ftsCv)
         }

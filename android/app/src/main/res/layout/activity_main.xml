@@ -196,7 +196,7 @@
                             android:layout_height="match_parent"
                             android:layout_weight="1"
                             android:background="@android:color/transparent"
-                            android:hint="搜索内容或设备名..."
+                            android:hint="搜索剪贴板内容..."
                             android:imeOptions="actionSearch"
                             android:inputType="text"
                             android:maxLines="1"

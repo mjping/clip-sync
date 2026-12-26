@@ -271,7 +271,7 @@
                                      Padding="30,0,28,0"
                                      Background="#FFFFFF"
                                      FontSize="12.5"
-                                     Tag="搜索剪贴板内容、设备名... (Ctrl+F)"
+                                     Tag="搜索剪贴板内容... (Ctrl+F)"
                                      TextChanged="OnHistorySearchTextChanged"
                                      PreviewKeyDown="OnHistorySearchKeyDown"/>
                             <TextBlock Text="&#xE721;"

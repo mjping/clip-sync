@@ -224,8 +224,7 @@ class HistoryStore internal constructor(
             if (tokens.isEmpty()) return@filter true
             tokens.all { tok ->
                 (item.fullText?.contains(tok, ignoreCase = true) == true) ||
-                    item.previewText.contains(tok, ignoreCase = true) ||
-                    item.senderName.contains(tok, ignoreCase = true)
+                    item.previewText.contains(tok, ignoreCase = true)
             }
         }
         val slice = filtered.drop(offset).take(limit)

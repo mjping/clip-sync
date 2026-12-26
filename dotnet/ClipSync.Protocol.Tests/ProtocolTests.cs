@@ -498,6 +498,9 @@ public class ProtocolTests
             Assert.Empty(db.QueryPage("未同步", "all", limit: 50, offset: 0).Items);
             Assert.Empty(db.QueryPage("局域网", "all", limit: 50, offset: 0).Items);
             Assert.Empty(db.QueryPage("置顶", "all", limit: 50, offset: 0).Items);
+            Assert.Empty(db.QueryPage("WorkPC", "all", limit: 50, offset: 0).Items);
+            Assert.Empty(db.QueryPage("Phone", "all", limit: 50, offset: 0).Items);
+            Assert.Empty(db.QueryPage("PC", "all", limit: 50, offset: 0).Items);
 
             // 4. Pagination over 150 rows (page 1 = 100 with HasMore=true, page 2 = rest with HasMore=false)
             for (var i = 0; i < 150; i++)

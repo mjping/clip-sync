@@ -344,7 +344,7 @@ public sealed class HistoryDatabase : IDisposable
                 """;
             ftsCmd.Parameters.AddWithValue("@rowid", historyId);
             ftsCmd.Parameters.AddWithValue("@contentText", fullText ?? previewText);
-            ftsCmd.Parameters.AddWithValue("@senderName", senderName);
+            ftsCmd.Parameters.AddWithValue("@senderName", string.Empty);
             ftsCmd.ExecuteNonQuery();
         }
 
@@ -583,7 +583,7 @@ public sealed class HistoryDatabase : IDisposable
 
         if (useFts)
         {
-            var ftsMatch = string.Join(" AND ", ftsTokens.Select(EscapeFtsPhrase));
+            var ftsMatch = string.Join(" AND ", ftsTokens.Select(t => $"content_text : {EscapeFtsPhrase(t)}"));
             where.Add("clipboard_history_fts MATCH @ftsMatch");
             cmd.Parameters.AddWithValue("@ftsMatch", ftsMatch);
         }
@@ -593,7 +593,7 @@ public sealed class HistoryDatabase : IDisposable
             var tok = filterTokens[i];
             var paramName = $"@tok{i}";
             cmd.Parameters.AddWithValue(paramName, $"%{EscapeLike(tok)}%");
-            where.Add($"(h.preview_text LIKE {paramName} ESCAPE '\\' OR h.sender_name LIKE {paramName} ESCAPE '\\' OR b.full_text LIKE {paramName} ESCAPE '\\')");
+            where.Add($"(h.preview_text LIKE {paramName} ESCAPE '\\' OR b.full_text LIKE {paramName} ESCAPE '\\')");
         }
 
         if (where.Count > 0)
