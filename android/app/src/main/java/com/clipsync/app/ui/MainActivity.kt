@@ -165,7 +165,9 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnScanQr.setOnClickListener {
             val opts = ScanOptions().apply {
-                setPrompt("扫描 Windows 端 ClipSync 配对二维码")
+                setCaptureActivity(PortraitCaptureActivity::class.java)
+                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                setPrompt("将 Windows 端配对二维码放入框内")
                 setBeepEnabled(false)
                 setOrientationLocked(true)
             }

@@ -136,14 +136,14 @@ class ShizukuClipboardBridge(
     }
 
     fun requestPermissionIfNeeded() {
-        if (!Shizuku.pingBinder()) {
-            _status.value = ShizukuStatus(false, false, false, "请先启动 Shizuku App 并通过无线调试激活")
+        val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!alive) {
+            _status.value = ShizukuStatus(false, false, false, "未检测到 Shizuku，请确认 Shizuku App 显示“正在运行”后重试")
             return
         }
-        if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+        val granted = runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
+        if (granted) {
             refreshAndBind()
-        } else if (!Shizuku.shouldShowRequestPermissionRationale()) {
-            Shizuku.requestPermission(requestCode)
         } else {
             Shizuku.requestPermission(requestCode)
         }
@@ -167,7 +167,7 @@ class ShizukuClipboardBridge(
                 binderAlive = true,
                 permissionGranted = false,
                 monitorActive = false,
-                message = "Shizuku 已运行但未授权，点击下方“授权 Shizuku”开启后台无感同步"
+                message = "Shizuku 已运行但未授权，点击右侧“授权 Shizuku”开启后台无感同步"
             )
             return
         }
