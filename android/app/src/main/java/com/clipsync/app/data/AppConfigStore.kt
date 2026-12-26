@@ -3,6 +3,7 @@ package com.clipsync.app.data
 import android.content.Context
 import android.os.Build
 import com.clipsync.app.crypto.SyncCrypto
+import com.clipsync.app.protocol.PairingInfo
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import com.clipsync.app.protocol.RelayUrlNormalizer
@@ -30,6 +31,23 @@ data class AppConfig(
 ) {
     val effectiveRelayUrl: String get() = if (relayEnabled) RelayUrlNormalizer.normalizeOrEmpty(relayUrl) else ""
     val effectiveRelayToken: String get() = if (relayEnabled) relayToken.trim() else ""
+
+    fun withPairingKey(input: String): AppConfig {
+        val key = input.trim()
+        require(key.length >= 8) { "配对口令至少需要 8 位" }
+        return copy(syncKey = key)
+    }
+
+    fun withScannedPairing(info: PairingInfo): AppConfig {
+        val relay = info.relayUrl.orEmpty()
+        if (relay.isNotBlank()) RelayUrlNormalizer.normalize(relay).getOrThrow()
+        return withPairingKey(info.syncKey).copy(
+            relayEnabled = relay.isNotBlank(),
+            relayUrl = relay,
+            relayToken = info.relayToken.orEmpty(),
+            lanHint = info.lanEndpoint.orEmpty()
+        )
+    }
 
     companion object {
         const val DEFAULT_HISTORY_RETENTION_HOURS = 168 // 7 days; 0 = forever

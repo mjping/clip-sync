@@ -54,7 +54,7 @@ dotnet publish dotnet\ClipSync.Relay\ClipSync.Relay.csproj -c Release -r linux-x
 
 可选安全环境变量：
 - `CLIPSYNC_ACCESS_TOKEN`：中转站访问令牌（设置后客户端需在「中转访问令牌」填写相同值）
-- `CLIPSYNC_ALLOWED_GROUPS`：允许接入的 `groupId` 白名单（逗号分隔，可在 Windows 设置页复制）
+- `CLIPSYNC_ALLOWED_GROUPS`：允许接入的 `groupId` 白名单（逗号分隔，可在 Windows 或 Android 的「系统设置 → 高级选项」中复制组 ID）
 
 ### 3. 构建 Android APK 与单测
 
@@ -67,7 +67,10 @@ gradle testDebugUnitTest assembleDebug
 
 ## 快速上手
 
-1. 运行 Windows 客户端 `ClipSync.exe`，在「配对与设置」页填入自建中转地址（可选，如 `wss://clip.example.com/ws`）后点击保存。
-2. 手机安装 `app-debug.apk`，在「配对与设置」页点击**扫描 Windows 端配对二维码**。
+1. 运行 Windows 客户端 `ClipSync.exe`。需要跨网同步时，在「系统设置 → 跨网中转」中配置中转地址和可选的访问令牌，保存后再配对。
+2. 打开「设备配对」，选择一种方式连接其他设备。
+   - **扫码配对**。手机安装 `app-debug.apk`，在「配对」页扫描电脑上的二维码，自动导入配对口令和连接信息。
+   - **口令配对**。在已配对的设备上点击「复制口令」，在另一台设备的配对页输入相同口令，点击「保存并重连」。跨网使用时，两端还需配置同一中转站。
+   - **局域网配对**。在局域网设备列表中选择目标电脑，按提示核对数字并确认。
 3. 在手机激活 **Shizuku**（无线调试或 Root），在 ClipSync 顶部点击**授权 Shizuku**，并点击底部**申请忽略电池优化**。
 4. （可选）将「同步剪贴板」添加到系统下拉快捷磁贴，即使未开启 Shizuku 也能随时一键将手机剪贴板推到电脑。

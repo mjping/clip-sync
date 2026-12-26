@@ -37,6 +37,13 @@ public sealed class AppSettings
     [JsonIgnore]
     public string EffectiveRelayToken => RelayEnabled ? RelayToken.Trim() : string.Empty;
 
+    public AppSettings WithSyncKey(string syncKey)
+    {
+        var updated = (AppSettings)MemberwiseClone();
+        updated.SyncKey = syncKey;
+        return updated;
+    }
+
     public static string NormalizeAlternateShortcut(string? shortcut) => shortcut?.Trim().ToLowerInvariant() switch
     {
         ShortcutCtrlAltV => ShortcutCtrlAltV,

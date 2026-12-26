@@ -50,7 +50,7 @@
                 </StackPanel>
             </StackPanel>
 
-            <TextBlock Text="请确认下方 6 位安全核对码与对方设备屏幕上显示一致，同意后将通过 ECDH 临时加密通道下发同步密钥："
+            <TextBlock Text="请核对两台设备显示的 6 位数字。允许配对后，将加密发送配对口令和连接信息。"
                        FontSize="12"
                        Foreground="#475569"
                        TextWrapping="Wrap"

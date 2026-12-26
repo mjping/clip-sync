@@ -1,0 +1,47 @@
+package com.clipsync.app
+
+import com.clipsync.app.data.AppConfig
+import com.clipsync.app.protocol.PairingInfo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+class PairingConfigTest {
+    private val current = AppConfig(
+        deviceId = "phone", deviceName = "Phone", syncKey = "original",
+        relayEnabled = true, relayUrl = "relay.example.com", relayToken = "test",
+        lanHint = "192.0.2.1:19527", lanUdpPort = 19528,
+        autoStartOnBoot = true, syncEnabled = false, historyRetentionHours = 72
+    )
+
+    @Test
+    fun enteringKeyOnlyChangesTheKey() {
+        val updated = current.withPairingKey("  changed1  ")
+        assertEquals(current.copy(syncKey = "changed1"), updated)
+    }
+
+    @Test
+    fun scanningImportsNetworkFieldsAndPreservesLocalPreferences() {
+        val info = PairingInfo("changed1", "clip.example.com", "abc", "192.0.2.2:19527")
+        assertEquals(
+            current.copy(syncKey = "changed1", relayUrl = "clip.example.com",
+                relayToken = "abc", lanHint = "192.0.2.2:19527"),
+            current.withScannedPairing(info)
+        )
+        assertEquals(
+            current.copy(syncKey = "changed1", relayEnabled = false, relayUrl = "", relayToken = "", lanHint = ""),
+            current.withScannedPairing(PairingInfo("changed1", null, null, null))
+        )
+    }
+
+    @Test
+    fun invalidInputIsRejectedBeforeSaving() {
+        assertThrows(IllegalArgumentException::class.java) { current.withPairingKey(" 1234567 ") }
+        assertThrows(IllegalArgumentException::class.java) {
+            current.withScannedPairing(PairingInfo("short", null, null, null))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            current.withScannedPairing(PairingInfo("changed1", "invalid url", null, null))
+        }
+    }
+}

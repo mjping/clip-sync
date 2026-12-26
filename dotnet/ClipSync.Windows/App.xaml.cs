@@ -1,5 +1,6 @@
 using System.Windows;
 using ClipSync.Protocol.Sync;
+using ClipSync.Protocol.Wire;
 using ClipSync.Windows.Clipboard;
 using ClipSync.Windows.Network;
 using ClipSync.Windows.Storage;
@@ -75,6 +76,8 @@ public partial class App : System.Windows.Application
         _mainWindow.ReconnectClicked += () => _syncEngine?.TriggerReconnectNow();
         _mainWindow.TogglePauseClicked += TogglePause;
         _mainWindow.SettingsSaved += OnSettingsSaved;
+        _mainWindow.PairingKeySaved += OnPairingKeySaved;
+        _mainWindow.CopyPairingTextRequested += CopyPairingTextLocally;
         _mainWindow.AutoStartChanged += OnAutoStartChanged;
         _mainWindow.QuickPopupConfigChanged += OnQuickPopupConfigChanged;
         _mainWindow.HistoryRecopyRequested += OnHistoryRecopyRequested;
@@ -261,13 +264,7 @@ public partial class App : System.Windows.Application
             AppSettingsStore.Save(_settings);
             _mainWindow?.LoadSettingsIntoForm(_settings);
 
-            if (_syncEngine is not null)
-            {
-                await _syncEngine.DisposeAsync().ConfigureAwait(true);
-                _syncEngine = null;
-            }
-
-            StartSyncEngine(_settings);
+            await RestartSyncEngineAsync().ConfigureAwait(true);
             _syncEngine?.ConnectOutboundLanPeer(device.DeviceId, device.Host, device.WsPort);
             _mainWindow?.ShowNotice($"已与 {device.DeviceName} 配对成功并建立连接");
         }
@@ -407,6 +404,20 @@ public partial class App : System.Windows.Application
                 _mainWindow?.ShowNotice(res.ErrorMessage);
         }
 
+        await RestartSyncEngineAsync().ConfigureAwait(true);
+    }
+
+    private async void OnPairingKeySaved(string key)
+    {
+        _settings = _settings.WithSyncKey(key);
+        AppSettingsStore.Save(_settings);
+        _mainWindow?.LoadPairingSettings(_settings);
+        await RestartSyncEngineAsync().ConfigureAwait(true);
+        _mainWindow?.ShowNotice("配对口令已保存，二维码已更新");
+    }
+
+    private async Task RestartSyncEngineAsync()
+    {
         if (_syncEngine is not null)
         {
             await _syncEngine.DisposeAsync().ConfigureAwait(true);
@@ -433,6 +444,14 @@ public partial class App : System.Windows.Application
             if (err is not null)
                 _mainWindow?.ShowNotice(err);
         }
+    }
+
+    private async void CopyPairingTextLocally(string text, string notice)
+    {
+        if (_clipboardMonitor is null) return;
+        var copied = await _clipboardMonitor.CopyLocalHistoryAsync(
+            ProtocolConstants.KindText, ProtocolConstants.MimeTextPlain, text, null, null, null);
+        _mainWindow?.ShowNotice(copied ? notice : "复制失败，请重试");
     }
 
     private async void OnHistoryRecopyRequested(SyncHistoryItem item)

@@ -23,6 +23,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
@@ -99,16 +100,11 @@ class MainActivity : AppCompatActivity() {
 
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@registerForActivityResult
-        PairingUri.parse(raw).onSuccess { info ->
-            val hasRelay = !info.relayUrl.isNullOrBlank()
-            binding.etSyncKey.setText(info.syncKey)
-            binding.switchRelayEnabled.isChecked = hasRelay
-            binding.layoutRelayFields.visibility = if (hasRelay) View.VISIBLE else View.GONE
-            binding.etRelayUrl.setText(info.relayUrl.orEmpty())
-            binding.etRelayToken.setText(info.relayToken.orEmpty())
-            binding.etLanHint.setText(info.lanEndpoint.orEmpty())
-            saveSettingsFromUi()
-            Toast.makeText(this, "扫码配对成功，正在连接...", Toast.LENGTH_SHORT).show()
+        PairingUri.parse(raw).mapCatching { info ->
+            app.configStore.current.withScannedPairing(info)
+        }.onSuccess { updated ->
+            loadConnectionFields(updated)
+            savePairing(updated)
         }.onFailure { err ->
             Toast.makeText(this, err.message ?: "无效的二维码", Toast.LENGTH_LONG).show()
         }
@@ -305,7 +301,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnPushNow.setOnClickListener {
             if (app.configStore.current.syncKey.isBlank()) {
                 selectTab(MainTab.PAIRING)
-                Toast.makeText(this, "请先在“配对”页扫描二维码配对", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "请先扫码、输入配对口令或选择局域网设备", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             val captured = app.clipboardController.readForegroundClipboard()
@@ -320,7 +316,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnPickFiles.setOnClickListener {
             if (app.configStore.current.syncKey.isBlank()) {
                 selectTab(MainTab.PAIRING)
-                Toast.makeText(this, "请先在“配对”页扫描二维码连接电脑", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "请先扫码、输入配对口令或选择局域网设备", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             filePickerLauncher.launch(arrayOf("*/*"))
@@ -445,20 +441,32 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
 
-        binding.btnCopySyncKey.setOnClickListener {
-            val key = binding.etSyncKey.text?.toString()?.trim().orEmpty()
-            if (key.isNotBlank()) {
-                app.clipboardController.copyFromHistoryLocally(
-                    ProtocolConstants.KIND_TEXT,
-                    ProtocolConstants.MIME_TEXT_PLAIN,
-                    key,
-                    null,
-                    null
-                )
-                Toast.makeText(this, "已复制同步分组口令，粘贴到其他设备即可自动同组", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "当前尚未填写同步分组口令", Toast.LENGTH_SHORT).show()
+        binding.etSyncKey.doAfterTextChanged {
+            binding.tilSyncKey.error = null
+            updatePairingActions()
+        }
+        binding.btnCancelSyncKey.setOnClickListener {
+            binding.etSyncKey.setText(app.configStore.current.syncKey)
+            finishEditingKey()
+        }
+        binding.btnSaveSyncKey.setOnClickListener {
+            val updated = try {
+                app.configStore.current.withPairingKey(binding.etSyncKey.text.toString())
+            } catch (err: IllegalArgumentException) {
+                binding.tilSyncKey.error = err.message
+                return@setOnClickListener
             }
+            savePairing(updated)
+        }
+        binding.btnCopySyncKey.setOnClickListener {
+            app.clipboardController.copyFromHistoryLocally(
+                ProtocolConstants.KIND_TEXT,
+                ProtocolConstants.MIME_TEXT_PLAIN,
+                app.configStore.current.syncKey,
+                null,
+                null
+            )
+            Toast.makeText(this, "已复制配对口令", Toast.LENGTH_SHORT).show()
         }
 
         binding.btnShareTodayLog.setOnClickListener {
@@ -599,7 +607,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 binding.viewStatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
                 binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(haloColor)
-                binding.tvGroupId.text = if (snap.groupId.isBlank()) "组 ID: 未配置" else "组 ID: ${snap.groupId}"
+                binding.tvGroupId.text = snap.groupId.ifBlank { "尚未配对" }
                 binding.btnCopyGroupId.visibility = if (snap.groupId.isBlank()) View.GONE else View.VISIBLE
 
                 val showReconnect = snap.level == StatusLevel.Connecting ||
@@ -640,7 +648,7 @@ class MainActivity : AppCompatActivity() {
                         binding.tvEmptyRelayPeers.visibility = View.VISIBLE
                         binding.layoutRelayPeersList.visibility = View.GONE
                         binding.tvEmptyRelayPeers.text = if (snap.relayLevel == RelayStatusLevel.Connected) {
-                            "当前中转站已连接，暂未检测到其他同组设备上线"
+                            "请确认其他设备已上线，并使用相同的中转地址和配对口令。"
                         } else {
                             snap.relayDetailText
                         }
@@ -877,17 +885,43 @@ class MainActivity : AppCompatActivity() {
         applyFilterChipStyle(binding.chipRetentionForever, selectedRetentionHours == 0)
     }
 
+    private fun updatePairingActions() {
+        val saved = app.configStore.current.syncKey
+        val changed = binding.etSyncKey.text.toString().trim() != saved
+        binding.btnCopySyncKey.visibility = if (!changed && saved.isNotBlank()) View.VISIBLE else View.GONE
+        binding.pairingActions.visibility = if (changed) View.VISIBLE else View.GONE
+        binding.tvChangeGroupHint.visibility = if (changed && saved.isNotBlank()) View.VISIBLE else View.GONE
+    }
+
+    private fun finishEditingKey() {
+        binding.etSyncKey.clearFocus()
+        WindowCompat.getInsetsController(window, binding.root).hide(WindowInsetsCompat.Type.ime())
+    }
+
+    private fun savePairing(updated: AppConfig) {
+        app.configStore.save(updated)
+        binding.etSyncKey.setText(updated.syncKey)
+        finishEditingKey()
+        app.syncEngine.applyConfigAndRestart(updated)
+        Toast.makeText(this, "配对口令已保存，正在连接…", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun loadConnectionFields(config: AppConfig) {
+        binding.switchRelayEnabled.isChecked = config.relayEnabled
+        binding.layoutRelayFields.visibility = if (config.relayEnabled) View.VISIBLE else View.GONE
+        binding.etRelayUrl.setText(config.relayUrl)
+        updateRelayUrlPreview(config.relayUrl)
+        binding.etRelayToken.setText(config.relayToken)
+        binding.etLanHint.setText(config.lanHint)
+    }
+
     private fun loadConfigIntoUi(config: AppConfig) {
         loadingSettingsUi = true
         try {
             binding.etDeviceName.setText(config.deviceName)
             binding.etSyncKey.setText(config.syncKey)
-            binding.switchRelayEnabled.isChecked = config.relayEnabled
-            binding.layoutRelayFields.visibility = if (config.relayEnabled) View.VISIBLE else View.GONE
-            binding.etRelayUrl.setText(config.relayUrl)
-            updateRelayUrlPreview(config.relayUrl)
-            binding.etRelayToken.setText(config.relayToken)
-            binding.etLanHint.setText(config.lanHint)
+            updatePairingActions()
+            loadConnectionFields(config)
             binding.switchExcludeFromRecents.isChecked = config.excludeFromRecents
             binding.switchSyncEnabled.isChecked = config.syncEnabled
             selectRetentionHours(config.historyRetentionHours)
@@ -897,12 +931,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveSettingsFromUi() {
-        val syncKey = binding.etSyncKey.text.toString().trim()
-        if (syncKey.length < 8) {
-            Toast.makeText(this, "同步分组口令至少 8 位（同组设备需填写一致，或直接扫码导入）", Toast.LENGTH_SHORT).show()
-            return
-        }
-
         val relayEnabled = binding.switchRelayEnabled.isChecked
         val relayUrl = binding.etRelayUrl.text.toString().trim()
         if (relayEnabled) {
@@ -917,7 +945,6 @@ class MainActivity : AppCompatActivity() {
         val cur = app.configStore.current
         val updated = cur.copy(
             deviceName = binding.etDeviceName.text.toString().trim().ifBlank { cur.deviceName },
-            syncKey = syncKey,
             relayEnabled = relayEnabled,
             relayUrl = relayUrl,
             relayToken = binding.etRelayToken.text.toString().trim(),
@@ -934,7 +961,8 @@ class MainActivity : AppCompatActivity() {
             app.historyStore.setRetentionHours(updated.historyRetentionHours)
         }
         app.syncEngine.applyConfigAndRestart(updated)
-        Toast.makeText(this, "设置已保存并重新连接", Toast.LENGTH_SHORT).show()
+        val notice = if (updated.syncKey.isBlank()) "设置已保存，请到「配对」页连接设备" else "设置已保存并重新连接"
+        Toast.makeText(this, notice, Toast.LENGTH_SHORT).show()
     }
 
     private fun updateRelayUrlPreview(rawInput: String) {

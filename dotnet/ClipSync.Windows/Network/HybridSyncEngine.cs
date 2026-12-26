@@ -350,7 +350,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 relayPeers.Count > 0 ? $"已连接 · {relayPeers.Count}台" : "已连接",
                 relayPeers.Count > 0
                     ? $"已连上中转服务（在线：{names}）"
-                    : "已连上中转服务（暂无其他同组设备在线，请确认各端「同步分组口令」一致）"),
+                    : "已连接中转站，暂无同组设备在线。请在「设备配对」页确认各端配对口令一致。"),
             WsClientState.AuthFailed => (
                 RelayStatusLevel.Error,
                 "认证失败",

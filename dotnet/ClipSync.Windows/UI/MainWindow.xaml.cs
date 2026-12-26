@@ -45,7 +45,7 @@ public partial class MainWindow : Window
     private bool _isLoadingHistoryPage;
     private string _historySearchQuery = string.Empty;
     private string _historyKindFilter = "all"; // "all" | "text" | "image"
-    private AppSettings _settings;
+    private AppSettings _settings = new();
     private string _currentGroupId = string.Empty;
     private string _currentPairingUri = string.Empty;
     private RelayStatusLevel _lastRelayLevel = RelayStatusLevel.Disabled;
@@ -55,6 +55,8 @@ public partial class MainWindow : Window
     public event Action? ReconnectClicked;
     public event Action? TogglePauseClicked;
     public event Action<AppSettings>? SettingsSaved;
+    public event Action<string>? PairingKeySaved;
+    public event Action<string, string>? CopyPairingTextRequested;
     public event Action<bool>? AutoStartChanged;
     public event Action<bool, string>? QuickPopupConfigChanged;
     public event Action<SyncHistoryItem>? HistoryRecopyRequested;
@@ -69,7 +71,6 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Icon = CreateAppWindowIcon();
-        _settings = initialSettings;
         _historyDb = historyDb;
 
         _historySearchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
@@ -236,7 +237,7 @@ public partial class MainWindow : Window
             RelayPeersList.Visibility = hasRelayPeers ? Visibility.Visible : Visibility.Collapsed;
             EmptyRelayPeersState.Visibility = hasRelayPeers ? Visibility.Collapsed : Visibility.Visible;
             EmptyRelayPeersText.Text = snapshot.RelayLevel == RelayStatusLevel.Connected
-                ? "当前中转站已连接，暂未检测到其他同组设备上线（请确认另一台设备也开启了同一中转地址）。"
+                ? "请确认其他设备已上线，并使用相同的中转地址和配对口令。"
                 : snapshot.RelayDetailText;
         }
 
@@ -506,16 +507,27 @@ public partial class MainWindow : Window
         });
     }
 
+    public void LoadPairingSettings(AppSettings settings)
+    {
+        var keyChanged = _settings.SyncKey != settings.SyncKey;
+        _settings = settings;
+        if (keyChanged)
+        {
+            SyncKeyBox.Text = settings.SyncKey;
+            UpdatePairingActions();
+        }
+        RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
+    }
+
     public void LoadSettingsIntoForm(AppSettings settings)
     {
-        _settings = settings;
         Dispatcher.Invoke(() =>
         {
+            LoadPairingSettings(settings);
             _loadingSettingsForm = true;
             try
             {
                 DeviceNameBox.Text = settings.DeviceName;
-                SyncKeyBox.Text = settings.SyncKey;
                 RelayEnabledCheck.IsChecked = settings.RelayEnabled;
                 RelayConfigPanel.Visibility = settings.RelayEnabled ? Visibility.Visible : Visibility.Collapsed;
                 RelayUrlBox.Text = settings.RelayUrl;
@@ -532,7 +544,6 @@ public partial class MainWindow : Window
 
                 _ = PruneExpiredHistoryAsync();
                 UpdateHistoryEmptyState();
-                RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
             }
             finally
             {
@@ -693,8 +704,8 @@ public partial class MainWindow : Window
             : NavFiles.IsChecked == true
                 ? ("文件传输", "支持拖拽或多选流式发送，无文件大小上限")
                 : NavPairing.IsChecked == true
-                    ? ("设备配对", "扫描局域网设备手动选择连接，或扫码快速配对")
-                    : ("系统设置", "常规、接收路径、安全密钥与中转配置");
+                    ? ("设备配对", "使用配对口令、扫码或选择局域网设备连接")
+                    : ("系统设置", "常规、接收路径、中转与高级选项");
 
         if (NavPairing.IsChecked == true)
             ScanLanDevicesRequested?.Invoke();
@@ -1215,25 +1226,47 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnSyncKeyChanged(object sender, TextChangedEventArgs e) => UpdatePairingActions();
+
+    private void UpdatePairingActions()
+    {
+        var changed = SyncKeyBox.Text.Trim() != _settings.SyncKey;
+        PairingActions.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
+        CopySyncKeyButton.IsEnabled = !changed && !string.IsNullOrWhiteSpace(_settings.SyncKey);
+    }
+
     private void OnCopySyncKeyClick(object sender, RoutedEventArgs e)
     {
-        var key = SyncKeyBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(key)) return;
-        System.Windows.Clipboard.SetText(key);
-        ShowNotice("已复制同步分组口令，粘贴到其他设备保存即可自动同组");
+        CopyPairingTextRequested?.Invoke(_settings.SyncKey, "已复制配对口令");
     }
 
     private void OnRegenerateKeyClick(object sender, RoutedEventArgs e)
     {
         SyncKeyBox.Text = SyncCrypto.GenerateSyncKey();
-        ShowNotice("已生成新同步分组口令，点击「保存设置并重连」后生效（其他设备需同步更新或重新扫码）");
+    }
+
+    private void OnCancelSyncKeyClick(object sender, RoutedEventArgs e)
+    {
+        SyncKeyBox.Text = _settings.SyncKey;
+    }
+
+    private void OnSaveSyncKeyClick(object sender, RoutedEventArgs e)
+    {
+        var key = SyncKeyBox.Text.Trim();
+        if (key.Length < 8)
+        {
+            ShowNotice("配对口令至少需要 8 位");
+            SyncKeyBox.Focus();
+            return;
+        }
+        if (key != _settings.SyncKey)
+            PairingKeySaved?.Invoke(key);
     }
 
     private void OnCopyGroupIdClick(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrWhiteSpace(_currentGroupId)) return;
-        System.Windows.Clipboard.SetText(_currentGroupId);
-        ShowNotice("已复制组 ID（可用于中转端 CLIPSYNC_ALLOWED_GROUPS）");
+        CopyPairingTextRequested?.Invoke(_currentGroupId, "已复制组 ID，可用于中转站白名单");
     }
 
     private void OnCopyLanEndpointClick(object sender, RoutedEventArgs e)
@@ -1247,8 +1280,7 @@ public partial class MainWindow : Window
     private void OnCopyPairingUriClick(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrWhiteSpace(_currentPairingUri)) return;
-        System.Windows.Clipboard.SetText(_currentPairingUri);
-        ShowNotice("已复制配对链接");
+        CopyPairingTextRequested?.Invoke(_currentPairingUri, "已复制配对链接");
     }
 
     private void OnAutoStartSettingChanged(object sender, RoutedEventArgs e)
@@ -1323,13 +1355,6 @@ public partial class MainWindow : Window
 
     private void OnSaveSettingsClick(object sender, RoutedEventArgs e)
     {
-        var syncKey = SyncKeyBox.Text.Trim();
-        if (syncKey.Length < 8)
-        {
-            ShowNotice("同步分组口令长度至少 8 位（同组设备需填写一致）");
-            return;
-        }
-
         var relayEnabled = RelayEnabledCheck.IsChecked == true;
         var relayUrl = RelayUrlBox.Text.Trim();
         if (relayEnabled && !RelayUrlNormalizer.TryNormalize(relayUrl, out _, out var relayErr))
@@ -1358,7 +1383,7 @@ public partial class MainWindow : Window
         {
             DeviceId = _settings.DeviceId,
             DeviceName = string.IsNullOrWhiteSpace(DeviceNameBox.Text) ? Environment.MachineName : DeviceNameBox.Text.Trim(),
-            SyncKey = syncKey,
+            SyncKey = _settings.SyncKey,
             RelayEnabled = relayEnabled,
             RelayUrl = relayUrl,
             RelayToken = RelayTokenBox.Text.Trim(),

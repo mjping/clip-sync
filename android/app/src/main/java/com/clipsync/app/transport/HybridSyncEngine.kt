@@ -119,7 +119,7 @@ class HybridSyncEngine(
     private var networkCallbackRegistered = false
 
     private val _status = MutableStateFlow(
-        SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫描局域网设备手动选择连接，或扫码配对", "")
+        SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫码、输入配对口令或选择局域网设备", "")
     )
     val status: StateFlow<SyncStatusSnapshot> = _status.asStateFlow()
 
@@ -166,14 +166,14 @@ class HybridSyncEngine(
 
         if (config.syncKey.isBlank()) {
             keys = null
-            _status.value = SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请先扫描电脑端二维码完成配对", "")
+            _status.value = SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫码、输入配对口令或选择局域网设备", "")
             return
         }
 
         val derived = runCatching { SyncCrypto.deriveKeys(config.syncKey) }.getOrNull()
         if (derived == null) {
             keys = null
-            _status.value = SyncStatusSnapshot(StatusLevel.Error, "密钥无效", "请重新扫码或输入同步密钥", "")
+            _status.value = SyncStatusSnapshot(StatusLevel.Error, "配对口令无效", "请重新扫码或输入配对口令", "")
             return
         }
         keys = derived
@@ -230,7 +230,7 @@ class HybridSyncEngine(
     }
 
     fun connectToLanDevice(device: ScannedLanDevice): String? {
-        val derived = keys ?: return "当前未配对，请先点击配对或扫码导入密钥"
+        val derived = keys ?: return "请先在「配对」页连接设备"
         if (device.wsPort <= 0) return "目标设备不支持作为局域网服务端接入"
         val endpoint = device.endpoint
         val config = configStore.current
@@ -874,7 +874,7 @@ class HybridSyncEngine(
                 RelayStatusLevel.Connected,
                 if (peerCount > 0) "已连接 · ${peerCount}台" else "已连接",
                 if (peerCount > 0) "已连上中转服务（在线：$names）"
-                else "已连上中转服务（暂无其他同组设备在线，请确认各端「同步分组口令」一致）"
+                else "已连接中转站，暂无同组设备在线。请在「配对」页确认各端配对口令一致。"
             )
             WsClientState.AuthFailed -> Triple(
                 RelayStatusLevel.Error,
@@ -903,7 +903,7 @@ class HybridSyncEngine(
         val config = configStore.current
         val derived = keys
         if (derived == null) {
-            _status.value = SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫描电脑端二维码完成配对", "")
+            _status.value = SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫码、输入配对口令或选择局域网设备", "")
             return
         }
 

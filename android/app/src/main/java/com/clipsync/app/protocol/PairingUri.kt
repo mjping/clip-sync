@@ -43,7 +43,7 @@ object PairingUri {
             }
             val syncKey = params["k"]?.trim()
             if (syncKey.isNullOrEmpty()) {
-                return Result.failure(IllegalArgumentException("二维码缺少同步密钥"))
+                return Result.failure(IllegalArgumentException("二维码缺少配对口令"))
             }
             Result.success(
                 PairingInfo(
