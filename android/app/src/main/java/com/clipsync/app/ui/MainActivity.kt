@@ -38,6 +38,7 @@ import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
+import com.clipsync.app.protocol.RelayUrlNormalizer
 import com.clipsync.app.service.SyncForegroundService
 import com.clipsync.app.transport.ScannedLanDevice
 import com.clipsync.app.transport.StatusLevel
@@ -378,6 +379,11 @@ class MainActivity : AppCompatActivity() {
 
         binding.switchRelayEnabled.setOnCheckedChangeListener { _, isChecked ->
             binding.layoutRelayFields.visibility = if (isChecked) View.VISIBLE else View.GONE
+            updateRelayUrlPreview(binding.etRelayUrl.text?.toString().orEmpty())
+        }
+
+        binding.etRelayUrl.doAfterTextChanged { editable ->
+            updateRelayUrlPreview(editable?.toString().orEmpty())
         }
 
         binding.headerAdvancedSettings.setOnClickListener {
@@ -716,6 +722,7 @@ class MainActivity : AppCompatActivity() {
         binding.switchRelayEnabled.isChecked = config.relayEnabled
         binding.layoutRelayFields.visibility = if (config.relayEnabled) View.VISIBLE else View.GONE
         binding.etRelayUrl.setText(config.relayUrl)
+        updateRelayUrlPreview(config.relayUrl)
         binding.etRelayToken.setText(config.relayToken)
         binding.etLanHint.setText(config.lanHint)
         binding.switchAutoStart.isChecked = config.autoStartOnBoot
@@ -732,12 +739,13 @@ class MainActivity : AppCompatActivity() {
 
         val relayEnabled = binding.switchRelayEnabled.isChecked
         val relayUrl = binding.etRelayUrl.text.toString().trim()
-        if (relayEnabled &&
-            !relayUrl.startsWith("ws://", ignoreCase = true) &&
-            !relayUrl.startsWith("wss://", ignoreCase = true)
-        ) {
-            Toast.makeText(this, "已开启中转服务，请填写以 ws:// 或 wss:// 开头的中转地址", Toast.LENGTH_SHORT).show()
-            return
+        if (relayEnabled) {
+            val normalized = RelayUrlNormalizer.normalize(relayUrl)
+            if (normalized.isFailure) {
+                val msg = normalized.exceptionOrNull()?.message ?: "已开启中转服务，请填写有效的域名或 IP:端口"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                return
+            }
         }
 
         val cur = app.configStore.current
@@ -759,6 +767,22 @@ class MainActivity : AppCompatActivity() {
         }
         app.syncEngine.applyConfigAndRestart(updated)
         Toast.makeText(this, "设置已保存并重新连接", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateRelayUrlPreview(rawInput: String) {
+        val raw = rawInput.trim()
+        if (raw.isEmpty()) {
+            binding.tilRelayUrl.error = null
+            binding.tilRelayUrl.helperText = "直接填域名默认 wss，填 IP:端口默认 ws，自动补全 /ws"
+            return
+        }
+        val res = RelayUrlNormalizer.normalize(raw)
+        res.onSuccess { normalized ->
+            binding.tilRelayUrl.error = null
+            binding.tilRelayUrl.helperText = "实际连接：$normalized"
+        }.onFailure { err ->
+            binding.tilRelayUrl.error = err.message ?: "中转地址格式不正确"
+        }
     }
 
     private fun refreshBatteryWhitelistVisibility() {

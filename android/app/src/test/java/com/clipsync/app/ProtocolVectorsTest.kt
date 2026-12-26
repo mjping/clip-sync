@@ -22,6 +22,7 @@ import com.clipsync.app.protocol.PairSecretsPayload
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
+import com.clipsync.app.protocol.RelayUrlNormalizer
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -286,6 +287,47 @@ class ProtocolVectorsTest {
         val decryptedFinal = SyncCrypto.decryptFileFinal(keys, baseNonce, doneMsg)
         assertEquals(shaHex, decryptedFinal.sha256)
         assertEquals(totalBytes, decryptedFinal.totalBytes)
+    }
+
+    @Test
+    fun relayUrlNormalizerAcceptsDomainsIpPortsHttpHttpsAndFullWsUrls() {
+        val validCases = listOf(
+            "clip.example.com" to "wss://clip.example.com/ws",
+            "Clip.Example.COM/" to "wss://clip.example.com/ws",
+            "clip.example.com:8443" to "wss://clip.example.com:8443/ws",
+            "clip.example.com:443" to "wss://clip.example.com/ws",
+            "clip.example.com:80" to "ws://clip.example.com/ws",
+            "clip.example.com/custom/ws" to "wss://clip.example.com/custom/ws",
+            "https://clip.example.com" to "wss://clip.example.com/ws",
+            "http://104.168.46.27:19528" to "ws://104.168.46.27:19528/ws",
+            "104.168.46.27:19528" to "ws://104.168.46.27:19528/ws",
+            "104.168.46.27:19528/" to "ws://104.168.46.27:19528/ws",
+            "104.168.46.27:443" to "wss://104.168.46.27/ws",
+            "104.168.46.27" to "ws://104.168.46.27/ws",
+            "localhost:5000" to "ws://localhost:5000/ws",
+            "[::1]:5000" to "ws://[::1]:5000/ws",
+            "wss://clip.example.com/ws" to "wss://clip.example.com/ws",
+            "ws://1.2.3.4:19528" to "ws://1.2.3.4:19528/ws"
+        )
+        for ((input, expected) in validCases) {
+            val res = RelayUrlNormalizer.normalize(input)
+            assertTrue("Expected '$input' to succeed: ${res.exceptionOrNull()?.message}", res.isSuccess)
+            assertEquals(expected, res.getOrThrow())
+        }
+
+        val invalidCases = listOf(
+            "",
+            "   ",
+            "ftp://clip.example.com",
+            "clip example.com",
+            "104.168.46.27:99999",
+            "999.1.2.3:19528",
+            "1.2.3.4:",
+            "https://"
+        )
+        for (bad in invalidCases) {
+            assertTrue("Expected '$bad' to fail", RelayUrlNormalizer.normalize(bad).isFailure)
+        }
     }
 
     @Test

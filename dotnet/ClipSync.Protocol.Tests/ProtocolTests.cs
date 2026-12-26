@@ -253,6 +253,55 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void RelayUrlNormalizer_AcceptsDomainsIpPortsHttpHttpsAndFullWsUrls()
+    {
+        var validCases = new (string Input, string Expected)[]
+        {
+            ("clip.example.com", "wss://clip.example.com/ws"),
+            ("Clip.Example.COM/", "wss://clip.example.com/ws"),
+            ("clip.example.com:8443", "wss://clip.example.com:8443/ws"),
+            ("clip.example.com:443", "wss://clip.example.com/ws"),
+            ("clip.example.com:80", "ws://clip.example.com/ws"),
+            ("clip.example.com/custom/ws", "wss://clip.example.com/custom/ws"),
+            ("https://clip.example.com", "wss://clip.example.com/ws"),
+            ("http://104.168.46.27:19528", "ws://104.168.46.27:19528/ws"),
+            ("104.168.46.27:19528", "ws://104.168.46.27:19528/ws"),
+            ("104.168.46.27:19528/", "ws://104.168.46.27:19528/ws"),
+            ("104.168.46.27:443", "wss://104.168.46.27/ws"),
+            ("104.168.46.27", "ws://104.168.46.27/ws"),
+            ("localhost:5000", "ws://localhost:5000/ws"),
+            ("[::1]:5000", "ws://[::1]:5000/ws"),
+            ("wss://clip.example.com/ws", "wss://clip.example.com/ws"),
+            ("ws://1.2.3.4:19528", "ws://1.2.3.4:19528/ws")
+        };
+
+        foreach (var (input, expected) in validCases)
+        {
+            Assert.True(RelayUrlNormalizer.TryNormalize(input, out var actual, out var error), $"Expected '{input}' to succeed, got: {error}");
+            Assert.Null(error);
+            Assert.Equal(expected, actual);
+        }
+
+        var invalidCases = new[]
+        {
+            "",
+            "   ",
+            "ftp://clip.example.com",
+            "clip example.com",
+            "104.168.46.27:99999",
+            "999.1.2.3:19528",
+            "1.2.3.4:",
+            "https://"
+        };
+
+        foreach (var bad in invalidCases)
+        {
+            Assert.False(RelayUrlNormalizer.TryNormalize(bad, out _, out var error), $"Expected '{bad}' to fail");
+            Assert.False(string.IsNullOrWhiteSpace(error));
+        }
+    }
+
+    [Fact]
     public void PairingUri_RoundTrip_PreservesFields()
     {
         var uri = PairingUri.Encode("myKey_123-abc", "wss://relay.example.com/ws", "tok+123", "192.168.1.10:19527");

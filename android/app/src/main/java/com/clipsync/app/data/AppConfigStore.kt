@@ -5,6 +5,7 @@ import android.os.Build
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
+import com.clipsync.app.protocol.RelayUrlNormalizer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,7 +27,7 @@ data class AppConfig(
     val syncEnabled: Boolean,
     val historyRetentionHours: Int = DEFAULT_HISTORY_RETENTION_HOURS
 ) {
-    val effectiveRelayUrl: String get() = if (relayEnabled) relayUrl.trim() else ""
+    val effectiveRelayUrl: String get() = if (relayEnabled) RelayUrlNormalizer.normalizeOrEmpty(relayUrl) else ""
     val effectiveRelayToken: String get() = if (relayEnabled) relayToken.trim() else ""
 
     companion object {

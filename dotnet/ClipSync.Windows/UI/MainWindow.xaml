@@ -1503,8 +1503,15 @@
                                         <TextBlock Text="中转服务地址" Style="{StaticResource FieldLabel}"/>
                                         <TextBox x:Name="RelayUrlBox"
                                                  Style="{StaticResource ModernTextBox}"
-                                                 Tag="如 wss://clip.example.com/ws"
-                                                 Margin="0,0,0,12"/>
+                                                 Tag="填写域名或 IP:端口（如 clip.example.com 或 1.2.3.4:19528）"
+                                                 TextChanged="OnRelayUrlTextChanged"
+                                                 Margin="0,0,0,5"/>
+                                        <TextBlock x:Name="RelayUrlPreviewText"
+                                                   Text="直接填域名默认加密 wss，填 IP:端口默认 ws，自动补全 /ws"
+                                                   FontSize="11"
+                                                   Foreground="#8A94A6"
+                                                   TextWrapping="Wrap"
+                                                   Margin="2,0,0,12"/>
 
                                         <TextBlock Text="中转访问令牌（可选）" Style="{StaticResource FieldLabel}"/>
                                         <TextBox x:Name="RelayTokenBox"

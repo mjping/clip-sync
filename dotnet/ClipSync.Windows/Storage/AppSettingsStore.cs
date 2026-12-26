@@ -30,7 +30,7 @@ public sealed class AppSettings
     public string AlternatePopupShortcut { get; set; } = ShortcutAltV;
 
     [JsonIgnore]
-    public string EffectiveRelayUrl => RelayEnabled ? RelayUrl.Trim() : string.Empty;
+    public string EffectiveRelayUrl => RelayEnabled ? RelayUrlNormalizer.NormalizeOrEmpty(RelayUrl) : string.Empty;
 
     [JsonIgnore]
     public string EffectiveRelayToken => RelayEnabled ? RelayToken.Trim() : string.Empty;

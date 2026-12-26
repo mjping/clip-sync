@@ -1086,11 +1086,14 @@
                             android:visibility="gone">
 
                             <com.google.android.material.textfield.TextInputLayout
+                                android:id="@+id/tilRelayUrl"
                                 style="@style/Widget.ClipSync.TextInputLayout"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:layout_marginBottom="10dp"
-                                android:hint="中转服务地址（如 wss://clip.example.com/ws）">
+                                android:hint="中转地址（如 clip.example.com 或 1.2.3.4:19528）"
+                                app:helperText="直接填域名默认 wss，填 IP:端口默认 ws，自动补全 /ws"
+                                app:helperTextEnabled="true">
 
                                 <com.google.android.material.textfield.TextInputEditText
                                     android:id="@+id/etRelayUrl"

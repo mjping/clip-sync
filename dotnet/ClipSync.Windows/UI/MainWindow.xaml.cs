@@ -412,6 +412,7 @@ public partial class MainWindow : Window
                 RelayEnabledCheck.IsChecked = settings.RelayEnabled;
                 RelayConfigPanel.Visibility = settings.RelayEnabled ? Visibility.Visible : Visibility.Collapsed;
                 RelayUrlBox.Text = settings.RelayUrl;
+                UpdateRelayUrlPreview();
                 RelayTokenBox.Text = settings.RelayToken;
                 LanWsPortBox.Text = settings.LanWsPort.ToString();
                 LanUdpPortBox.Text = settings.LanUdpPort.ToString();
@@ -1167,6 +1168,36 @@ public partial class MainWindow : Window
         RelayConfigPanel.Visibility = RelayEnabledCheck.IsChecked == true
             ? Visibility.Visible
             : Visibility.Collapsed;
+        UpdateRelayUrlPreview();
+    }
+
+    private void OnRelayUrlTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsInitialized) return;
+        UpdateRelayUrlPreview();
+    }
+
+    private void UpdateRelayUrlPreview()
+    {
+        if (RelayUrlPreviewText is null || RelayUrlBox is null) return;
+        var raw = RelayUrlBox.Text.Trim();
+        if (string.IsNullOrEmpty(raw))
+        {
+            RelayUrlPreviewText.Text = "直接填域名默认加密 wss，填 IP:端口默认 ws，自动补全 /ws";
+            RelayUrlPreviewText.Foreground = new SolidColorBrush(MediaColor.FromRgb(138, 148, 166));
+            return;
+        }
+
+        if (RelayUrlNormalizer.TryNormalize(raw, out var normalized, out var err))
+        {
+            RelayUrlPreviewText.Text = $"实际连接地址：{normalized}";
+            RelayUrlPreviewText.Foreground = new SolidColorBrush(MediaColor.FromRgb(4, 120, 87));
+        }
+        else
+        {
+            RelayUrlPreviewText.Text = err ?? "中转地址格式不正确";
+            RelayUrlPreviewText.Foreground = new SolidColorBrush(MediaColor.FromRgb(220, 38, 38));
+        }
     }
 
     private void OnToggleAdvancedSettingsClick(object sender, RoutedEventArgs e)
@@ -1187,10 +1218,9 @@ public partial class MainWindow : Window
 
         var relayEnabled = RelayEnabledCheck.IsChecked == true;
         var relayUrl = RelayUrlBox.Text.Trim();
-        if (relayEnabled &&
-            (!Uri.TryCreate(relayUrl, UriKind.Absolute, out var uri) || uri.Scheme is not ("ws" or "wss")))
+        if (relayEnabled && !RelayUrlNormalizer.TryNormalize(relayUrl, out _, out var relayErr))
         {
-            ShowNotice("已开启中转服务，请填写以 ws:// 或 wss:// 开头的中转地址");
+            ShowNotice(relayErr ?? "已开启中转服务，请填写有效的域名或 IP:端口");
             return;
         }
 
