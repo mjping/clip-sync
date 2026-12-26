@@ -4,6 +4,8 @@ import com.clipsync.app.clipboard.AndroidClipboardController
 import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.DailyFileLogger
+import com.clipsync.app.data.HistoryStore
+import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.protocol.BinaryChunkCodec
 import com.clipsync.app.protocol.ChunkReassembler
 import com.clipsync.app.protocol.FileChunkHeader
@@ -394,6 +396,59 @@ class ProtocolVectorsTest {
             assertTrue(day2File.exists())
             assertTrue(day2File.readText().contains("next day entry"))
             logger.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun historyStoreKeepsOnlyLatestPendingBackfill() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "clipsync-hist-${UUID.randomUUID()}")
+        try {
+            val store = HistoryStore(tempDir)
+            fun makeItem(id: String) = SyncHistoryItem(
+                eventId = id,
+                timeMillis = 1000L,
+                isIncoming = false,
+                kind = ProtocolConstants.KIND_TEXT,
+                mime = ProtocolConstants.MIME_TEXT_PLAIN,
+                senderName = "Phone",
+                previewText = id,
+                fullText = id,
+                imageFilePath = null,
+                byteSize = id.length,
+                transportLabel = "发送中",
+                statusLabel = "发送中..."
+            )
+
+            store.add(makeItem("e1"))
+            store.updateStatus("e1", "离线", "待重连补发", isError = true, isPendingBackfill = true)
+
+            store.add(makeItem("e2"))
+            store.supersedePendingBackfill(exceptEventId = "e2")
+            store.updateStatus("e2", "离线", "待重连补发", isError = true, isPendingBackfill = true)
+
+            val afterSecond = store.items.value.associateBy { it.eventId }
+            assertEquals("未发送(已覆盖)", afterSecond["e1"]!!.statusLabel)
+            assertFalse(afterSecond["e1"]!!.isPendingBackfill)
+            assertEquals("待重连补发", afterSecond["e2"]!!.statusLabel)
+            assertTrue(afterSecond["e2"]!!.isPendingBackfill)
+
+            // Reconnect backfill succeeds for e2
+            store.resolvePendingBackfill("e2", "局域网", "重连已补发", isError = false, keepPendingBackfill = false)
+            val afterDeliver = store.items.value.associateBy { it.eventId }
+            assertEquals("局域网", afterDeliver["e2"]!!.transportLabel)
+            assertEquals("重连已补发", afterDeliver["e2"]!!.statusLabel)
+            assertFalse(afterDeliver["e2"]!!.isError)
+            assertFalse(afterDeliver["e2"]!!.isPendingBackfill)
+
+            // Relay-cached item superseded by newer remote clip
+            store.add(makeItem("e3"))
+            store.updateStatus("e3", "中转", "已缓存(待补发)", isError = false, isPendingBackfill = true)
+            store.supersedePendingBackfill(exceptEventId = "e4")
+            val afterRemote = store.items.value.associateBy { it.eventId }
+            assertEquals("未送达(已覆盖)", afterRemote["e3"]!!.statusLabel)
+            assertFalse(afterRemote["e3"]!!.isPendingBackfill)
         } finally {
             tempDir.deleteRecursively()
         }

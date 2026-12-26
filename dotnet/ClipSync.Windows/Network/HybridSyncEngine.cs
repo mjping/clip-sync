@@ -72,6 +72,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private ManagedWsClient? _relayClient;
     private FileStreamTransferManager? _fileTransferManager;
     private EncryptedBlobEnvelope? _latestEnvelope;
+    private SyncHistoryItem? _pendingBackfillItem;
     private bool _syncEnabled;
     private bool _disposed;
 
@@ -126,7 +127,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _fileTransferManager?.OnChannelDisconnected($"lan-in:{peerId}");
             EmitDiscoveredDevices();
         };
-        _lanServer.AckReceived += HandleAck;
+        _lanServer.AckReceived += ack => HandleAck(ack, "局域网");
         _lanServer.EnvelopeReceived += (env, peerId, replyAck) =>
             _ = HandleIncomingEnvelopeAsync(env, "局域网", replyAck);
         _lanServer.FileOfferReceived += (offer, peerId, conn) =>
@@ -175,8 +176,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 EmitStatus();
             };
             _relayClient.SessionDisconnected += () => _fileTransferManager?.OnChannelDisconnected("relay");
-            _relayClient.AckReceived += HandleAck;
-            _relayClient.Authenticated += authOk => _ = HandleAuthenticatedAsync(_relayClient, authOk);
+            _relayClient.AckReceived += ack => HandleAck(ack, "中转");
+            _relayClient.Authenticated += authOk => _ = HandleAuthenticatedAsync(_relayClient, authOk, isLanDirect: false, transportLabel: "中转");
             _relayClient.EnvelopeReceived += env =>
                 _ = HandleIncomingEnvelopeAsync(env, "中转", (ack, ct) => _relayClient.SendControlAsync(ack, ct));
             _relayClient.FileOfferReceived += offer =>
@@ -306,7 +307,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         // 1~3. Deliver over LAN with fast Relay failover
         var delivery = await DeliverEnvelopeAsync(envelope, payload.Kind).ConfigureAwait(false);
 
-        // 4. Update history status cleanly
+        // 4. Update history status cleanly (only the latest envelope can be backfilled on reconnect)
         if (delivery.AckedLanCount > 0 && delivery.SentToRelay)
         {
             historyItem.TransportLabel = "局域网+中转";
@@ -317,21 +318,22 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             historyItem.TransportLabel = "局域网";
             historyItem.StatusLabel = "已直连送达";
         }
-        else if (delivery.SentToRelay)
+        else if (delivery.SentToRelay && delivery.RelayPeerCount > 0)
         {
             historyItem.TransportLabel = "中转";
-            historyItem.StatusLabel = delivery.RelayPeerCount > 0 ? "已中转发送" : "已缓存(待重连补发)";
+            historyItem.StatusLabel = "已中转发送";
+        }
+        else if (delivery.SentToRelay)
+        {
+            ApplyPendingOrSupersededStatus(historyItem, "中转", "已缓存(待补发)", isError: false);
         }
         else if (delivery.LanTargetCount == 0 && _relayClient is null)
         {
-            historyItem.TransportLabel = "本地";
-            historyItem.StatusLabel = "无在线设备(待局域网接入)";
+            ApplyPendingOrSupersededStatus(historyItem, "本地", "待接入补发", isError: false);
         }
         else
         {
-            historyItem.TransportLabel = "离线";
-            historyItem.StatusLabel = "当前离线(重连后补发)";
-            historyItem.IsError = true;
+            ApplyPendingOrSupersededStatus(historyItem, "离线", "待重连补发", isError: true);
         }
     }
 
@@ -540,7 +542,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
     }
 
-    private async Task HandleAuthenticatedAsync(ManagedWsClient client, AuthOkMessage authOk)
+    private async Task HandleAuthenticatedAsync(ManagedWsClient client, AuthOkMessage authOk, bool isLanDirect, string transportLabel)
     {
         var remoteLatest = authOk.LatestMeta;
         var localLatest = GetLatestEnvelope();
@@ -558,10 +560,24 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         // If our local latest copy is newer (copied while offline within 30 min), push latest 1 to catch peer/relay up
         if (localLatest is not null &&
             string.Equals(localLatest.SenderId, _settings.DeviceId, StringComparison.Ordinal) &&
-            (remoteLatest is null || localLatest.Ts > remoteLatest.Ts) &&
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - localLatest.Ts <= 30 * 60 * 1000)
+            (remoteLatest is null || localLatest.Ts > remoteLatest.Ts))
         {
-            await client.SendEnvelopeAsync(localLatest, excludeDeviceIds: null, isBackfill: false, CancellationToken.None).ConfigureAwait(false);
+            if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - localLatest.Ts <= 30 * 60 * 1000)
+            {
+                var sent = await client.SendEnvelopeAsync(localLatest, excludeDeviceIds: null, isBackfill: false, CancellationToken.None).ConfigureAwait(false);
+                if (sent)
+                {
+                    var hasOnlinePeer = isLanDirect || (authOk.Peers?.Count ?? 0) > 0;
+                    if (hasOnlinePeer)
+                        ResolvePendingBackfill(localLatest.EventId, transportLabel, "重连已补发", isError: false, keepPending: false);
+                    else
+                        ResolvePendingBackfill(localLatest.EventId, "中转", "已缓存(待补发)", isError: false, keepPending: true);
+                }
+            }
+            else
+            {
+                ResolvePendingBackfill(localLatest.EventId, null, "已过期未补发", isError: true, keepPending: false);
+            }
         }
     }
 
@@ -658,8 +674,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _fileTransferManager?.OnChannelDisconnected(channelId);
             EmitDiscoveredDevices();
         };
-        client.AckReceived += HandleAck;
-        client.Authenticated += authOk => _ = HandleAuthenticatedAsync(client, authOk);
+        client.AckReceived += ack => HandleAck(ack, "局域网");
+        client.Authenticated += authOk => _ = HandleAuthenticatedAsync(client, authOk, isLanDirect: true, transportLabel: "局域网");
         client.EnvelopeReceived += env =>
             _ = HandleIncomingEnvelopeAsync(env, "局域网", (ack, ct) => client.SendControlAsync(ack, ct));
         client.FileOfferReceived += offer =>
@@ -735,11 +751,12 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private void EmitDiscoveredDevices() =>
         DiscoveredDevicesChanged?.Invoke(GetDiscoveredDevicesSnapshot());
 
-    private void HandleAck(AckMessage ack)
+    private void HandleAck(AckMessage ack, string transportLabel)
     {
         var key = $"{ack.EventId}|{ack.ReceiverId}";
         if (_pendingAcks.TryRemove(key, out var tcs))
             tcs.TrySetResult(true);
+        ResolvePendingBackfill(ack.EventId, transportLabel, "已补发送达", isError: false, keepPending: false);
     }
 
     private HashSet<string> GetConnectedLanPeerIds()
@@ -850,12 +867,90 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         lock (_latestGate) return (_latestEnvelope?.EventId, _latestEnvelope?.Ts ?? 0);
     }
 
+    private static string SupersededStatusFor(string transportLabel) =>
+        transportLabel == "中转" ? "未送达(已覆盖)" : "未发送(已覆盖)";
+
+    private void ApplyPendingOrSupersededStatus(SyncHistoryItem item, string transportLabel, string pendingStatus, bool isError)
+    {
+        SyncHistoryItem? previousPending = null;
+        bool isStillLatest;
+        lock (_latestGate)
+        {
+            isStillLatest = _latestEnvelope is not null &&
+                            string.Equals(_latestEnvelope.EventId, item.EventId, StringComparison.Ordinal);
+            if (isStillLatest)
+            {
+                if (_pendingBackfillItem is not null &&
+                    !string.Equals(_pendingBackfillItem.EventId, item.EventId, StringComparison.Ordinal))
+                {
+                    previousPending = _pendingBackfillItem;
+                }
+                _pendingBackfillItem = item;
+            }
+        }
+
+        if (previousPending is not null)
+        {
+            previousPending.IsPendingBackfill = false;
+            previousPending.StatusLabel = SupersededStatusFor(previousPending.TransportLabel);
+        }
+
+        item.TransportLabel = transportLabel;
+        item.IsError = isError;
+        if (isStillLatest)
+        {
+            item.IsPendingBackfill = true;
+            item.StatusLabel = pendingStatus;
+        }
+        else
+        {
+            item.IsPendingBackfill = false;
+            item.StatusLabel = SupersededStatusFor(transportLabel);
+        }
+    }
+
+    private void ResolvePendingBackfill(string eventId, string? transportLabel, string statusLabel, bool isError, bool keepPending)
+    {
+        SyncHistoryItem? target = null;
+        lock (_latestGate)
+        {
+            if (_pendingBackfillItem is not null &&
+                string.Equals(_pendingBackfillItem.EventId, eventId, StringComparison.Ordinal))
+            {
+                target = _pendingBackfillItem;
+                if (!keepPending) _pendingBackfillItem = null;
+            }
+        }
+
+        if (target is null) return;
+        if (!string.IsNullOrEmpty(transportLabel))
+            target.TransportLabel = transportLabel;
+        target.StatusLabel = statusLabel;
+        target.IsError = isError;
+        target.IsPendingBackfill = keepPending;
+    }
+
     private void UpdateLatestEnvelope(EncryptedBlobEnvelope env)
     {
+        SyncHistoryItem? superseded = null;
         lock (_latestGate)
         {
             if (_latestEnvelope is null || env.Ts >= _latestEnvelope.Ts)
+            {
                 _latestEnvelope = env;
+                if (_pendingBackfillItem is not null &&
+                    !string.Equals(_pendingBackfillItem.EventId, env.EventId, StringComparison.Ordinal))
+                {
+                    superseded = _pendingBackfillItem;
+                    _pendingBackfillItem = null;
+                }
+            }
+        }
+
+        if (superseded is not null)
+        {
+            superseded.IsPendingBackfill = false;
+            superseded.StatusLabel = SupersededStatusFor(superseded.TransportLabel);
         }
     }
 

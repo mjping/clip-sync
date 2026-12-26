@@ -478,15 +478,26 @@ class HybridSyncEngine(
         )
 
         val delivery = deliverEnvelope(envelope, payload.kind)
+        val isStillLatest = synchronized(latestGate) { latestEnvelope?.eventId == eventId }
         when {
             delivery.ackedLanCount > 0 && delivery.sentToRelay ->
                 historyStore.updateStatus(eventId, "局域网+中转", "已同步")
             delivery.ackedLanCount > 0 ->
                 historyStore.updateStatus(eventId, "局域网", "已直连送达")
+            delivery.sentToRelay && delivery.relayPeerCount > 0 ->
+                historyStore.updateStatus(eventId, "中转", "已中转发送")
             delivery.sentToRelay ->
-                historyStore.updateStatus(eventId, "中转", if (delivery.relayPeerCount > 0) "已中转发送" else "已缓存(待重连补发)")
+                if (isStillLatest) {
+                    historyStore.updateStatus(eventId, "中转", "已缓存(待补发)", isPendingBackfill = true)
+                } else {
+                    historyStore.updateStatus(eventId, "中转", HistoryStore.supersededStatusFor("中转"))
+                }
             else ->
-                historyStore.updateStatus(eventId, "离线", "当前离线(重连后补发)", isError = true)
+                if (isStillLatest) {
+                    historyStore.updateStatus(eventId, "离线", "待重连补发", isError = true, isPendingBackfill = true)
+                } else {
+                    historyStore.updateStatus(eventId, "离线", HistoryStore.supersededStatusFor("离线"), isError = true)
+                }
         }
     }
 
@@ -593,13 +604,13 @@ class HybridSyncEngine(
                 emitStatus()
                 emitDiscoveredDevices()
             },
-            onAuthenticated = { authOk -> handleAuthenticated(client, authOk, config, transportLabel) },
+            onAuthenticated = { authOk -> handleAuthenticated(client, authOk, config, isLanDirect, transportLabel) },
             onEnvelopeReceived = { env ->
                 handleIncomingEnvelope(env, transportLabel) { ackJson ->
                     client.sendControlJson(ackJson)
                 }
             },
-            onAckReceived = { ack -> handleAck(ack) },
+            onAckReceived = { ack -> handleAck(ack, transportLabel) },
             onSessionDisconnected = { fileStreamManager.onChannelDisconnected(channelId) },
             onFileOfferReceived = { offer ->
                 val ch = StreamTransportChannel(
@@ -657,6 +668,7 @@ class HybridSyncEngine(
         client: ManagedWsClient,
         authOk: AuthOkMessage,
         config: AppConfig,
+        isLanDirect: Boolean,
         transportLabel: String
     ) {
         val remoteLatest = authOk.latestMeta
@@ -675,11 +687,37 @@ class HybridSyncEngine(
         // Push local latest copy made while offline (within 30 min)
         if (localLatest != null &&
             localLatest.senderId == config.deviceId &&
-            (remoteLatest == null || localLatest.ts > remoteLatest.ts) &&
-            System.currentTimeMillis() - localLatest.ts <= 30 * 60 * 1000L
+            (remoteLatest == null || localLatest.ts > remoteLatest.ts)
         ) {
-            if (client.sendEnvelope(localLatest, excludeDeviceIds = null, isBackfill = false)) {
-                historyStore.updateStatusIfError(localLatest.eventId, transportLabel, "重连已补发")
+            if (System.currentTimeMillis() - localLatest.ts <= 30 * 60 * 1000L) {
+                if (client.sendEnvelope(localLatest, excludeDeviceIds = null, isBackfill = false)) {
+                    val hasOnlinePeer = isLanDirect || authOk.peers.isNotEmpty()
+                    if (hasOnlinePeer) {
+                        historyStore.resolvePendingBackfill(
+                            eventId = localLatest.eventId,
+                            transportLabel = transportLabel,
+                            statusLabel = "重连已补发",
+                            isError = false,
+                            keepPendingBackfill = false
+                        )
+                    } else {
+                        historyStore.resolvePendingBackfill(
+                            eventId = localLatest.eventId,
+                            transportLabel = "中转",
+                            statusLabel = "已缓存(待补发)",
+                            isError = false,
+                            keepPendingBackfill = true
+                        )
+                    }
+                }
+            } else {
+                historyStore.resolvePendingBackfill(
+                    eventId = localLatest.eventId,
+                    transportLabel = null,
+                    statusLabel = "已过期未补发",
+                    isError = true,
+                    keepPendingBackfill = false
+                )
             }
         }
     }
@@ -798,9 +836,16 @@ class HybridSyncEngine(
         }
     }
 
-    private fun handleAck(ack: AckMessage) {
+    private fun handleAck(ack: AckMessage, transportLabel: String) {
         pendingAcks.remove("${ack.eventId}|${ack.receiverId}")?.complete(true)
         pendingAcks.remove("${ack.eventId}|lan-host")?.complete(true)
+        historyStore.resolvePendingBackfill(
+            eventId = ack.eventId,
+            transportLabel = transportLabel,
+            statusLabel = "已补发送达",
+            isError = false,
+            keepPendingBackfill = false
+        )
     }
 
     private fun emitStatus() {
@@ -873,10 +918,16 @@ class HybridSyncEngine(
     }
 
     private fun updateLatestEnvelope(env: EncryptedBlobEnvelope) {
-        synchronized(latestGate) {
+        val updated = synchronized(latestGate) {
             if (latestEnvelope == null || env.ts >= latestEnvelope!!.ts) {
                 latestEnvelope = env
+                true
+            } else {
+                false
             }
+        }
+        if (updated) {
+            historyStore.supersedePendingBackfill(exceptEventId = env.eventId)
         }
     }
 

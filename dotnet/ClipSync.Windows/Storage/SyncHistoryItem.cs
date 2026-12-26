@@ -91,6 +91,8 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
         set { if (_isError != value) { _isError = value; OnPropertyChanged(); } }
     }
 
+    public bool IsPendingBackfill { get; set; }
+
     public SyncHistoryItem(
         string eventId,
         DateTime localTime,

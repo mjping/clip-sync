@@ -101,12 +101,23 @@ data class SyncHistoryItem(
     val byteSize: Int,
     val transportLabel: String,
     val statusLabel: String,
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val isPendingBackfill: Boolean = false
 )
 
-class HistoryStore(context: Context) {
+class HistoryStore internal constructor(private val imageDir: File) {
+    constructor(context: Context) : this(File(context.filesDir, "synced_images"))
+
+    companion object {
+        internal fun supersededStatusFor(transportLabel: String): String =
+            if (transportLabel == "中转") "未送达(已覆盖)" else "未发送(已覆盖)"
+    }
+
+    init {
+        imageDir.mkdirs()
+    }
+
     private val maxItems = 50
-    private val imageDir = File(context.filesDir, "synced_images").apply { mkdirs() }
     private val _items = MutableStateFlow<List<SyncHistoryItem>>(emptyList())
     val items: StateFlow<List<SyncHistoryItem>> = _items.asStateFlow()
 
@@ -119,20 +130,62 @@ class HistoryStore(context: Context) {
         _items.value = current
     }
 
-    fun updateStatus(eventId: String, transportLabel: String, statusLabel: String, isError: Boolean = false) {
+    fun updateStatus(
+        eventId: String,
+        transportLabel: String,
+        statusLabel: String,
+        isError: Boolean = false,
+        isPendingBackfill: Boolean = false
+    ) {
         _items.value = _items.value.map {
-            if (it.eventId == eventId) {
-                it.copy(transportLabel = transportLabel, statusLabel = statusLabel, isError = isError)
+            when {
+                it.eventId == eventId -> it.copy(
+                    transportLabel = transportLabel,
+                    statusLabel = statusLabel,
+                    isError = isError,
+                    isPendingBackfill = isPendingBackfill
+                )
+                isPendingBackfill && it.isPendingBackfill -> it.copy(
+                    statusLabel = supersededStatusFor(it.transportLabel),
+                    isPendingBackfill = false
+                )
+                else -> it
+            }
+        }
+    }
+
+    fun supersedePendingBackfill(exceptEventId: String? = null) {
+        val list = _items.value
+        if (list.none { it.isPendingBackfill && it.eventId != exceptEventId }) return
+        _items.value = list.map {
+            if (it.isPendingBackfill && it.eventId != exceptEventId) {
+                it.copy(
+                    statusLabel = supersededStatusFor(it.transportLabel),
+                    isPendingBackfill = false
+                )
             } else {
                 it
             }
         }
     }
 
-    fun updateStatusIfError(eventId: String, transportLabel: String, statusLabel: String) {
-        _items.value = _items.value.map {
-            if (it.eventId == eventId && it.isError) {
-                it.copy(transportLabel = transportLabel, statusLabel = statusLabel, isError = false)
+    fun resolvePendingBackfill(
+        eventId: String,
+        transportLabel: String?,
+        statusLabel: String,
+        isError: Boolean = false,
+        keepPendingBackfill: Boolean = false
+    ) {
+        val list = _items.value
+        if (list.none { it.eventId == eventId && it.isPendingBackfill }) return
+        _items.value = list.map {
+            if (it.eventId == eventId && it.isPendingBackfill) {
+                it.copy(
+                    transportLabel = transportLabel ?: it.transportLabel,
+                    statusLabel = statusLabel,
+                    isError = isError,
+                    isPendingBackfill = keepPendingBackfill
+                )
             } else {
                 it
             }
