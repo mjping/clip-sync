@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Ceramic Light Canvas & Surfaces (Matching Windows ClipSync) -->
+    <color name="canvas_bg">#F4F6FA</color>
+    <color name="surface_card">#FFFFFF</color>
+    <color name="surface_subtle">#F8FAFC</color>
+    <color name="track_bg">#E8EDF5</color>
+    <color name="border_subtle">#E5EAF2</color>
+    <color name="border_strong">#CFD8E6</color>
+
+    <!-- Termius Emerald Primary Accent -->
+    <color name="accent_emerald">#00B386</color>
+    <color name="accent_emerald_dark">#00926D</color>
+    <color name="accent_emerald_soft">#E6F8F3</color>
+    <color name="accent_emerald_text">#047857</color>
+
+    <!-- Semantic Pills & Statuses -->
+    <color name="blue_soft">#EBF5FF</color>
+    <color name="blue_text">#1D4ED8</color>
+    <color name="violet_soft">#F3EEFF</color>
+    <color name="violet_text">#6D28D9</color>
+    <color name="slate_soft">#F1F5F9</color>
+    <color name="slate_text">#475569</color>
+    <color name="amber_soft">#FEF3C7</color>
+    <color name="amber_text">#B45309</color>
+    <color name="rose_soft">#FEF2F2</color>
+    <color name="rose_text">#DC2626</color>
+
+    <!-- Typography -->
+    <color name="text_primary">#111827</color>
+    <color name="text_secondary">#4B5563</color>
+    <color name="text_muted">#8A94A6</color>
+</resources>

@@ -3,18 +3,22 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginBottom="8dp"
-    app:cardBackgroundColor="#FFFFFF"
-    app:cardCornerRadius="8dp"
-    app:cardElevation="1dp"
-    app:strokeColor="#E2E8F0"
+    android:layout_marginBottom="10dp"
+    android:clickable="true"
+    android:focusable="true"
+    app:cardBackgroundColor="@color/surface_card"
+    app:cardCornerRadius="15dp"
+    app:cardElevation="0.5dp"
+    app:rippleColor="#1A00B386"
+    app:strokeColor="@color/border_subtle"
     app:strokeWidth="1dp">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="12dp">
+        android:paddingHorizontal="15dp"
+        android:paddingVertical="13dp">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -26,11 +30,12 @@
                 android:id="@+id/tvDirection"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:background="#EFF6FF"
-                android:paddingHorizontal="6dp"
+                android:background="@drawable/bg_pill_badge"
+                android:backgroundTint="@color/blue_soft"
+                android:paddingHorizontal="7dp"
                 android:paddingVertical="2dp"
                 android:text="收"
-                android:textColor="#1D4ED8"
+                android:textColor="@color/blue_text"
                 android:textSize="11sp"
                 android:textStyle="bold" />
 
@@ -39,11 +44,12 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="6dp"
-                android:background="#F1F5F9"
-                android:paddingHorizontal="6dp"
+                android:background="@drawable/bg_pill_badge"
+                android:backgroundTint="@color/slate_soft"
+                android:paddingHorizontal="7dp"
                 android:paddingVertical="2dp"
                 android:text="文本"
-                android:textColor="#475569"
+                android:textColor="@color/slate_text"
                 android:textSize="11sp" />
 
             <TextView
@@ -51,28 +57,34 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
+                android:layout_marginEnd="6dp"
                 android:layout_weight="1"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:textColor="#475569"
+                android:textColor="@color/text_muted"
                 android:textSize="11.5sp" />
 
             <TextView
                 android:id="@+id/tvTransportStatus"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textColor="#047857"
-                android:textSize="11sp" />
+                android:background="@drawable/bg_pill_badge"
+                android:backgroundTint="@color/canvas_bg"
+                android:paddingHorizontal="7dp"
+                android:paddingVertical="2dp"
+                android:textColor="@color/slate_text"
+                android:textSize="10.5sp" />
         </LinearLayout>
 
         <TextView
             android:id="@+id/tvPreview"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="8dp"
             android:ellipsize="end"
+            android:lineSpacingExtra="3dp"
             android:maxLines="3"
-            android:textColor="#0F172A"
-            android:textSize="13.5sp" />
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
     </LinearLayout>
 </com.google.android.material.card.MaterialCardView>

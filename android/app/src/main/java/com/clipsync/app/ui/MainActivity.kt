@@ -3,6 +3,9 @@ package com.clipsync.app.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -10,19 +13,23 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
 import android.widget.Toast
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.clipsync.app.ClipSyncApplication
+import com.clipsync.app.R
 import com.clipsync.app.data.AppConfig
 import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.service.SyncForegroundService
 import com.clipsync.app.transport.StatusLevel
-import com.google.android.material.tabs.TabLayout
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.launch
@@ -52,15 +59,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
         app = application as ClipSyncApplication
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        applyEdgeToEdgeInsets()
         requestNotificationPermissionIfNeeded()
         SyncForegroundService.start(this)
 
-        setupTabs()
+        setupSegmentedTabs()
         setupHistoryList()
         loadConfigIntoUi(app.configStore.current)
         setupButtons()
@@ -78,18 +90,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupTabs() {
-        binding.tabLayout.addTab(binding.tabLayout.newTab().setText("状态与记录"))
-        binding.tabLayout.addTab(binding.tabLayout.newTab().setText("配对与设置"))
-        binding.tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
-            override fun onTabSelected(tab: TabLayout.Tab) {
-                val showHistory = tab.position == 0
-                binding.panelHistory.visibility = if (showHistory) View.VISIBLE else View.GONE
-                binding.panelSettings.visibility = if (showHistory) View.GONE else View.VISIBLE
-            }
-            override fun onTabUnselected(tab: TabLayout.Tab) {}
-            override fun onTabReselected(tab: TabLayout.Tab) {}
-        })
+    private fun applyEdgeToEdgeInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+    }
+
+    private fun setupSegmentedTabs() {
+        selectTab(showHistory = true)
+        binding.tabHistory.setOnClickListener { selectTab(showHistory = true) }
+        binding.tabSettings.setOnClickListener { selectTab(showHistory = false) }
+    }
+
+    private fun selectTab(showHistory: Boolean) {
+        val activeBg = ContextCompat.getDrawable(this, R.drawable.bg_segmented_active)
+        val activeTextColor = ContextCompat.getColor(this, R.color.text_primary)
+        val inactiveTextColor = ContextCompat.getColor(this, R.color.text_secondary)
+        val activeElevation = resources.displayMetrics.density * 2f
+
+        binding.tabHistory.background = if (showHistory) activeBg else null
+        binding.tabHistory.elevation = if (showHistory) activeElevation else 0f
+        binding.tvTabHistory.setTextColor(if (showHistory) activeTextColor else inactiveTextColor)
+        binding.tvTabHistory.setTypeface(null, if (showHistory) Typeface.BOLD else Typeface.NORMAL)
+
+        binding.tabSettings.background = if (!showHistory) activeBg else null
+        binding.tabSettings.elevation = if (!showHistory) activeElevation else 0f
+        binding.tvTabSettings.setTextColor(if (!showHistory) activeTextColor else inactiveTextColor)
+        binding.tvTabSettings.setTypeface(null, if (!showHistory) Typeface.BOLD else Typeface.NORMAL)
+
+        binding.panelHistory.visibility = if (showHistory) View.VISIBLE else View.GONE
+        binding.panelSettings.visibility = if (showHistory) View.GONE else View.VISIBLE
     }
 
     private fun setupHistoryList() {
@@ -110,7 +142,8 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnPushNow.setOnClickListener {
             if (app.configStore.current.syncKey.isBlank()) {
-                Toast.makeText(this, "请先到“配对与设置”扫码配对", Toast.LENGTH_SHORT).show()
+                selectTab(showHistory = false)
+                Toast.makeText(this, "请先在“配对与设置”扫描二维码配对", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             val captured = app.clipboardController.readForegroundClipboard()
@@ -152,15 +185,16 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             app.syncEngine.status.collect { snap ->
                 binding.tvStatusTitle.text = snap.summaryText
-                binding.tvStatusDetail.text = snap.detailText
-                val color = when (snap.level) {
-                    StatusLevel.LanDirect -> 0xFF10B981.toInt()
-                    StatusLevel.RelayOnline -> 0xFF2563EB.toInt()
-                    StatusLevel.Connecting -> 0xFFF59E0B.toInt()
-                    StatusLevel.Error -> 0xFFEF4444.toInt()
-                    else -> 0xFF64748B.toInt()
+                binding.tvStatusDetail.text = snap.detailText.ifBlank { "等待设备连接或剪贴板变化" }
+                val (dotColor, haloColor) = when (snap.level) {
+                    StatusLevel.LanDirect -> 0xFF00B386.toInt() to 0xFFCCF3E8.toInt()
+                    StatusLevel.RelayOnline -> 0xFF2563EB.toInt() to 0xFFDBEAFE.toInt()
+                    StatusLevel.Connecting -> 0xFFF59E0B.toInt() to 0xFFFEF3C7.toInt()
+                    StatusLevel.Error -> 0xFFEF4444.toInt() to 0xFFFEE2E2.toInt()
+                    else -> 0xFF64748B.toInt() to 0xFFE2E8F0.toInt()
                 }
-                binding.viewStatusDot.setBackgroundColor(color)
+                binding.viewStatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
+                binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(haloColor)
                 binding.tvGroupId.text = if (snap.groupId.isBlank()) "组 ID: 未配置" else "组 ID: ${snap.groupId}"
             }
         }
@@ -170,17 +204,26 @@ class MainActivity : AppCompatActivity() {
                 binding.tvShizukuStatus.text = sh.message
                 binding.btnShizukuAuth.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
                 binding.btnShizukuAuth.text = when {
-                    !sh.binderAlive -> "重试检测 Shizuku"
+                    !sh.binderAlive -> "重试检测"
                     !sh.permissionGranted -> "授权 Shizuku"
-                    else -> "重新绑定 Shizuku"
+                    else -> "重新绑定"
                 }
+
+                val bannerBg = if (sh.monitorActive) 0xFFE6F8F3.toInt() else 0xFFF4F6FA.toInt()
+                val accentTint = if (sh.monitorActive) 0xFF047857.toInt() else 0xFF4B5563.toInt()
+                binding.shizukuBanner.backgroundTintList = ColorStateList.valueOf(bannerBg)
+                binding.ivShizukuIcon.imageTintList = ColorStateList.valueOf(accentTint)
+                binding.tvShizukuStatus.setTextColor(accentTint)
             }
         }
 
         lifecycleScope.launch {
             app.historyStore.items.collect { list ->
                 adapter.submitList(list)
-                binding.tvEmptyHint.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                binding.tvHistoryCount.text = list.size.toString()
+                val hasItems = list.isNotEmpty()
+                binding.rvHistory.visibility = if (hasItems) View.VISIBLE else View.GONE
+                binding.emptyStateCard.visibility = if (hasItems) View.GONE else View.VISIBLE
             }
         }
     }
