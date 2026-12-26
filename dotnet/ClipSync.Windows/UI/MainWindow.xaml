@@ -1348,63 +1348,69 @@
                                 Padding="18,16"
                                 Effect="{StaticResource CardShadow}">
                             <StackPanel>
-                                <Grid Margin="0,0,0,12">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0"
-                                               Text="当前配对信息"
-                                               FontSize="14"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource TextPrimaryBrush}"
-                                               VerticalAlignment="Center"/>
-                                    <Button Grid.Column="1"
-                                            Content="前往设置修改"
-                                            Style="{StaticResource SubtleActionButton}"
-                                            Click="OnGoToSettingsClick"/>
-                                </Grid>
+                                <TextBlock Text="当前配对信息"
+                                           FontSize="14"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                           Margin="0,0,0,12"/>
 
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="12"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="10"/>
-                                        <RowDefinition Height="Auto"/>
-                                    </Grid.RowDefinitions>
-
-                                    <Border Grid.Row="0" Grid.Column="0" Background="#F4F6FA" CornerRadius="10" Padding="12,9">
-                                        <StackPanel>
+                                <Border Background="#F4F6FA" CornerRadius="10" Padding="12,9" Margin="0,0,0,10">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
                                             <TextBlock Text="组 ID（中转白名单标识）" FontSize="11" Foreground="#8A94A6"/>
-                                            <TextBlock x:Name="GroupIdText" Text="-" FontSize="12" Foreground="#1E293B" FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                            <TextBox x:Name="GroupIdText"
+                                                     Text="-"
+                                                     IsReadOnly="True"
+                                                     BorderThickness="0"
+                                                     Background="Transparent"
+                                                     Padding="0"
+                                                     FontSize="12"
+                                                     Foreground="#1E293B"
+                                                     FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
+                                                     TextWrapping="Wrap"
+                                                     Margin="0,4,0,0"/>
                                         </StackPanel>
-                                    </Border>
+                                        <Button Grid.Column="1"
+                                                Content="复制"
+                                                Style="{StaticResource SubtleActionButton}"
+                                                VerticalAlignment="Center"
+                                                ToolTip="复制完整组 ID"
+                                                Click="OnCopyGroupIdClick"/>
+                                    </Grid>
+                                </Border>
 
-                                    <Border Grid.Row="0" Grid.Column="2" Background="#F4F6FA" CornerRadius="10" Padding="12,9">
-                                        <StackPanel>
+                                <Border Background="#F4F6FA" CornerRadius="10" Padding="12,9">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
                                             <TextBlock Text="局域网直连入口" FontSize="11" Foreground="#8A94A6"/>
-                                            <TextBlock x:Name="LanEndpointText" Text="-" FontSize="12" Foreground="#1E293B" FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                            <TextBox x:Name="LanEndpointText"
+                                                     Text="-"
+                                                     IsReadOnly="True"
+                                                     BorderThickness="0"
+                                                     Background="Transparent"
+                                                     Padding="0"
+                                                     FontSize="12"
+                                                     Foreground="#1E293B"
+                                                     FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
+                                                     TextWrapping="Wrap"
+                                                     Margin="0,4,0,0"/>
                                         </StackPanel>
-                                    </Border>
-
-                                    <Border Grid.Row="2" Grid.Column="0" Background="#F4F6FA" CornerRadius="10" Padding="12,9">
-                                        <StackPanel>
-                                            <TextBlock Text="当前设备名称" FontSize="11" Foreground="#8A94A6"/>
-                                            <TextBlock x:Name="PairingDeviceNameText" Text="-" FontSize="12" Foreground="#1E293B" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
-                                        </StackPanel>
-                                    </Border>
-
-                                    <Border Grid.Row="2" Grid.Column="2" Background="#F4F6FA" CornerRadius="10" Padding="12,9">
-                                        <StackPanel>
-                                            <TextBlock Text="中转服务地址" FontSize="11" Foreground="#8A94A6"/>
-                                            <TextBlock x:Name="PairingRelaySummaryText" Text="未配置（仅局域网直连）" FontSize="12" Foreground="#1E293B" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
-                                        </StackPanel>
-                                    </Border>
-                                </Grid>
+                                        <Button Grid.Column="1"
+                                                Content="复制"
+                                                Style="{StaticResource SubtleActionButton}"
+                                                VerticalAlignment="Center"
+                                                ToolTip="复制局域网直连入口"
+                                                Click="OnCopyLanEndpointClick"/>
+                                    </Grid>
+                                </Border>
                             </StackPanel>
                         </Border>
                     </StackPanel>

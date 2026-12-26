@@ -363,6 +363,20 @@ class MainActivity : AppCompatActivity() {
             app.syncEngine.scanLanDevices()
         }
 
+        binding.btnCopyGroupId.setOnClickListener {
+            val gid = app.syncEngine.status.value.groupId
+            if (gid.isNotBlank()) {
+                app.clipboardController.copyFromHistoryLocally(
+                    ProtocolConstants.KIND_TEXT,
+                    ProtocolConstants.MIME_TEXT_PLAIN,
+                    gid,
+                    null,
+                    null
+                )
+                Toast.makeText(this, "已复制组 ID", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         binding.btnScanQr.setOnClickListener {
             val opts = ScanOptions().apply {
                 setCaptureActivity(PortraitCaptureActivity::class.java)
@@ -539,6 +553,7 @@ class MainActivity : AppCompatActivity() {
                 binding.viewStatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
                 binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(haloColor)
                 binding.tvGroupId.text = if (snap.groupId.isBlank()) "组 ID: 未配置" else "组 ID: ${snap.groupId}"
+                binding.btnCopyGroupId.visibility = if (snap.groupId.isBlank()) View.GONE else View.VISIBLE
 
                 val showReconnect = snap.level == StatusLevel.Connecting ||
                     snap.level == StatusLevel.Error ||

@@ -240,16 +240,6 @@ public partial class MainWindow : Window
                 : snapshot.RelayDetailText;
         }
 
-        if (string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl))
-        {
-            PairingRelaySummaryText.Text = "未开启（仅局域网直连）";
-        }
-        else
-        {
-            PairingRelaySummaryText.Text = $"{snapshot.RelayBadgeText} · {_settings.EffectiveRelayUrl}";
-            PairingRelaySummaryText.ToolTip = snapshot.RelayDetailText;
-        }
-
         // 4. Footer toast feedback when relay connects or fails after saving/reconnecting
         if (snapshot.RelayLevel != _lastRelayLevel)
         {
@@ -538,10 +528,6 @@ public partial class MainWindow : Window
                 ApplyRetentionSelection(settings.HistoryRetentionHours);
                 ApplyQuickPopupSelection(settings.TakeOverSystemWinV, settings.AlternatePopupShortcut);
 
-                PairingDeviceNameText.Text = settings.DeviceName;
-                PairingRelaySummaryText.Text = string.IsNullOrWhiteSpace(settings.EffectiveRelayUrl)
-                    ? "未开启（仅局域网直连）"
-                    : settings.EffectiveRelayUrl;
                 FileDirHintText.Text = $"接收文件自动保存至 {settings.FileDownloadDir}（最多显示 50 条记录）";
 
                 _ = PruneExpiredHistoryAsync();
@@ -734,11 +720,6 @@ public partial class MainWindow : Window
     private void OnCancelOutboundPairClick(object sender, RoutedEventArgs e)
     {
         CancelOutboundPairRequested?.Invoke();
-    }
-
-    private void OnGoToSettingsClick(object sender, RoutedEventArgs e)
-    {
-        NavSettings.IsChecked = true;
     }
 
     private void OnMinimizeClick(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
@@ -1245,6 +1226,14 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(_currentGroupId)) return;
         System.Windows.Clipboard.SetText(_currentGroupId);
         ShowNotice("已复制组 ID（可用于中转端 CLIPSYNC_ALLOWED_GROUPS）");
+    }
+
+    private void OnCopyLanEndpointClick(object sender, RoutedEventArgs e)
+    {
+        var ep = LanEndpointText.Text?.Trim();
+        if (string.IsNullOrWhiteSpace(ep) || ep == "-" || ep.StartsWith("未检测", StringComparison.Ordinal)) return;
+        System.Windows.Clipboard.SetText(ep);
+        ShowNotice($"已复制局域网直连入口：{ep}");
     }
 
     private void OnCopyPairingUriClick(object sender, RoutedEventArgs e)

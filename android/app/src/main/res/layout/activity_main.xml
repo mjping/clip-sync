@@ -841,17 +841,41 @@
                                 android:textSize="12.5sp"
                                 android:textStyle="bold" />
 
-                            <TextView
-                                android:id="@+id/tvGroupId"
+                            <LinearLayout
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="4dp"
-                                android:ellipsize="middle"
-                                android:fontFamily="monospace"
-                                android:maxLines="1"
-                                android:text="组 ID: 未配置"
-                                android:textColor="@color/text_secondary"
-                                android:textSize="11.5sp" />
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:id="@+id/tvGroupId"
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginEnd="8dp"
+                                    android:layout_weight="1"
+                                    android:fontFamily="monospace"
+                                    android:text="组 ID: 未配置"
+                                    android:textColor="@color/text_secondary"
+                                    android:textIsSelectable="true"
+                                    android:textSize="11.5sp" />
+
+                                <TextView
+                                    android:id="@+id/btnCopyGroupId"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:background="@drawable/bg_pill_badge"
+                                    android:backgroundTint="@color/surface_card"
+                                    android:clickable="true"
+                                    android:focusable="true"
+                                    android:paddingHorizontal="9dp"
+                                    android:paddingVertical="3dp"
+                                    android:text="复制"
+                                    android:textColor="@color/accent_emerald_text"
+                                    android:textSize="11sp"
+                                    android:textStyle="bold"
+                                    android:visibility="gone" />
+                            </LinearLayout>
                         </LinearLayout>
 
                         <com.google.android.material.button.MaterialButton
