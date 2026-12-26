@@ -28,6 +28,8 @@ public sealed class AppSettings
     public int HistoryRetentionHours { get; set; } = DefaultHistoryRetentionHours;
     public bool TakeOverSystemWinV { get; set; }
     public string AlternatePopupShortcut { get; set; } = ShortcutAltV;
+    public double? QuickPopupLeft { get; set; }
+    public double? QuickPopupTop { get; set; }
 
     [JsonIgnore]
     public string EffectiveRelayUrl => RelayEnabled ? RelayUrlNormalizer.NormalizeOrEmpty(RelayUrl) : string.Empty;

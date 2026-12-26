@@ -85,9 +85,15 @@ public partial class App : System.Windows.Application
         _mainWindow.DisconnectLanDeviceRequested += deviceId => _ = DisconnectLanDeviceAsync(deviceId);
         _mainWindow.CancelOutboundPairRequested += () => _outboundPairCts?.Cancel();
 
-        _quickPopup = new QuickClipboardWindow(_historyDb);
+        _quickPopup = new QuickClipboardWindow(_historyDb, _settings.QuickPopupLeft, _settings.QuickPopupTop);
         _quickPopup.PasteRequested += (item, targetHwnd) => _ = PasteFromQuickPopupAsync(item, targetHwnd);
         _quickPopup.TogglePinRequested += item => _mainWindow.TogglePinItem(item);
+        _quickPopup.PositionChanged += (left, top) =>
+        {
+            _settings.QuickPopupLeft = left;
+            _settings.QuickPopupTop = top;
+            AppSettingsStore.Save(_settings);
+        };
 
         _shortcutHost = new GlobalShortcutHost(Dispatcher);
         _shortcutHost.Triggered += () =>
@@ -246,7 +252,9 @@ public partial class App : System.Windows.Application
                 SyncEnabled = _settings.SyncEnabled,
                 HistoryRetentionHours = _settings.HistoryRetentionHours,
                 TakeOverSystemWinV = _settings.TakeOverSystemWinV,
-                AlternatePopupShortcut = _settings.AlternatePopupShortcut
+                AlternatePopupShortcut = _settings.AlternatePopupShortcut,
+                QuickPopupLeft = _settings.QuickPopupLeft,
+                QuickPopupTop = _settings.QuickPopupTop
             };
 
             _settings = updated;

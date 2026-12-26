@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="ClipSync Quick Clipboard"
         Width="448"
-        MaxHeight="568"
+        MaxHeight="582"
         SizeToContent="Height"
         WindowStyle="None"
         ResizeMode="NoResize"
@@ -123,15 +123,31 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <!-- Search Header -->
+            <!-- Top Drag Handle (drag to move & remember; double-click to re-center) -->
             <Border Grid.Row="0"
+                    Background="Transparent"
+                    Padding="0,7,0,3"
+                    Cursor="SizeAll"
+                    ToolTip="按住拖动位置（自动记住），双击恢复居中"
+                    MouseLeftButtonDown="OnDragBarMouseLeftButtonDown">
+                <Border Width="34"
+                        Height="3.5"
+                        CornerRadius="2"
+                        Background="#CBD5E1"
+                        HorizontalAlignment="Center"/>
+            </Border>
+
+            <!-- Search Header -->
+            <Border Grid.Row="1"
                     BorderBrush="#EDF1F7"
                     BorderThickness="0,0,0,1"
-                    Padding="12,10,12,10">
+                    Padding="12,5,12,10"
+                    MouseLeftButtonDown="OnDragBarMouseLeftButtonDown">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
@@ -183,6 +199,8 @@
                             BorderThickness="1"
                             CornerRadius="6"
                             Padding="7,2.5"
+                            Cursor="SizeAll"
+                            ToolTip="按住拖动位置，双击恢复居中"
                             VerticalAlignment="Center">
                         <TextBlock x:Name="ShortcutBadgeText"
                                    Text="Alt + V"
@@ -193,12 +211,13 @@
                 </Grid>
             </Border>
 
-            <!-- Category Filter Strip (Left / Right Arrow Switchable) -->
-            <Border Grid.Row="1"
+            <!-- Category Filter Strip (Tab Switchable) -->
+            <Border Grid.Row="2"
                     Background="#F8FAFC"
                     BorderBrush="#EDF1F7"
                     BorderThickness="0,0,0,1"
-                    Padding="12,5.5">
+                    Padding="12,5.5"
+                    MouseLeftButtonDown="OnDragBarMouseLeftButtonDown">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
@@ -229,7 +248,7 @@
             </Border>
 
             <!-- Filtered Clipboard Items -->
-            <Grid Grid.Row="2" MaxHeight="384">
+            <Grid Grid.Row="3" MaxHeight="384">
                 <Border x:Name="EmptyStatePanel"
                         Padding="24,30"
                         Visibility="Collapsed">
@@ -470,12 +489,13 @@
             </Grid>
 
             <!-- Compact Footer Hints -->
-            <Border Grid.Row="3"
+            <Border Grid.Row="4"
                     Background="#F8FAFC"
                     BorderBrush="#EDF1F7"
                     BorderThickness="0,1,0,0"
                     CornerRadius="0,0,14,14"
-                    Padding="12,7">
+                    Padding="12,7"
+                    MouseLeftButtonDown="OnDragBarMouseLeftButtonDown">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>

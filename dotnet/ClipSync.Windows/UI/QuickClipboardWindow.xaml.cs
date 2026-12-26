@@ -51,6 +51,8 @@ public partial class QuickClipboardWindow : Window
     private int _cardTop;
     private int _cardRight;
     private int _cardBottom;
+    private double? _savedLeft;
+    private double? _savedTop;
     private string _kindFilter = "all";
     private string _currentQuery = string.Empty;
     private bool _hasMore;
@@ -62,11 +64,14 @@ public partial class QuickClipboardWindow : Window
 
     public event Action<SyncHistoryItem, IntPtr>? PasteRequested;
     public event Action<SyncHistoryItem>? TogglePinRequested;
+    public event Action<double?, double?>? PositionChanged;
 
-    public QuickClipboardWindow(HistoryDatabase historyDb)
+    public QuickClipboardWindow(HistoryDatabase historyDb, double? savedLeft = null, double? savedTop = null)
     {
         InitializeComponent();
         _historyDb = historyDb;
+        _savedLeft = savedLeft;
+        _savedTop = savedTop;
         QuickList.ItemsSource = _results;
         ApplyFilterPillVisuals();
 
@@ -119,7 +124,7 @@ public partial class QuickClipboardWindow : Window
             var initial = _historyDb.QueryPage(null, _kindFilter, PopupPageLimit, 0);
             ApplyQueryResult(initial, preserveEventId: null);
 
-            ShowAtCaretOrCursor();
+            ShowAtFixedPosition();
 
             _popupHwnd = new WindowInteropHelper(this).Handle;
             GlobalShortcutHost.ForceFocusPopup(_popupHwnd, _previousForegroundHwnd);
@@ -302,26 +307,11 @@ public partial class QuickClipboardWindow : Window
         }
     }
 
-    private void ShowAtCaretOrCursor()
+    private void ShowAtFixedPosition()
     {
-        int anchorScreenX;
-        int anchorScreenY;
-        var hasCaret = GlobalShortcutHost.TryGetCaretScreenPoint(_previousForegroundHwnd, out anchorScreenX, out anchorScreenY);
-
-        var cursor = Forms.Control.MousePosition;
-        if (!hasCaret)
-        {
-            anchorScreenX = cursor.X;
-            anchorScreenY = cursor.Y;
-        }
-
-        var anchorPt = new System.Drawing.Point(anchorScreenX, anchorScreenY);
-        var screen = Forms.Screen.FromPoint(anchorPt);
-        var work = screen.WorkingArea;
-
         if (!IsLoaded)
         {
-            // Realize HWND once off-screen to get exact DPI and rendered height without flicker
+            // Realize HWND once off-screen to get exact DPI and rendered size without flicker
             Opacity = 0;
             Left = -10_000;
             Top = -10_000;
@@ -338,21 +328,25 @@ public partial class QuickClipboardWindow : Window
         var scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
         var scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
 
-        var anchorX = anchorScreenX / scaleX;
-        var anchorY = anchorScreenY / scaleY;
-        var workLeft = work.Left / scaleX;
-        var workTop = work.Top / scaleY;
-        var workRight = work.Right / scaleX;
-        var workBottom = work.Bottom / scaleY;
-
         var winW = ActualWidth > 0 ? ActualWidth : Width;
         var measuredH = DesiredSize.Height > 0 ? Math.Min(DesiredSize.Height, MaxHeight) : 0;
         var winH = IsLoaded && IsVisible && ActualHeight > 0
             ? ActualHeight
             : (measuredH > 0 ? measuredH : (ActualHeight > 0 ? ActualHeight : 380));
 
-        var (targetLeft, targetTop) = ComputePopupPosition(
-            anchorX, anchorY, hasCaret, winW, winH, workLeft, workTop, workRight, workBottom);
+        double targetLeft;
+        double targetTop;
+
+        if (_savedLeft.HasValue && _savedTop.HasValue &&
+            TryClampSavedPosition(_savedLeft.Value, _savedTop.Value, winW, winH, scaleX, scaleY, out targetLeft, out targetTop))
+        {
+            // Keep user's remembered custom drag position (clamped to its monitor)
+        }
+        else
+        {
+            var screen = ResolveActiveScreen();
+            (targetLeft, targetTop) = ComputeDefaultCenteredPosition(screen.WorkingArea, winW, winH, scaleX, scaleY);
+        }
 
         Left = targetLeft;
         Top = targetTop;
@@ -362,46 +356,180 @@ public partial class QuickClipboardWindow : Window
             Show();
         UpdateLayout();
 
-        // Re-clamp once with final laid-out height if SizeToContent expanded beyond initial estimate
-        var finalW = ActualWidth > 0 ? ActualWidth : winW;
+        // Keep top edge anchored if height expands, only clamping bottom if it overflows working area
         var finalH = ActualHeight > 0 ? ActualHeight : winH;
-        if (Math.Abs(finalH - winH) > 4)
-        {
-            var (adjLeft, adjTop) = ComputePopupPosition(
-                anchorX, anchorY, hasCaret, finalW, finalH, workLeft, workTop, workRight, workBottom);
-            Left = adjLeft;
-            Top = adjTop;
-        }
+        var currentScreen = ResolveScreenForWindow(Left, Top, winW, finalH, scaleX, scaleY);
+        var workBottom = currentScreen.WorkingArea.Bottom / scaleY;
+        var workTop = currentScreen.WorkingArea.Top / scaleY;
+        if (Top + finalH - ShadowMarginBottom > workBottom - 8)
+            Top = Math.Max(workTop + 8 - ShadowMarginTop, workBottom - 8 - (finalH - ShadowMarginBottom));
     }
 
-    private static (double Left, double Top) ComputePopupPosition(
-        double anchorX,
-        double anchorY,
-        bool hasCaret,
+    private Forms.Screen ResolveActiveScreen()
+    {
+        if (_previousForegroundHwnd != IntPtr.Zero)
+        {
+            try
+            {
+                return Forms.Screen.FromHandle(_previousForegroundHwnd);
+            }
+            catch
+            {
+                // Fall back to primary screen below.
+            }
+        }
+        return Forms.Screen.PrimaryScreen ?? Forms.Screen.FromPoint(Forms.Control.MousePosition);
+    }
+
+    private static Forms.Screen ResolveScreenForWindow(
+        double left,
+        double top,
         double winW,
         double winH,
-        double workLeft,
-        double workTop,
-        double workRight,
-        double workBottom)
+        double scaleX,
+        double scaleY)
     {
-        var targetLeft = anchorX - ShadowMarginLeft + (hasCaret ? 4 : -winW / 2.0 + ShadowMarginLeft);
-        var targetTop = anchorY - ShadowMarginTop + (hasCaret ? 10 : 14);
+        var centerPt = new System.Drawing.Point(
+            (int)Math.Round((left + winW / 2.0) * scaleX),
+            (int)Math.Round((top + Math.Min(winH, 240) / 2.0) * scaleY));
+        return Forms.Screen.FromPoint(centerPt);
+    }
 
-        if (targetTop + winH - ShadowMarginBottom > workBottom - 8)
-            targetTop = anchorY - winH + ShadowMarginBottom - 10;
+    private static bool TryClampSavedPosition(
+        double savedLeft,
+        double savedTop,
+        double winW,
+        double winH,
+        double scaleX,
+        double scaleY,
+        out double clampedLeft,
+        out double clampedTop)
+    {
+        clampedLeft = savedLeft;
+        clampedTop = savedTop;
 
-        if (targetLeft + winW - ShadowMarginRight > workRight - 8)
-            targetLeft = workRight - 8 - (winW - ShadowMarginRight);
-        if (targetLeft + ShadowMarginLeft < workLeft + 8)
-            targetLeft = workLeft + 8 - ShadowMarginLeft;
+        var centerPt = new System.Drawing.Point(
+            (int)Math.Round((savedLeft + winW / 2.0) * scaleX),
+            (int)Math.Round((savedTop + Math.Min(winH, 240) / 2.0) * scaleY));
 
-        if (targetTop + winH - ShadowMarginBottom > workBottom - 8)
-            targetTop = workBottom - 8 - (winH - ShadowMarginBottom);
-        if (targetTop + ShadowMarginTop < workTop + 8)
-            targetTop = workTop + 8 - ShadowMarginTop;
+        Forms.Screen? owner = null;
+        foreach (var screen in Forms.Screen.AllScreens)
+        {
+            if (screen.Bounds.Contains(centerPt))
+            {
+                owner = screen;
+                break;
+            }
+        }
+        if (owner is null) return false;
+
+        var work = owner.WorkingArea;
+        var workLeft = work.Left / scaleX;
+        var workTop = work.Top / scaleY;
+        var workRight = work.Right / scaleX;
+        var workBottom = work.Bottom / scaleY;
+
+        var minLeft = workLeft + 8 - ShadowMarginLeft;
+        var maxLeft = Math.Max(minLeft, workRight - 8 - (winW - ShadowMarginRight));
+        var minTop = workTop + 8 - ShadowMarginTop;
+        var maxTop = Math.Max(minTop, workBottom - 8 - (winH - ShadowMarginBottom));
+
+        clampedLeft = Math.Clamp(savedLeft, minLeft, maxLeft);
+        clampedTop = Math.Clamp(savedTop, minTop, maxTop);
+        return true;
+    }
+
+    private (double Left, double Top) ComputeDefaultCenteredPosition(
+        System.Drawing.Rectangle workArea,
+        double winW,
+        double winH,
+        double scaleX,
+        double scaleY)
+    {
+        var workLeft = workArea.Left / scaleX;
+        var workTop = workArea.Top / scaleY;
+        var workWidth = workArea.Width / scaleX;
+        var workHeight = workArea.Height / scaleY;
+        var workBottom = workArea.Bottom / scaleY;
+
+        var cardW = winW - ShadowMarginLeft - ShadowMarginRight;
+        var targetLeft = workLeft + (workWidth - cardW) / 2.0 - ShadowMarginLeft;
+
+        // Upper-middle anchor (Raycast / PowerToys style) so search box stays steady while list resizes
+        var desiredTopOffset = Math.Max(36, workHeight * 0.16);
+        var targetTop = workTop + desiredTopOffset - ShadowMarginTop;
+
+        var maxAllowedHeight = Math.Max(winH, Math.Min(MaxHeight, workHeight - 24));
+        var maxTopForFullPopup = workBottom - 12 - (maxAllowedHeight - ShadowMarginBottom);
+        if (targetTop > maxTopForFullPopup)
+            targetTop = Math.Max(workTop + 12 - ShadowMarginTop, maxTopForFullPopup);
 
         return (targetLeft, targetTop);
+    }
+
+    private void OnDragBarMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject dep && HasAncestorInteractive(dep))
+            return;
+
+        if (e.ClickCount == 2)
+        {
+            e.Handled = true;
+            _savedLeft = null;
+            _savedTop = null;
+            PositionChanged?.Invoke(null, null);
+
+            var dpi = VisualTreeHelper.GetDpi(this);
+            var scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+            var scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+            var winW = ActualWidth > 0 ? ActualWidth : Width;
+            var winH = ActualHeight > 0 ? ActualHeight : 380;
+            var screen = ResolveScreenForWindow(Left, Top, winW, winH, scaleX, scaleY);
+            var (centeredLeft, centeredTop) = ComputeDefaultCenteredPosition(screen.WorkingArea, winW, winH, scaleX, scaleY);
+            Left = centeredLeft;
+            Top = centeredTop;
+            UpdatePopupHitRect();
+            SearchBox.Focus();
+            Keyboard.Focus(SearchBox);
+            return;
+        }
+
+        if (e.ButtonState != MouseButtonState.Pressed)
+            return;
+
+        e.Handled = true;
+        _suppressDeactivate = true;
+        try
+        {
+            DragMove();
+        }
+        catch
+        {
+            // Ignore transient DragMove interruption if mouse released mid-drag.
+        }
+        finally
+        {
+            _suppressDeactivate = false;
+        }
+
+        _savedLeft = Left;
+        _savedTop = Top;
+        PositionChanged?.Invoke(_savedLeft, _savedTop);
+        UpdatePopupHitRect();
+        SearchBox.Focus();
+        Keyboard.Focus(SearchBox);
+    }
+
+    private static bool HasAncestorInteractive(DependencyObject source)
+    {
+        var cur = source;
+        while (cur is not null)
+        {
+            if (cur is System.Windows.Controls.Button or System.Windows.Controls.TextBox)
+                return true;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return false;
     }
 
     private void OnSearchTextChanged(object sender, TextChangedEventArgs e)

@@ -1255,7 +1255,9 @@ public partial class MainWindow : Window
             SyncEnabled = _settings.SyncEnabled,
             HistoryRetentionHours = ReadSelectedRetentionHours(),
             TakeOverSystemWinV = TakeOverWinVCheck.IsChecked == true,
-            AlternatePopupShortcut = ReadSelectedAlternateShortcut()
+            AlternatePopupShortcut = ReadSelectedAlternateShortcut(),
+            QuickPopupLeft = _settings.QuickPopupLeft,
+            QuickPopupTop = _settings.QuickPopupTop
         };
 
         SettingsSaved?.Invoke(updated);
