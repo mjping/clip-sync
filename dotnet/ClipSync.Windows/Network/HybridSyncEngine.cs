@@ -59,6 +59,7 @@ public sealed record DiscoveredLanDevice(
 public sealed class HybridSyncEngine : IAsyncDisposable
 {
     private readonly AppSettings _settings;
+    private readonly HistoryDatabase _historyDb;
     private readonly DerivedKeys _keys;
     private readonly DeduplicationCache _dedup = new(256);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingAcks = new(StringComparer.Ordinal);
@@ -82,15 +83,18 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<SyncStatusSnapshot>? StatusChanged;
     public event Action<ClipboardPayload, string>? RemoteClipboardArrived;
     public event Action<SyncHistoryItem>? HistoryAdded;
+    public event Action<string, string, string, bool, bool>? HistoryStatusUpdated;
     public event Action<FileTransferItem>? FileTransferAdded;
     public event Action<FileTransferItem>? RemoteFileReceived;
     public event Action<IReadOnlyList<DiscoveredLanDevice>>? DiscoveredDevicesChanged;
 
     public HybridSyncEngine(
         AppSettings settings,
+        HistoryDatabase historyDb,
         Func<PairApprovalRequest, CancellationToken, Task<bool>>? pairApprovalHandler = null)
     {
         _settings = settings;
+        _historyDb = historyDb;
         _pairApprovalHandler = pairApprovalHandler;
         _keys = SyncCrypto.DeriveKeys(settings.SyncKey);
         _syncEnabled = settings.SyncEnabled;
@@ -288,24 +292,40 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var rich = payload.Kind == ProtocolConstants.KindText ? payload.GetRichText() : null;
         var preview = payload.Kind == ProtocolConstants.KindImage
             ? $"[图片 {payload.Data.Length / 1024.0:F0} KB]"
-            : CollapsePreview(rich?.Text ?? string.Empty);
+            : HistoryDatabase.TruncatePreview(rich?.Text);
+
+        _historyDb.Insert(
+            eventId: eventId,
+            timeMs: nowMs,
+            isIncoming: false,
+            kind: payload.Kind,
+            mime: payload.Mime,
+            senderName: _settings.DeviceName,
+            previewText: preview,
+            fullText: rich?.Text,
+            htmlContent: rich?.Html,
+            rtfContent: rich?.Rtf,
+            imageFilePath: cachedImgPath,
+            byteSize: payload.Data.Length,
+            transportLabel: "发送中",
+            statusLabel: "发送中");
 
         var historyItem = new SyncHistoryItem(
             eventId,
-            DateTime.Now,
+            DateTimeOffset.FromUnixTimeMilliseconds(nowMs).LocalDateTime,
             isIncoming: false,
             payload.Kind,
             payload.Mime,
             _settings.DeviceName,
             preview,
-            rich?.Text,
             cachedImgPath,
             payload.Data.Length,
             "发送中",
             "发送中",
             isError: false,
-            htmlContent: rich?.Html,
-            rtfContent: rich?.Rtf);
+            isPendingBackfill: false,
+            hasHtml: !string.IsNullOrWhiteSpace(rich?.Html),
+            hasRtf: !string.IsNullOrWhiteSpace(rich?.Rtf));
         HistoryAdded?.Invoke(historyItem);
 
         // 1~3. Deliver over LAN with fast Relay failover
@@ -314,13 +334,11 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         // 4. Update history status cleanly (only the latest envelope can be backfilled on reconnect)
         if (delivery.AckedLanCount > 0)
         {
-            historyItem.TransportLabel = "局域网";
-            historyItem.StatusLabel = "已同步";
+            UpdateHistoryItemStatus(historyItem, "局域网", "已同步", isError: false, isPendingBackfill: false);
         }
         else if (delivery.SentToRelay && delivery.RelayPeerCount > 0)
         {
-            historyItem.TransportLabel = "中转";
-            historyItem.StatusLabel = "已同步";
+            UpdateHistoryItemStatus(historyItem, "中转", "已同步", isError: false, isPendingBackfill: false);
         }
         else if (delivery.SentToRelay)
         {
@@ -484,27 +502,44 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             if (payload.Kind == ProtocolConstants.KindImage)
                 cachedImgPath = ImageCacheHelper.SaveImage(payload.EventId, payload.Mime, payload.Data);
 
+            var receivedMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var rich = payload.Kind == ProtocolConstants.KindText ? payload.GetRichText() : null;
             var preview = payload.Kind == ProtocolConstants.KindImage
                 ? $"[图片 {payload.Data.Length / 1024.0:F0} KB]"
-                : CollapsePreview(rich?.Text ?? string.Empty);
+                : HistoryDatabase.TruncatePreview(rich?.Text);
+
+            _historyDb.Insert(
+                eventId: payload.EventId,
+                timeMs: receivedMs,
+                isIncoming: true,
+                kind: payload.Kind,
+                mime: payload.Mime,
+                senderName: payload.SenderName,
+                previewText: preview,
+                fullText: rich?.Text,
+                htmlContent: rich?.Html,
+                rtfContent: rich?.Rtf,
+                imageFilePath: cachedImgPath,
+                byteSize: payload.Data.Length,
+                transportLabel: transportLabel,
+                statusLabel: "已同步");
 
             HistoryAdded?.Invoke(new SyncHistoryItem(
                 payload.EventId,
-                DateTime.Now,
+                DateTimeOffset.FromUnixTimeMilliseconds(receivedMs).LocalDateTime,
                 isIncoming: true,
                 payload.Kind,
                 payload.Mime,
                 payload.SenderName,
                 preview,
-                rich?.Text,
                 cachedImgPath,
                 payload.Data.Length,
                 transportLabel,
                 "已同步",
                 isError: false,
-                htmlContent: rich?.Html,
-                rtfContent: rich?.Rtf));
+                isPendingBackfill: false,
+                hasHtml: !string.IsNullOrWhiteSpace(rich?.Html),
+                hasRtf: !string.IsNullOrWhiteSpace(rich?.Rtf)));
 
             RemoteClipboardArrived?.Invoke(payload, transportLabel);
         }
@@ -528,15 +563,33 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 return;
             }
 
+            var errMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var errPreview = HistoryDatabase.TruncatePreview($"解密/校验失败: {ex.Message}");
+            _historyDb.Insert(
+                eventId: envelope.EventId,
+                timeMs: errMs,
+                isIncoming: true,
+                kind: envelope.Kind,
+                mime: string.Empty,
+                senderName: envelope.SenderId,
+                previewText: errPreview,
+                fullText: null,
+                htmlContent: null,
+                rtfContent: null,
+                imageFilePath: null,
+                byteSize: envelope.CiphertextAndTag.Length,
+                transportLabel: transportLabel,
+                statusLabel: "失败",
+                isError: true);
+
             HistoryAdded?.Invoke(new SyncHistoryItem(
                 envelope.EventId,
-                DateTime.Now,
+                DateTimeOffset.FromUnixTimeMilliseconds(errMs).LocalDateTime,
                 isIncoming: true,
                 envelope.Kind,
                 string.Empty,
                 envelope.SenderId,
-                $"解密/校验失败: {ex.Message}",
-                null,
+                errPreview,
                 null,
                 envelope.CiphertextAndTag.Length,
                 transportLabel,
@@ -872,6 +925,21 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     private static string SupersededStatusFor(string transportLabel) => "未同步";
 
+    private void UpdateHistoryItemStatus(
+        SyncHistoryItem item,
+        string transportLabel,
+        string statusLabel,
+        bool isError,
+        bool isPendingBackfill)
+    {
+        item.TransportLabel = transportLabel;
+        item.StatusLabel = statusLabel;
+        item.IsError = isError;
+        item.IsPendingBackfill = isPendingBackfill;
+        _historyDb.UpdateStatus(item.EventId, transportLabel, statusLabel, isError, isPendingBackfill);
+        HistoryStatusUpdated?.Invoke(item.EventId, transportLabel, statusLabel, isError, isPendingBackfill);
+    }
+
     private void ApplyPendingOrSupersededStatus(SyncHistoryItem item, string transportLabel, string pendingStatus)
     {
         SyncHistoryItem? previousPending = null;
@@ -893,24 +961,18 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
         if (previousPending is not null)
         {
-            previousPending.IsPendingBackfill = false;
-            previousPending.IsError = true;
-            previousPending.StatusLabel = SupersededStatusFor(previousPending.TransportLabel);
+            UpdateHistoryItemStatus(
+                previousPending,
+                previousPending.TransportLabel,
+                SupersededStatusFor(previousPending.TransportLabel),
+                isError: true,
+                isPendingBackfill: false);
         }
 
-        item.TransportLabel = transportLabel;
         if (isStillLatest)
-        {
-            item.IsError = false;
-            item.IsPendingBackfill = true;
-            item.StatusLabel = pendingStatus;
-        }
+            UpdateHistoryItemStatus(item, transportLabel, pendingStatus, isError: false, isPendingBackfill: true);
         else
-        {
-            item.IsPendingBackfill = false;
-            item.IsError = true;
-            item.StatusLabel = SupersededStatusFor(transportLabel);
-        }
+            UpdateHistoryItemStatus(item, transportLabel, SupersededStatusFor(transportLabel), isError: true, isPendingBackfill: false);
     }
 
     private void ResolvePendingBackfill(string eventId, string? transportLabel, string statusLabel, bool isError, bool keepPending)
@@ -927,11 +989,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
 
         if (target is null) return;
-        if (!string.IsNullOrEmpty(transportLabel))
-            target.TransportLabel = transportLabel;
-        target.StatusLabel = statusLabel;
-        target.IsError = isError;
-        target.IsPendingBackfill = keepPending;
+        var nextTransport = !string.IsNullOrEmpty(transportLabel) ? transportLabel : target.TransportLabel;
+        UpdateHistoryItemStatus(target, nextTransport, statusLabel, isError, keepPending);
     }
 
     private void UpdateLatestEnvelope(EncryptedBlobEnvelope env)
@@ -953,9 +1012,12 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
         if (superseded is not null)
         {
-            superseded.IsPendingBackfill = false;
-            superseded.IsError = true;
-            superseded.StatusLabel = SupersededStatusFor(superseded.TransportLabel);
+            UpdateHistoryItemStatus(
+                superseded,
+                superseded.TransportLabel,
+                SupersededStatusFor(superseded.TransportLabel),
+                isError: true,
+                isPendingBackfill: false);
         }
     }
 

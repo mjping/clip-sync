@@ -67,8 +67,8 @@ class SyncForegroundService : Service() {
         scope.launch {
             combine(app.syncEngine.status, app.shizukuBridge.status) { net, shizuku ->
                 val title = "ClipSync · ${net.summaryText}"
-                val shizukuTag = if (shizuku.monitorActive) "Shizuku 后台监听中" else "Shizuku 未激活(可点下方按钮同步)"
-                Pair(title, "$shizukuTag · ${net.detailText}")
+                val modeTag = if (shizuku.monitorActive) "双向后台自动同步中" else "电脑→手机自动同步"
+                Pair(title, "$modeTag · ${net.detailText}")
             }.collect { (title, content) ->
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 nm.notify(NOTIFICATION_ID, buildNotification(title, content))

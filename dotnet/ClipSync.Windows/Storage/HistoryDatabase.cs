@@ -1,0 +1,788 @@
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+
+namespace ClipSync.Windows.Storage;
+
+public sealed record HistoryRowRecord(
+    long Id,
+    string EventId,
+    long TimeMs,
+    bool IsIncoming,
+    string Kind,
+    string Mime,
+    string SenderName,
+    string PreviewText,
+    string? ImageFilePath,
+    int ByteSize,
+    string TransportLabel,
+    string StatusLabel,
+    bool IsError,
+    bool IsPendingBackfill,
+    bool HasHtml,
+    bool HasRtf,
+    bool IsPinned,
+    long PinnedAtMs);
+
+public sealed record HistoryBodyRecord(
+    string? FullText,
+    string? HtmlContent,
+    string? RtfContent);
+
+public sealed record HistoryPageResult(
+    List<HistoryRowRecord> Items,
+    bool HasMore,
+    int TotalCount);
+
+public enum HistoryFtsMode
+{
+    None,
+    Unicode61,
+    Trigram
+}
+
+/// <summary>
+/// Thread-safe SQLite clipboard history store (WAL mode):
+/// - Lightweight main table (clipboard_history) with <= 200 char preview for fast paging
+/// - Split heavy payload table (clipboard_history_body) loaded lazily by event_id on copy/paste
+/// - FTS5 trigram full-text index (clipboard_history_fts) for millisecond substring search on 10k-100k+ rows
+/// - Bounded LIMIT scan fallback for 1-2 char short queries & badge aliases
+/// </summary>
+public sealed class HistoryDatabase : IDisposable
+{
+    public const int MaxPreviewChars = 200;
+
+    private static readonly JsonSerializerOptions LegacyJsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    private static readonly HashSet<string> MetaAliasTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "置顶", "html", "富文本", "文本", "图片", "待补发", "未同步", "失败", "收", "发", "局域网", "中转"
+    };
+
+    private readonly string _dbPath;
+    private readonly string _connectionString;
+    private readonly Lock _writeGate = new();
+    private bool _disposed;
+
+    public HistoryFtsMode FtsMode { get; private set; } = HistoryFtsMode.None;
+
+    public HistoryDatabase(string dbPath)
+    {
+        _dbPath = dbPath;
+        var dir = Path.GetDirectoryName(dbPath);
+        if (!string.IsNullOrWhiteSpace(dir))
+            Directory.CreateDirectory(dir);
+
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared,
+            Pooling = true
+        };
+        _connectionString = builder.ToString();
+
+        InitializeSchema();
+    }
+
+    private SqliteConnection OpenConnection()
+    {
+        var conn = new SqliteConnection(_connectionString);
+        conn.Open();
+        using var pragma = conn.CreateCommand();
+        pragma.CommandText = "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;";
+        pragma.ExecuteNonQuery();
+        return conn;
+    }
+
+    private void InitializeSchema()
+    {
+        lock (_writeGate)
+        {
+            using var conn = OpenConnection();
+            using (var wal = conn.CreateCommand())
+            {
+                wal.CommandText = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;";
+                wal.ExecuteNonQuery();
+            }
+
+            using (var ddl = conn.CreateCommand())
+            {
+                ddl.CommandText = """
+                    CREATE TABLE IF NOT EXISTS clipboard_history (
+                        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                        event_id            TEXT NOT NULL UNIQUE,
+                        time_ms             INTEGER NOT NULL,
+                        is_incoming         INTEGER NOT NULL,
+                        kind                TEXT NOT NULL,
+                        mime                TEXT NOT NULL,
+                        sender_name         TEXT NOT NULL,
+                        preview_text        TEXT NOT NULL,
+                        image_file_path     TEXT,
+                        byte_size           INTEGER NOT NULL,
+                        transport_label     TEXT NOT NULL,
+                        status_label        TEXT NOT NULL,
+                        is_error            INTEGER NOT NULL DEFAULT 0,
+                        is_pending_backfill INTEGER NOT NULL DEFAULT 0,
+                        has_html            INTEGER NOT NULL DEFAULT 0,
+                        has_rtf             INTEGER NOT NULL DEFAULT 0,
+                        is_pinned           INTEGER NOT NULL DEFAULT 0,
+                        pinned_at_ms        INTEGER NOT NULL DEFAULT 0
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_history_order
+                        ON clipboard_history(is_pinned DESC, pinned_at_ms DESC, time_ms DESC, id DESC);
+
+                    CREATE INDEX IF NOT EXISTS idx_history_kind_order
+                        ON clipboard_history(kind, is_pinned DESC, pinned_at_ms DESC, time_ms DESC, id DESC);
+
+                    CREATE TABLE IF NOT EXISTS clipboard_history_body (
+                        history_id   INTEGER PRIMARY KEY REFERENCES clipboard_history(id) ON DELETE CASCADE,
+                        full_text    TEXT,
+                        html_content TEXT,
+                        rtf_content  TEXT
+                    );
+                    """;
+                ddl.ExecuteNonQuery();
+            }
+
+            FtsMode = EnsureFtsTable(conn);
+
+            // Normalize any stale in-flight or pending-backfill items from a previous process crash/restart
+            using var norm = conn.CreateCommand();
+            norm.CommandText = """
+                UPDATE clipboard_history
+                SET status_label = '未同步', is_error = 1, is_pending_backfill = 0
+                WHERE is_pending_backfill = 1 OR status_label IN ('发送中', '发送中...');
+                """;
+            norm.ExecuteNonQuery();
+        }
+    }
+
+    private static HistoryFtsMode EnsureFtsTable(SqliteConnection conn)
+    {
+        try
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_history_fts USING fts5(
+                    content_text,
+                    sender_name,
+                    tokenize='trigram'
+                );
+                """;
+            cmd.ExecuteNonQuery();
+            return HistoryFtsMode.Trigram;
+        }
+        catch
+        {
+            // Fallback for older SQLite builds without trigram tokenizer
+        }
+
+        try
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_history_fts USING fts5(
+                    content_text,
+                    sender_name,
+                    tokenize='unicode61'
+                );
+                """;
+            cmd.ExecuteNonQuery();
+            return HistoryFtsMode.Unicode61;
+        }
+        catch
+        {
+            return HistoryFtsMode.None;
+        }
+    }
+
+    public static string TruncatePreview(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        var single = text.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Trim();
+        return single.Length <= MaxPreviewChars ? single : single[..MaxPreviewChars] + "…";
+    }
+
+    public long Insert(
+        string eventId,
+        long timeMs,
+        bool isIncoming,
+        string kind,
+        string mime,
+        string senderName,
+        string previewText,
+        string? fullText,
+        string? htmlContent,
+        string? rtfContent,
+        string? imageFilePath,
+        int byteSize,
+        string transportLabel,
+        string statusLabel,
+        bool isError = false,
+        bool isPendingBackfill = false,
+        bool isPinned = false,
+        long pinnedAtMs = 0)
+    {
+        lock (_writeGate)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            var id = InsertCore(
+                conn,
+                tx,
+                eventId,
+                timeMs,
+                isIncoming,
+                kind,
+                mime,
+                senderName,
+                TruncatePreview(previewText),
+                fullText,
+                string.IsNullOrWhiteSpace(htmlContent) ? null : htmlContent,
+                string.IsNullOrWhiteSpace(rtfContent) ? null : rtfContent,
+                imageFilePath,
+                byteSize,
+                transportLabel,
+                statusLabel,
+                isError,
+                isPendingBackfill,
+                isPinned,
+                pinnedAtMs);
+            tx.Commit();
+            return id;
+        }
+    }
+
+    private long InsertCore(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string eventId,
+        long timeMs,
+        bool isIncoming,
+        string kind,
+        string mime,
+        string senderName,
+        string previewText,
+        string? fullText,
+        string? htmlContent,
+        string? rtfContent,
+        string? imageFilePath,
+        int byteSize,
+        string transportLabel,
+        string statusLabel,
+        bool isError,
+        bool isPendingBackfill,
+        bool isPinned,
+        long pinnedAtMs)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT OR IGNORE INTO clipboard_history (
+                event_id, time_ms, is_incoming, kind, mime, sender_name, preview_text,
+                image_file_path, byte_size, transport_label, status_label,
+                is_error, is_pending_backfill, has_html, has_rtf, is_pinned, pinned_at_ms
+            ) VALUES (
+                @eventId, @timeMs, @isIncoming, @kind, @mime, @senderName, @previewText,
+                @imageFilePath, @byteSize, @transportLabel, @statusLabel,
+                @isError, @isPendingBackfill, @hasHtml, @hasRtf, @isPinned, @pinnedAtMs
+            );
+            """;
+        cmd.Parameters.AddWithValue("@eventId", eventId);
+        cmd.Parameters.AddWithValue("@timeMs", timeMs);
+        cmd.Parameters.AddWithValue("@isIncoming", isIncoming ? 1 : 0);
+        cmd.Parameters.AddWithValue("@kind", kind);
+        cmd.Parameters.AddWithValue("@mime", mime);
+        cmd.Parameters.AddWithValue("@senderName", senderName);
+        cmd.Parameters.AddWithValue("@previewText", previewText);
+        cmd.Parameters.AddWithValue("@imageFilePath", (object?)imageFilePath ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@byteSize", byteSize);
+        cmd.Parameters.AddWithValue("@transportLabel", transportLabel);
+        cmd.Parameters.AddWithValue("@statusLabel", statusLabel);
+        cmd.Parameters.AddWithValue("@isError", isError ? 1 : 0);
+        cmd.Parameters.AddWithValue("@isPendingBackfill", isPendingBackfill ? 1 : 0);
+        cmd.Parameters.AddWithValue("@hasHtml", !string.IsNullOrWhiteSpace(htmlContent) ? 1 : 0);
+        cmd.Parameters.AddWithValue("@hasRtf", !string.IsNullOrWhiteSpace(rtfContent) ? 1 : 0);
+        cmd.Parameters.AddWithValue("@isPinned", isPinned ? 1 : 0);
+        cmd.Parameters.AddWithValue("@pinnedAtMs", pinnedAtMs);
+
+        var rows = cmd.ExecuteNonQuery();
+        if (rows == 0)
+            return -1;
+
+        long historyId;
+        using (var idCmd = conn.CreateCommand())
+        {
+            idCmd.Transaction = tx;
+            idCmd.CommandText = "SELECT last_insert_rowid();";
+            historyId = (long)(idCmd.ExecuteScalar() ?? -1L);
+        }
+
+        if (fullText is not null || htmlContent is not null || rtfContent is not null)
+        {
+            using var bodyCmd = conn.CreateCommand();
+            bodyCmd.Transaction = tx;
+            bodyCmd.CommandText = """
+                INSERT OR REPLACE INTO clipboard_history_body (history_id, full_text, html_content, rtf_content)
+                VALUES (@historyId, @fullText, @htmlContent, @rtfContent);
+                """;
+            bodyCmd.Parameters.AddWithValue("@historyId", historyId);
+            bodyCmd.Parameters.AddWithValue("@fullText", (object?)fullText ?? DBNull.Value);
+            bodyCmd.Parameters.AddWithValue("@htmlContent", (object?)htmlContent ?? DBNull.Value);
+            bodyCmd.Parameters.AddWithValue("@rtfContent", (object?)rtfContent ?? DBNull.Value);
+            bodyCmd.ExecuteNonQuery();
+        }
+
+        if (FtsMode != HistoryFtsMode.None)
+        {
+            using var ftsCmd = conn.CreateCommand();
+            ftsCmd.Transaction = tx;
+            ftsCmd.CommandText = """
+                INSERT INTO clipboard_history_fts(rowid, content_text, sender_name)
+                VALUES (@rowid, @contentText, @senderName);
+                """;
+            ftsCmd.Parameters.AddWithValue("@rowid", historyId);
+            ftsCmd.Parameters.AddWithValue("@contentText", fullText ?? previewText);
+            ftsCmd.Parameters.AddWithValue("@senderName", senderName);
+            ftsCmd.ExecuteNonQuery();
+        }
+
+        return historyId;
+    }
+
+    public void UpdateStatus(
+        string eventId,
+        string transportLabel,
+        string statusLabel,
+        bool isError,
+        bool isPendingBackfill)
+    {
+        lock (_writeGate)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE clipboard_history
+                SET transport_label = @transportLabel,
+                    status_label = @statusLabel,
+                    is_error = @isError,
+                    is_pending_backfill = @isPendingBackfill
+                WHERE event_id = @eventId;
+                """;
+            cmd.Parameters.AddWithValue("@transportLabel", transportLabel);
+            cmd.Parameters.AddWithValue("@statusLabel", statusLabel);
+            cmd.Parameters.AddWithValue("@isError", isError ? 1 : 0);
+            cmd.Parameters.AddWithValue("@isPendingBackfill", isPendingBackfill ? 1 : 0);
+            cmd.Parameters.AddWithValue("@eventId", eventId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void UpdatePin(string eventId, bool isPinned, long pinnedAtMs)
+    {
+        lock (_writeGate)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE clipboard_history
+                SET is_pinned = @isPinned,
+                    pinned_at_ms = @pinnedAtMs
+                WHERE event_id = @eventId;
+                """;
+            cmd.Parameters.AddWithValue("@isPinned", isPinned ? 1 : 0);
+            cmd.Parameters.AddWithValue("@pinnedAtMs", pinnedAtMs);
+            cmd.Parameters.AddWithValue("@eventId", eventId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public HistoryBodyRecord? GetBody(string eventId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT b.full_text, b.html_content, b.rtf_content, h.preview_text
+            FROM clipboard_history h
+            LEFT JOIN clipboard_history_body b ON b.history_id = h.id
+            WHERE h.event_id = @eventId
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@eventId", eventId);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+
+        var fullText = reader.IsDBNull(0) ? (reader.IsDBNull(3) ? null : reader.GetString(3)) : reader.GetString(0);
+        var html = reader.IsDBNull(1) ? null : reader.GetString(1);
+        var rtf = reader.IsDBNull(2) ? null : reader.GetString(2);
+        return new HistoryBodyRecord(fullText, html, rtf);
+    }
+
+    public int GetTotalCount()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM clipboard_history;";
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
+    public HashSet<string> GetAllActiveImagePaths()
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT image_file_path FROM clipboard_history WHERE image_file_path IS NOT NULL AND image_file_path != '';";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            paths.Add(reader.GetString(0));
+        return paths;
+    }
+
+    public int PruneExpired(int retentionHours, long? nowUnixMs = null)
+    {
+        if (retentionHours <= 0) return 0;
+        var cutoffMs = (nowUnixMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) - retentionHours * 3_600_000L;
+
+        lock (_writeGate)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            if (FtsMode != HistoryFtsMode.None)
+            {
+                using var ftsDel = conn.CreateCommand();
+                ftsDel.Transaction = tx;
+                ftsDel.CommandText = """
+                    DELETE FROM clipboard_history_fts
+                    WHERE rowid IN (SELECT id FROM clipboard_history WHERE is_pinned = 0 AND time_ms < @cutoffMs);
+                    """;
+                ftsDel.Parameters.AddWithValue("@cutoffMs", cutoffMs);
+                ftsDel.ExecuteNonQuery();
+            }
+
+            using var del = conn.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM clipboard_history WHERE is_pinned = 0 AND time_ms < @cutoffMs;";
+            del.Parameters.AddWithValue("@cutoffMs", cutoffMs);
+            var deleted = del.ExecuteNonQuery();
+
+            tx.Commit();
+            return deleted;
+        }
+    }
+
+    /// <summary>
+    /// Clears all non-pinned history rows while preserving pinned texts.
+    /// Returns the number of retained pinned rows.
+    /// </summary>
+    public int ClearUnpinned()
+    {
+        lock (_writeGate)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            if (FtsMode != HistoryFtsMode.None)
+            {
+                using var ftsDel = conn.CreateCommand();
+                ftsDel.Transaction = tx;
+                ftsDel.CommandText = """
+                    DELETE FROM clipboard_history_fts
+                    WHERE rowid IN (SELECT id FROM clipboard_history WHERE is_pinned = 0);
+                    """;
+                ftsDel.ExecuteNonQuery();
+            }
+
+            using (var del = conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM clipboard_history WHERE is_pinned = 0;";
+                del.ExecuteNonQuery();
+            }
+
+            int keptPinned;
+            using (var cnt = conn.CreateCommand())
+            {
+                cnt.Transaction = tx;
+                cnt.CommandText = "SELECT COUNT(*) FROM clipboard_history;";
+                keptPinned = Convert.ToInt32(cnt.ExecuteScalar());
+            }
+
+            tx.Commit();
+            return keptPinned;
+        }
+    }
+
+    public HistoryPageResult QueryPage(
+        string? query,
+        string kindFilter = "all",
+        int limit = 100,
+        int offset = 0,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var clampedLimit = Math.Clamp(limit, 1, 500);
+        var clampedOffset = Math.Max(0, offset);
+
+        using var conn = OpenConnection();
+        using var reg = ct.Register(() =>
+        {
+            try { conn.Close(); } catch { }
+        });
+
+        var totalCount = 0;
+        using (var cntCmd = conn.CreateCommand())
+        {
+            cntCmd.CommandText = "SELECT COUNT(*) FROM clipboard_history;";
+            totalCount = Convert.ToInt32(cntCmd.ExecuteScalar());
+        }
+
+        ct.ThrowIfCancellationRequested();
+
+        var tokens = string.IsNullOrWhiteSpace(query)
+            ? []
+            : query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        var ftsTokens = new List<string>();
+        var filterTokens = new List<string>();
+
+        foreach (var tok in tokens)
+        {
+            if (FtsMode == HistoryFtsMode.Trigram && tok.Length >= 3 && !MetaAliasTokens.Contains(tok))
+                ftsTokens.Add(tok);
+            else
+                filterTokens.Add(tok);
+        }
+
+        var useFts = FtsMode == HistoryFtsMode.Trigram && ftsTokens.Count > 0;
+        var needBodyJoin = filterTokens.Count > 0;
+
+        var sql = new StringBuilder();
+        sql.Append("""
+            SELECT h.id, h.event_id, h.time_ms, h.is_incoming, h.kind, h.mime,
+                   h.sender_name, h.preview_text, h.image_file_path, h.byte_size,
+                   h.transport_label, h.status_label, h.is_error, h.is_pending_backfill,
+                   h.has_html, h.has_rtf, h.is_pinned, h.pinned_at_ms
+            FROM clipboard_history h
+            """);
+
+        if (useFts)
+            sql.Append(" INNER JOIN clipboard_history_fts f ON f.rowid = h.id");
+        if (needBodyJoin)
+            sql.Append(" LEFT JOIN clipboard_history_body b ON b.history_id = h.id");
+
+        var where = new List<string>();
+        using var cmd = conn.CreateCommand();
+
+        if (kindFilter is "text" or "image")
+        {
+            where.Add("h.kind = @kindFilter");
+            cmd.Parameters.AddWithValue("@kindFilter", kindFilter);
+        }
+
+        if (useFts)
+        {
+            var ftsMatch = string.Join(" AND ", ftsTokens.Select(EscapeFtsPhrase));
+            where.Add("clipboard_history_fts MATCH @ftsMatch");
+            cmd.Parameters.AddWithValue("@ftsMatch", ftsMatch);
+        }
+
+        for (var i = 0; i < filterTokens.Count; i++)
+        {
+            var tok = filterTokens[i];
+            var paramName = $"@tok{i}";
+            cmd.Parameters.AddWithValue(paramName, $"%{EscapeLike(tok)}%");
+
+            var textMatch = $"(h.preview_text LIKE {paramName} ESCAPE '\\' OR h.sender_name LIKE {paramName} ESCAPE '\\' OR h.transport_label LIKE {paramName} ESCAPE '\\' OR b.full_text LIKE {paramName} ESCAPE '\\')";
+
+            var aliasClause = tok.ToLowerInvariant() switch
+            {
+                "置顶" => $"(h.is_pinned = 1 OR {textMatch})",
+                "html" => $"(h.has_html = 1 OR {textMatch})",
+                "富文本" => $"(h.has_rtf = 1 OR {textMatch})",
+                "图片" => $"(h.kind = 'image' OR {textMatch})",
+                "文本" => $"(h.kind = 'text' OR {textMatch})",
+                "待补发" => $"(h.is_pending_backfill = 1 OR {textMatch})",
+                "未同步" => $"((h.is_error = 1 AND h.is_pending_backfill = 0) OR {textMatch})",
+                "失败" => $"(h.status_label = '失败' OR {textMatch})",
+                "收" => $"(h.is_incoming = 1 OR {textMatch})",
+                "发" => $"(h.is_incoming = 0 OR {textMatch})",
+                _ => textMatch
+            };
+
+            where.Add(aliasClause);
+        }
+
+        if (where.Count > 0)
+            sql.Append(" WHERE ").Append(string.Join(" AND ", where));
+
+        sql.Append(" ORDER BY h.is_pinned DESC, h.pinned_at_ms DESC, h.time_ms DESC, h.id DESC LIMIT @limitPlusOne OFFSET @offset;");
+        cmd.CommandText = sql.ToString();
+        cmd.Parameters.AddWithValue("@limitPlusOne", clampedLimit + 1);
+        cmd.Parameters.AddWithValue("@offset", clampedOffset);
+
+        var rows = new List<HistoryRowRecord>(clampedLimit + 1);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            ct.ThrowIfCancellationRequested();
+            rows.Add(new HistoryRowRecord(
+                Id: reader.GetInt64(0),
+                EventId: reader.GetString(1),
+                TimeMs: reader.GetInt64(2),
+                IsIncoming: reader.GetInt32(3) != 0,
+                Kind: reader.GetString(4),
+                Mime: reader.GetString(5),
+                SenderName: reader.GetString(6),
+                PreviewText: reader.GetString(7),
+                ImageFilePath: reader.IsDBNull(8) ? null : reader.GetString(8),
+                ByteSize: reader.GetInt32(9),
+                TransportLabel: reader.GetString(10),
+                StatusLabel: reader.GetString(11),
+                IsError: reader.GetInt32(12) != 0,
+                IsPendingBackfill: reader.GetInt32(13) != 0,
+                HasHtml: reader.GetInt32(14) != 0,
+                HasRtf: reader.GetInt32(15) != 0,
+                IsPinned: reader.GetInt32(16) != 0,
+                PinnedAtMs: reader.GetInt64(17)));
+        }
+
+        var hasMore = rows.Count > clampedLimit;
+        if (hasMore)
+            rows.RemoveAt(rows.Count - 1);
+
+        return new HistoryPageResult(rows, hasMore, totalCount);
+    }
+
+    private sealed record LegacyHistoryJsonRecord(
+        string EventId,
+        long UnixTimeMs,
+        bool IsIncoming,
+        string Kind,
+        string Mime,
+        string SenderName,
+        string PreviewText,
+        string? FullText,
+        string? ImageFilePath,
+        int ByteSize,
+        string TransportLabel,
+        string StatusLabel,
+        bool IsError,
+        bool IsPendingBackfill,
+        string? HtmlContent = null,
+        string? RtfContent = null,
+        bool IsPinned = false,
+        long PinnedAtUnixMs = 0);
+
+    /// <summary>
+    /// One-time lossless migration from legacy history.json into SQLite when the DB is still empty.
+    /// Renames migrated JSON to history.json.migrated.bak.
+    /// </summary>
+    public int MigrateFromLegacyJsonIfNeeded(string legacyJsonPath, int retentionHours, long? nowUnixMs = null)
+    {
+        if (!File.Exists(legacyJsonPath))
+            return 0;
+
+        lock (_writeGate)
+        {
+            if (GetTotalCount() > 0)
+                return 0;
+
+            List<LegacyHistoryJsonRecord>? records;
+            try
+            {
+                var raw = File.ReadAllText(legacyJsonPath);
+                if (string.IsNullOrWhiteSpace(raw)) return 0;
+                records = JsonSerializer.Deserialize<List<LegacyHistoryJsonRecord>>(raw, LegacyJsonOpts);
+            }
+            catch
+            {
+                return 0;
+            }
+
+            if (records is null || records.Count == 0)
+                return 0;
+
+            var cutoffMs = retentionHours > 0
+                ? (nowUnixMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) - retentionHours * 3_600_000L
+                : long.MinValue;
+
+            var imported = 0;
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            // Insert oldest-first so AUTOINCREMENT id aligns cleanly with chronological order
+            for (var i = records.Count - 1; i >= 0; i--)
+            {
+                var r = records[i];
+                if (!r.IsPinned && retentionHours > 0 && r.UnixTimeMs < cutoffMs)
+                    continue;
+
+                var statusLabel = r.StatusLabel;
+                var isError = r.IsError;
+                if (r.IsPendingBackfill || statusLabel is "发送中" or "发送中...")
+                {
+                    statusLabel = "未同步";
+                    isError = true;
+                }
+
+                var id = InsertCore(
+                    conn,
+                    tx,
+                    r.EventId,
+                    r.UnixTimeMs,
+                    r.IsIncoming,
+                    r.Kind,
+                    r.Mime,
+                    r.SenderName,
+                    TruncatePreview(r.PreviewText),
+                    r.FullText,
+                    string.IsNullOrWhiteSpace(r.HtmlContent) ? null : r.HtmlContent,
+                    string.IsNullOrWhiteSpace(r.RtfContent) ? null : r.RtfContent,
+                    r.ImageFilePath,
+                    r.ByteSize,
+                    r.TransportLabel,
+                    statusLabel,
+                    isError,
+                    isPendingBackfill: false,
+                    r.IsPinned,
+                    r.PinnedAtUnixMs);
+
+                if (id > 0) imported++;
+            }
+
+            tx.Commit();
+
+            try
+            {
+                var bakPath = legacyJsonPath + ".migrated.bak";
+                File.Move(legacyJsonPath, bakPath, overwrite: true);
+            }
+            catch
+            {
+                // Keep non-fatal if backup rename fails.
+            }
+
+            return imported;
+        }
+    }
+
+    public static string EscapeFtsPhrase(string token) =>
+        "\"" + token.Replace("\"", "\"\"") + "\"";
+
+    public static string EscapeLike(string token) =>
+        token.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        SqliteConnection.ClearAllPools();
+    }
+}

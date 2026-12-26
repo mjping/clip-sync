@@ -77,7 +77,8 @@ public static class AppSettingsStore
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClipSync");
 
     public static string SettingsPath => Path.Combine(AppDataDir, "config.json");
-    public static string HistoryPath => Path.Combine(AppDataDir, "history.json");
+    public static string HistoryDbPath => Path.Combine(AppDataDir, "history.db");
+    public static string LegacyHistoryJsonPath => Path.Combine(AppDataDir, "history.json");
     public static string ImageCacheDir => Path.Combine(AppDataDir, "cache");
     public static string LogDir => Path.Combine(AppDataDir, "logs");
     public static string DefaultFileDownloadDir =>

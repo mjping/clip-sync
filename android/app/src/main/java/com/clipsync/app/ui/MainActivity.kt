@@ -28,11 +28,13 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.R
 import com.clipsync.app.data.AppConfig
 import com.clipsync.app.data.AppLogger
 import com.clipsync.app.data.FileTransferItem
+import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
@@ -43,7 +45,9 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,6 +73,14 @@ class MainActivity : AppCompatActivity() {
     private var advancedSettingsExpanded: Boolean = false
     private val historySearchQuery = MutableStateFlow("")
     private val historyFilter = MutableStateFlow(HistoryFilter.ALL)
+    private val historyPageSize = 100
+    private var loadedHistoryItems: List<SyncHistoryItem> = emptyList()
+    private var historyTotalCount: Int = 0
+    private var historyHasMore: Boolean = false
+    private var historyLoadingMore: Boolean = false
+    private var activeQueryText: String = ""
+    private var activeQueryKind: String = "all"
+    private var activeRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -140,7 +152,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        app.historyStore.pruneExpired()
+        lifecycleScope.launch(Dispatchers.IO) {
+            app.historyStore.pruneExpired()
+        }
         app.syncEngine.startForegroundDiscoveryResponder()
     }
 
@@ -227,22 +241,38 @@ class MainActivity : AppCompatActivity() {
     private fun setupLists() {
         historyAdapter = HistoryAdapter(
             onClick = { item ->
-                app.clipboardController.copyFromHistoryLocally(
-                    item.kind,
-                    item.mime,
-                    item.fullText,
-                    item.htmlContent,
-                    item.imageFilePath
-                )
-                Toast.makeText(this, "已重新复制到本机剪贴板", Toast.LENGTH_SHORT).show()
+                lifecycleScope.launch {
+                    val body = withContext(Dispatchers.IO) { app.historyStore.getBody(item.eventId) }
+                    app.clipboardController.copyFromHistoryLocally(
+                        item.kind,
+                        item.mime,
+                        body?.fullText ?: item.fullText ?: item.previewText,
+                        body?.htmlContent ?: item.htmlContent,
+                        item.imageFilePath
+                    )
+                    Toast.makeText(this@MainActivity, "已重新复制到本机剪贴板", Toast.LENGTH_SHORT).show()
+                }
             },
             onPinClick = { item ->
-                val pinned = app.historyStore.togglePin(item.eventId)
-                Toast.makeText(this, if (pinned) "已置顶（不受过期与清空影响）" else "已取消置顶", Toast.LENGTH_SHORT).show()
+                lifecycleScope.launch {
+                    val pinned = withContext(Dispatchers.IO) { app.historyStore.togglePin(item.eventId) }
+                    Toast.makeText(this@MainActivity, if (pinned) "已置顶（不受过期与清空影响）" else "已取消置顶", Toast.LENGTH_SHORT).show()
+                }
             }
         )
-        binding.rvHistory.layoutManager = LinearLayoutManager(this)
+        val historyLm = LinearLayoutManager(this)
+        binding.rvHistory.layoutManager = historyLm
         binding.rvHistory.adapter = historyAdapter
+        binding.rvHistory.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (dy <= 0 || !historyHasMore || historyLoadingMore) return
+                val lastVisible = historyLm.findLastVisibleItemPosition()
+                val totalLoaded = historyLm.itemCount
+                if (totalLoaded > 0 && lastVisible >= totalLoaded - 15) {
+                    loadMoreHistoryPage()
+                }
+            }
+        })
 
         fileAdapter = FileTransferAdapter(
             onClick = { item -> openTransferredFile(item) },
@@ -295,16 +325,16 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "已清空已完成的文件记录", Toast.LENGTH_SHORT).show()
         }
 
-        val shizukuClick = View.OnClickListener {
+        binding.btnAdvancedShizukuAuth.setOnClickListener {
             app.shizukuBridge.requestPermissionIfNeeded()
         }
-        binding.btnShizukuAuth.setOnClickListener(shizukuClick)
-        binding.btnPairingShizuku.setOnClickListener(shizukuClick)
 
         binding.btnClearHistory.setOnClickListener {
-            val keptPinned = app.historyStore.clear()
-            if (keptPinned > 0) {
-                Toast.makeText(this, "已清空未置顶记录（保留 $keptPinned 条置顶）", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch {
+                val keptPinned = withContext(Dispatchers.IO) { app.historyStore.clear() }
+                if (keptPinned > 0) {
+                    Toast.makeText(this@MainActivity, "已清空未置顶记录（保留 $keptPinned 条置顶）", Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
@@ -519,87 +549,61 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             app.shizukuBridge.status.collect { sh ->
-                binding.tvShizukuStatus.text = sh.message
-                binding.tvPairingShizukuDetail.text = sh.message
+                binding.tvAdvancedShizukuDetail.text = if (sh.monitorActive) {
+                    sh.message
+                } else {
+                    "未启用时电脑→手机仍全自动；授权 Shizuku 后手机在后台复制也可自动发往电脑。（当前：${sh.message}）"
+                }
 
                 val actionText = when {
-                    !sh.binderAlive -> "重试检测"
+                    !sh.binderAlive -> "检测 Shizuku"
                     !sh.permissionGranted -> "授权 Shizuku"
-                    else -> "重新绑定"
+                    else -> "重新绑定 Shizuku"
                 }
-                binding.btnShizukuAuth.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
-                binding.btnShizukuAuth.text = actionText
-                binding.btnPairingShizuku.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
-                binding.btnPairingShizuku.text = actionText
-                binding.btnPushNow.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
+                binding.btnAdvancedShizukuAuth.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
+                binding.btnAdvancedShizukuAuth.text = actionText
+                binding.layoutManualPush.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
 
-                val bannerBg = if (sh.monitorActive) 0xFFE6F8F3.toInt() else 0xFFFFFFFF.toInt()
-                val accentTint = if (sh.monitorActive) 0xFF047857.toInt() else 0xFF4B5563.toInt()
-                binding.shizukuBanner.backgroundTintList = ColorStateList.valueOf(bannerBg)
-                binding.ivShizukuIcon.imageTintList = ColorStateList.valueOf(accentTint)
-                binding.tvShizukuStatus.setTextColor(accentTint)
+                val accentTint = if (sh.monitorActive) 0xFF047857.toInt() else 0xFF64748B.toInt()
+                binding.ivAdvancedShizukuIcon.imageTintList = ColorStateList.valueOf(accentTint)
             }
         }
 
         lifecycleScope.launch {
+            var lastQuery = ""
             combine(
-                app.historyStore.items,
+                app.historyStore.dataVersion,
                 historySearchQuery,
                 historyFilter,
                 app.configStore.config
-            ) { allItems, query, filter, cfg ->
-                val tokens = query.split(" ").filter { it.isNotBlank() }
-                val filtered = allItems.filter { item ->
-                    val kindMatch = when (filter) {
-                        HistoryFilter.ALL -> true
-                        HistoryFilter.TEXT -> item.kind == ProtocolConstants.KIND_TEXT
-                        HistoryFilter.IMAGE -> item.kind == ProtocolConstants.KIND_IMAGE
-                    }
-                    if (!kindMatch) return@filter false
-                    if (tokens.isEmpty()) return@filter true
+            ) { ver, query, filter, cfg ->
+                Triple(ver, Pair(query, filter), cfg.historyRetentionHours)
+            }.collectLatest { (_, queryAndFilter, retentionHours) ->
+                val (query, filter) = queryAndFilter
+                val kindStr = when (filter) {
+                    HistoryFilter.TEXT -> ProtocolConstants.KIND_TEXT
+                    HistoryFilter.IMAGE -> ProtocolConstants.KIND_IMAGE
+                    HistoryFilter.ALL -> "all"
+                }
 
-                    val kindLabel = when {
-                        item.kind == ProtocolConstants.KIND_IMAGE -> "图片"
-                        item.hasRtf -> "富文本"
-                        item.hasHtml -> "HTML"
-                        else -> "文本"
-                    }
-                    val dirLabel = if (item.isIncoming) "收" else "发"
-                    tokens.all { tok ->
-                        (item.fullText?.contains(tok, ignoreCase = true) == true) ||
-                            item.previewText.contains(tok, ignoreCase = true) ||
-                            item.senderName.contains(tok, ignoreCase = true) ||
-                            item.transportLabel.contains(tok, ignoreCase = true) ||
-                            kindLabel.contains(tok, ignoreCase = true) ||
-                            dirLabel.contains(tok, ignoreCase = true) ||
-                            (item.isPinned && "置顶".contains(tok, ignoreCase = true))
-                    }
+                // Debounce only when user is actively typing search text
+                if (query != lastQuery) {
+                    lastQuery = query
+                    if (query.isNotEmpty()) delay(180L)
                 }
-                Triple(
-                    Pair(allItems.size, cfg.historyRetentionHours),
-                    filtered,
-                    query.isNotBlank() || filter != HistoryFilter.ALL
-                )
-            }.collect { (meta, filtered, isFiltering) ->
-                val (totalCount, retentionHours) = meta
-                val retentionLabel = AppConfig.formatRetentionLabel(retentionHours)
-                historyAdapter.submitList(filtered)
-                val hasItems = filtered.isNotEmpty()
-                binding.historyActionRow.visibility = if (totalCount > 0) View.VISIBLE else View.GONE
-                binding.tvHistorySummary.text = if (isFiltering) {
-                    "匹配 ${filtered.size} / 共 $totalCount 条"
-                } else {
-                    "共 $totalCount 条 · 保留$retentionLabel · 点击复制"
+
+                val page = withContext(Dispatchers.IO) {
+                    app.historyStore.queryPage(query, kindStr, historyPageSize, 0)
                 }
-                binding.rvHistory.visibility = if (hasItems) View.VISIBLE else View.GONE
-                binding.emptyStateCard.visibility = if (hasItems) View.GONE else View.VISIBLE
-                if (!hasItems && isFiltering && totalCount > 0) {
-                    binding.tvEmptyHistoryTitle.text = "未找到匹配的剪贴板记录"
-                    binding.tvEmptyHistorySubtitle.text = "试试更换关键词或切换筛选类型。"
-                } else {
-                    binding.tvEmptyHistoryTitle.text = "暂无剪贴板同步记录"
-                    binding.tvEmptyHistorySubtitle.text = "在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。"
-                }
+
+                activeQueryText = query
+                activeQueryKind = kindStr
+                activeRetentionHours = retentionHours
+                loadedHistoryItems = page.items
+                historyTotalCount = page.totalCount
+                historyHasMore = page.hasMore
+                historyLoadingMore = false
+                renderHistoryUi()
             }
         }
 
@@ -632,6 +636,55 @@ class MainActivity : AppCompatActivity() {
             app.syncEngine.userNotices.collect { msg ->
                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    private fun loadMoreHistoryPage() {
+        if (historyLoadingMore || !historyHasMore) return
+        val q = activeQueryText
+        val k = activeQueryKind
+        val offset = loadedHistoryItems.size
+        historyLoadingMore = true
+
+        lifecycleScope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) {
+                    app.historyStore.queryPage(q, k, historyPageSize, offset)
+                }
+                if (q != activeQueryText || k != activeQueryKind) return@launch
+                val seen = loadedHistoryItems.mapTo(HashSet()) { it.eventId }
+                val merged = loadedHistoryItems + page.items.filter { seen.add(it.eventId) }
+                loadedHistoryItems = merged
+                historyTotalCount = page.totalCount
+                historyHasMore = page.hasMore
+                renderHistoryUi()
+            } finally {
+                historyLoadingMore = false
+            }
+        }
+    }
+
+    private fun renderHistoryUi() {
+        val isFiltering = activeQueryText.isNotBlank() || activeQueryKind != "all"
+        val retentionLabel = AppConfig.formatRetentionLabel(activeRetentionHours)
+        historyAdapter.submitList(loadedHistoryItems)
+        val hasItems = loadedHistoryItems.isNotEmpty()
+        binding.historyActionRow.visibility = if (historyTotalCount > 0) View.VISIBLE else View.GONE
+        val moreMark = if (historyHasMore) "+" else ""
+        binding.tvHistorySummary.text = if (isFiltering) {
+            "匹配 ${loadedHistoryItems.size}$moreMark / 共 $historyTotalCount 条"
+        } else {
+            val loadedNote = if (historyHasMore) "（已加载 ${loadedHistoryItems.size}）" else ""
+            "共 $historyTotalCount 条$loadedNote · 保留$retentionLabel · 点击复制"
+        }
+        binding.rvHistory.visibility = if (hasItems) View.VISIBLE else View.GONE
+        binding.emptyStateCard.visibility = if (hasItems) View.GONE else View.VISIBLE
+        if (!hasItems && isFiltering && historyTotalCount > 0) {
+            binding.tvEmptyHistoryTitle.text = "未找到匹配的剪贴板记录"
+            binding.tvEmptyHistorySubtitle.text = "试试更换关键词或切换筛选类型。"
+        } else {
+            binding.tvEmptyHistoryTitle.text = "暂无剪贴板同步记录"
+            binding.tvEmptyHistorySubtitle.text = "在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。"
         }
     }
 
@@ -701,7 +754,9 @@ class MainActivity : AppCompatActivity() {
             historyRetentionHours = selectedRetentionHours
         )
         app.configStore.save(updated)
-        app.historyStore.setRetentionHours(updated.historyRetentionHours)
+        lifecycleScope.launch(Dispatchers.IO) {
+            app.historyStore.setRetentionHours(updated.historyRetentionHours)
+        }
         app.syncEngine.applyConfigAndRestart(updated)
         Toast.makeText(this, "设置已保存并重新连接", Toast.LENGTH_SHORT).show()
     }

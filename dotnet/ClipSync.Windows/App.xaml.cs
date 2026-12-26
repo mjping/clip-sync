@@ -12,6 +12,7 @@ public partial class App : System.Windows.Application
 {
     private Mutex? _singleInstanceMutex;
     private AppSettings _settings = null!;
+    private HistoryDatabase _historyDb = null!;
     private LoopGuard _loopGuard = null!;
     private Win32ClipboardMonitor? _clipboardMonitor;
     private HybridSyncEngine? _syncEngine;
@@ -51,9 +52,16 @@ public partial class App : System.Windows.Application
 
         _settings = AppSettingsStore.LoadOrCreate();
         _settings.AutoStart = AutoStartHelper.IsEnabled() || _settings.AutoStart;
+        _historyDb = new HistoryDatabase(AppSettingsStore.HistoryDbPath);
+        var migrated = _historyDb.MigrateFromLegacyJsonIfNeeded(AppSettingsStore.LegacyHistoryJsonPath, _settings.HistoryRetentionHours);
+        if (migrated > 0)
+            AppLogger.Info("History", $"Migrated {migrated} history items from legacy JSON to SQLite (fts={_historyDb.FtsMode}).");
+        _historyDb.PruneExpired(_settings.HistoryRetentionHours);
+        ImageCacheHelper.PruneExpiredImages(_settings.HistoryRetentionHours, _historyDb.GetAllActiveImagePaths());
+
         _loopGuard = new LoopGuard(windowMs: 6_000);
 
-        _mainWindow = new MainWindow(_settings);
+        _mainWindow = new MainWindow(_settings, _historyDb);
         _mainWindow.ReconnectClicked += () => _syncEngine?.TriggerReconnectNow();
         _mainWindow.TogglePauseClicked += TogglePause;
         _mainWindow.SettingsSaved += OnSettingsSaved;
@@ -66,7 +74,7 @@ public partial class App : System.Windows.Application
         _mainWindow.DisconnectLanDeviceRequested += deviceId => _ = DisconnectLanDeviceAsync(deviceId);
         _mainWindow.CancelOutboundPairRequested += () => _outboundPairCts?.Cancel();
 
-        _quickPopup = new QuickClipboardWindow(_mainWindow.HistoryItems);
+        _quickPopup = new QuickClipboardWindow(_historyDb);
         _quickPopup.PasteRequested += (item, targetHwnd) => _ = PasteFromQuickPopupAsync(item, targetHwnd);
         _quickPopup.TogglePinRequested += item => _mainWindow.TogglePinItem(item);
 
@@ -111,7 +119,7 @@ public partial class App : System.Windows.Application
 
     private void StartSyncEngine(AppSettings settings)
     {
-        var engine = new HybridSyncEngine(settings, HandlePairApprovalAsync);
+        var engine = new HybridSyncEngine(settings, _historyDb, HandlePairApprovalAsync);
         engine.StatusChanged += snapshot =>
         {
             Dispatcher.Invoke(() =>
@@ -122,6 +130,8 @@ public partial class App : System.Windows.Application
         };
         engine.DiscoveredDevicesChanged += devices => _mainWindow?.UpdateLanDevices(devices);
         engine.HistoryAdded += item => _mainWindow?.AddHistoryItem(item);
+        engine.HistoryStatusUpdated += (id, transport, status, isError, isPending) =>
+            _mainWindow?.ApplyHistoryStatusUpdate(id, transport, status, isError, isPending);
         engine.FileTransferAdded += item => _mainWindow?.AddFileTransferItem(item);
         engine.RemoteFileReceived += item =>
             _mainWindow?.ShowNotice($"已通过{item.TransportLabel}接收文件 {item.FileName} ({item.SizeLabel})");
@@ -331,12 +341,13 @@ public partial class App : System.Windows.Application
     private async Task PasteFromQuickPopupAsync(SyncHistoryItem item, IntPtr targetHwnd)
     {
         if (_clipboardMonitor is null) return;
+        var body = await Task.Run(() => _historyDb.GetBody(item.EventId)).ConfigureAwait(false);
         var ok = await _clipboardMonitor.CopyLocalHistoryAsync(
             item.Kind,
             item.Mime,
-            item.FullText,
-            item.HtmlContent,
-            item.RtfContent,
+            body?.FullText ?? item.PreviewText,
+            body?.HtmlContent,
+            body?.RtfContent,
             item.ImageFilePath).ConfigureAwait(false);
         if (!ok) return;
 
@@ -397,12 +408,13 @@ public partial class App : System.Windows.Application
     private async void OnHistoryRecopyRequested(SyncHistoryItem item)
     {
         if (_clipboardMonitor is null) return;
+        var body = await Task.Run(() => _historyDb.GetBody(item.EventId)).ConfigureAwait(true);
         await _clipboardMonitor.CopyLocalHistoryAsync(
             item.Kind,
             item.Mime,
-            item.FullText,
-            item.HtmlContent,
-            item.RtfContent,
+            body?.FullText ?? item.PreviewText,
+            body?.HtmlContent,
+            body?.RtfContent,
             item.ImageFilePath).ConfigureAwait(true);
         _mainWindow?.ShowNotice("已重新复制到本机剪贴板（不重复广播）");
     }
@@ -426,6 +438,7 @@ public partial class App : System.Windows.Application
         _trayIcon?.Dispose();
         _mainWindow?.AllowRealClose();
         _mainWindow?.Close();
+        _historyDb?.Dispose();
         _singleInstanceMutex?.Dispose();
         AppLogger.Shutdown();
         Shutdown();

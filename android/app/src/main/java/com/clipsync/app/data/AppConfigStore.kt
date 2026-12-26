@@ -145,16 +145,19 @@ data class SyncHistoryItem(
     val htmlContent: String? = null,
     val rtfContent: String? = null,
     val isPinned: Boolean = false,
-    val pinnedAtMillis: Long = 0L
+    val pinnedAtMillis: Long = 0L,
+    val hasHtmlFlag: Boolean = false,
+    val hasRtfFlag: Boolean = false
 ) {
-    val hasHtml: Boolean get() = !htmlContent.isNullOrBlank()
-    val hasRtf: Boolean get() = !rtfContent.isNullOrBlank()
+    val hasHtml: Boolean get() = hasHtmlFlag || !htmlContent.isNullOrBlank()
+    val hasRtf: Boolean get() = hasRtfFlag || !rtfContent.isNullOrBlank()
     val canPin: Boolean get() = kind == ProtocolConstants.KIND_TEXT
 }
 
 class HistoryStore internal constructor(
     private val imageDir: File,
     private val historyFile: File? = null,
+    private val sqliteDb: HistoryDatabaseHelper? = null,
     initialRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS,
     private val nowMillisProvider: () -> Long = { System.currentTimeMillis() }
 ) {
@@ -164,6 +167,7 @@ class HistoryStore internal constructor(
     ) : this(
         imageDir = File(context.filesDir, "synced_images"),
         historyFile = File(context.filesDir, "clipboard_history.json"),
+        sqliteDb = HistoryDatabaseHelper(context),
         initialRetentionHours = initialRetentionHours
     )
 
@@ -177,21 +181,73 @@ class HistoryStore internal constructor(
     private val _items = MutableStateFlow<List<SyncHistoryItem>>(emptyList())
     val items: StateFlow<List<SyncHistoryItem>> = _items.asStateFlow()
 
+    private val _dataVersion = MutableStateFlow(0L)
+    val dataVersion: StateFlow<Long> = _dataVersion.asStateFlow()
+
     init {
         imageDir.mkdirs()
-        val loaded = loadPersistedItems()
-        val pruned = sortDisplayOrder(filterRetained(loaded))
-        _items.value = pruned
-        if (pruned != loaded) {
-            persistSnapshot(pruned)
+        if (sqliteDb != null) {
+            if (historyFile != null) {
+                sqliteDb.migrateFromLegacyJsonIfNeeded(historyFile, retentionHours, nowMillisProvider())
+            }
+            sqliteDb.pruneExpired(retentionHours, nowMillisProvider())
+            pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths())
+            bumpVersion()
+        } else {
+            val loaded = loadPersistedItems()
+            val pruned = sortDisplayOrder(filterRetained(loaded))
+            _items.value = pruned
+            if (pruned != loaded) {
+                persistSnapshot(pruned)
+            }
+            pruneImages(pruned)
         }
-        pruneImages(pruned)
+    }
+
+    private fun bumpVersion() {
+        _dataVersion.value = _dataVersion.value + 1L
+    }
+
+    fun queryPage(query: String?, kindFilter: String = "all", limit: Int = 100, offset: Int = 0): HistoryPage {
+        if (sqliteDb != null) {
+            return sqliteDb.queryPage(query, kindFilter, limit, offset)
+        }
+        val all = _items.value
+        val tokens = query.orEmpty().trim().split(" ").filter { it.isNotBlank() }
+        val filtered = all.filter { item ->
+            val kindOk = when (kindFilter) {
+                "text" -> item.kind == ProtocolConstants.KIND_TEXT
+                "image" -> item.kind == ProtocolConstants.KIND_IMAGE
+                else -> true
+            }
+            if (!kindOk) return@filter false
+            if (tokens.isEmpty()) return@filter true
+            tokens.all { tok ->
+                (item.fullText?.contains(tok, ignoreCase = true) == true) ||
+                    item.previewText.contains(tok, ignoreCase = true) ||
+                    item.senderName.contains(tok, ignoreCase = true)
+            }
+        }
+        val slice = filtered.drop(offset).take(limit)
+        return HistoryPage(slice, offset + slice.size < filtered.size, all.size)
+    }
+
+    fun getBody(eventId: String): HistoryBody? {
+        if (sqliteDb != null) return sqliteDb.getBody(eventId)
+        val item = _items.value.firstOrNull { it.eventId == eventId } ?: return null
+        return HistoryBody(item.fullText ?: item.previewText, item.htmlContent, item.rtfContent)
     }
 
     fun setRetentionHours(hours: Int) {
         val normalized = AppConfig.normalizeRetentionHours(hours)
         synchronized(gate) {
             retentionHours = normalized
+            if (sqliteDb != null) {
+                sqliteDb.pruneExpired(normalized, nowMillisProvider())
+                pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths())
+                bumpVersion()
+                return
+            }
             val current = _items.value
             val pruned = filterRetained(current)
             if (pruned.size != current.size) {
@@ -204,6 +260,12 @@ class HistoryStore internal constructor(
 
     fun pruneExpired() {
         synchronized(gate) {
+            if (sqliteDb != null) {
+                val deleted = sqliteDb.pruneExpired(retentionHours, nowMillisProvider())
+                pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths())
+                if (deleted > 0) bumpVersion()
+                return
+            }
             val current = _items.value
             val pruned = filterRetained(current)
             if (pruned.size != current.size) {
@@ -216,6 +278,13 @@ class HistoryStore internal constructor(
 
     fun add(item: SyncHistoryItem) {
         synchronized(gate) {
+            if (sqliteDb != null) {
+                sqliteDb.insert(item)
+                val deleted = sqliteDb.pruneExpired(retentionHours, nowMillisProvider())
+                if (deleted > 0) pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths())
+                bumpVersion()
+                return
+            }
             val current = _items.value.toMutableList()
             current.add(0, item)
             val pruned = sortDisplayOrder(filterRetained(current))
@@ -229,6 +298,11 @@ class HistoryStore internal constructor(
 
     fun togglePin(eventId: String): Boolean {
         synchronized(gate) {
+            if (sqliteDb != null) {
+                val nowPinned = sqliteDb.togglePin(eventId, nowMillisProvider())
+                bumpVersion()
+                return nowPinned
+            }
             val now = nowMillisProvider()
             var nowPinned = false
             var changed = false
@@ -260,6 +334,11 @@ class HistoryStore internal constructor(
         isPendingBackfill: Boolean = false
     ) {
         synchronized(gate) {
+            if (sqliteDb != null) {
+                sqliteDb.updateStatus(eventId, transportLabel, statusLabel, isError, isPendingBackfill)
+                bumpVersion()
+                return
+            }
             val updated = _items.value.map {
                 when {
                     it.eventId == eventId -> it.copy(
@@ -283,6 +362,11 @@ class HistoryStore internal constructor(
 
     fun supersedePendingBackfill(exceptEventId: String? = null) {
         synchronized(gate) {
+            if (sqliteDb != null) {
+                sqliteDb.supersedePendingBackfill(exceptEventId)
+                bumpVersion()
+                return
+            }
             val list = _items.value
             if (list.none { it.isPendingBackfill && it.eventId != exceptEventId }) return
             val updated = list.map {
@@ -309,6 +393,11 @@ class HistoryStore internal constructor(
         keepPendingBackfill: Boolean = false
     ) {
         synchronized(gate) {
+            if (sqliteDb != null) {
+                sqliteDb.resolvePendingBackfill(eventId, transportLabel, statusLabel, isError, keepPendingBackfill)
+                bumpVersion()
+                return
+            }
             val list = _items.value
             if (list.none { it.eventId == eventId && it.isPendingBackfill }) return
             val updated = list.map {
@@ -334,6 +423,17 @@ class HistoryStore internal constructor(
      */
     fun clear(): Int {
         synchronized(gate) {
+            if (sqliteDb != null) {
+                val keptPinned = sqliteDb.clearUnpinned()
+                val keptImages = sqliteDb.getAllActiveImagePaths()
+                runCatching {
+                    imageDir.listFiles()?.forEach { file ->
+                        if (file.absolutePath !in keptImages) file.delete()
+                    }
+                }
+                bumpVersion()
+                return keptPinned
+            }
             val keptPinned = _items.value.filter { it.isPinned }
             _items.value = keptPinned
             persistSnapshot(keptPinned)
@@ -356,8 +456,26 @@ class HistoryStore internal constructor(
         val safe = eventId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
         val file = File(imageDir, "$safe$ext")
         file.writeBytes(bytes)
-        pruneImages(_items.value, keepPath = file.absolutePath)
+        if (sqliteDb != null) {
+            pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths(), keepPath = file.absolutePath)
+        } else {
+            pruneImages(_items.value, keepPath = file.absolutePath)
+        }
         return file
+    }
+
+    private fun pruneImagesForActivePaths(activePaths: Set<String>, keepPath: String? = null) {
+        val hours = retentionHours
+        if (hours <= 0) return
+        val cutoffMs = nowMillisProvider() - hours.toLong() * 3_600_000L
+        runCatching {
+            imageDir.listFiles()?.forEach { file ->
+                val path = file.absolutePath
+                if (path != keepPath && path !in activePaths && file.lastModified() < cutoffMs) {
+                    file.delete()
+                }
+            }
+        }
     }
 
     private fun sortDisplayOrder(list: List<SyncHistoryItem>): List<SyncHistoryItem> =

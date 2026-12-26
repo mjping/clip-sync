@@ -2,10 +2,10 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using ClipSync.Windows.Storage;
 using ClipSync.Windows.SystemIntegration;
 using Forms = System.Windows.Forms;
@@ -14,13 +14,16 @@ namespace ClipSync.Windows.UI;
 
 public partial class QuickClipboardWindow : Window
 {
+    private const int PopupPageLimit = 60;
     private const double ShadowMarginLeft = 14;
     private const double ShadowMarginTop = 10;
     private const double ShadowMarginRight = 14;
     private const double ShadowMarginBottom = 16;
 
-    private readonly ObservableCollection<SyncHistoryItem> _items;
-    private readonly ICollectionView _view;
+    private readonly HistoryDatabase _historyDb;
+    private readonly ObservableCollection<SyncHistoryItem> _results = [];
+    private readonly DispatcherTimer _searchDebounceTimer;
+    private CancellationTokenSource? _queryCts;
     private IntPtr _previousForegroundHwnd;
     private bool _isClosingForExit;
     private bool _suppressDeactivate;
@@ -29,20 +32,17 @@ public partial class QuickClipboardWindow : Window
     public event Action<SyncHistoryItem, IntPtr>? PasteRequested;
     public event Action<SyncHistoryItem>? TogglePinRequested;
 
-    public QuickClipboardWindow(ObservableCollection<SyncHistoryItem> sharedHistory)
+    public QuickClipboardWindow(HistoryDatabase historyDb)
     {
         InitializeComponent();
-        _items = sharedHistory;
-        _view = new CollectionViewSource { Source = _items }.View;
-        _view.Filter = MatchesSearch;
-        QuickList.ItemsSource = _view;
-        _items.CollectionChanged += (_, _) =>
+        _historyDb = historyDb;
+        QuickList.ItemsSource = _results;
+
+        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
+        _searchDebounceTimer.Tick += (_, _) =>
         {
-            if (IsVisible)
-            {
-                _view.Refresh();
-                UpdateEmptyAndSelection(preserveCurrent: true);
-            }
+            _searchDebounceTimer.Stop();
+            _ = QueryResultsAsync(SearchBox.Text.Trim(), preserveEventId: null);
         };
     }
 
@@ -64,11 +64,14 @@ public partial class QuickClipboardWindow : Window
         _suppressDeactivate = true;
         try
         {
+            _searchDebounceTimer.Stop();
             SearchBox.Text = string.Empty;
             SearchPlaceholder.Visibility = Visibility.Visible;
             ClearSearchBtn.Visibility = Visibility.Collapsed;
-            _view.Refresh();
-            UpdateEmptyAndSelection(preserveCurrent: false);
+
+            // Load initial top items immediately so popup opens with instant content & accurate height
+            var initial = _historyDb.QueryPage(null, "all", PopupPageLimit, 0);
+            ApplyQueryResult(initial, preserveEventId: null);
 
             PositionNearCaretOrCursor();
 
@@ -90,8 +93,68 @@ public partial class QuickClipboardWindow : Window
 
     public void ForceCloseForShutdown()
     {
+        _queryCts?.Cancel();
+        _searchDebounceTimer.Stop();
         _isClosingForExit = true;
         Close();
+    }
+
+    private async Task QueryResultsAsync(string query, string? preserveEventId)
+    {
+        _queryCts?.Cancel();
+        _queryCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _queryCts = cts;
+        var ct = cts.Token;
+
+        try
+        {
+            var page = await Task.Run(
+                () => _historyDb.QueryPage(query, "all", PopupPageLimit, 0, ct),
+                ct).ConfigureAwait(true);
+
+            if (ct.IsCancellationRequested) return;
+            ApplyQueryResult(page, preserveEventId);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled by next keystroke.
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("QuickPopup", $"Failed querying SQLite: {ex.Message}", ex);
+        }
+    }
+
+    private void ApplyQueryResult(HistoryPageResult page, string? preserveEventId)
+    {
+        _results.Clear();
+        SyncHistoryItem? preserved = null;
+        foreach (var row in page.Items)
+        {
+            var item = SyncHistoryItem.FromRow(row);
+            _results.Add(item);
+            if (preserveEventId is not null && string.Equals(item.EventId, preserveEventId, StringComparison.Ordinal))
+                preserved = item;
+        }
+
+        var count = _results.Count;
+        CountHintText.Text = page.HasMore ? $"{count}+ / 共 {page.TotalCount} 条" : $"{count} 条";
+        QuickList.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        EmptyStatePanel.Visibility = count > 0 ? Visibility.Collapsed : Visibility.Visible;
+        EmptyStateText.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
+            ? "暂无可粘贴的剪贴板记录"
+            : "未找到匹配的剪贴板内容";
+
+        if (count == 0)
+        {
+            QuickList.SelectedIndex = -1;
+            return;
+        }
+
+        var target = preserved ?? _results[0];
+        QuickList.SelectedItem = target;
+        QuickList.ScrollIntoView(target);
     }
 
     private void PositionNearCaretOrCursor()
@@ -111,7 +174,6 @@ public partial class QuickClipboardWindow : Window
         var screen = Forms.Screen.FromPoint(anchorPt);
         var work = screen.WorkingArea;
 
-        // Ensure window is loaded so ActualWidth/ActualHeight and DPI are accurate
         if (!IsLoaded)
         {
             Opacity = 0;
@@ -144,11 +206,9 @@ public partial class QuickClipboardWindow : Window
         var targetLeft = anchorX - ShadowMarginLeft + (hasCaret ? 4 : -winW / 2.0 + ShadowMarginLeft);
         var targetTop = anchorY - ShadowMarginTop + (hasCaret ? 10 : 14);
 
-        // If popping below overflows bottom edge, flip above anchor
         if (targetTop + winH - ShadowMarginBottom > workBottom - 8)
             targetTop = anchorY - winH + ShadowMarginBottom - 10;
 
-        // Clamp horizontally and vertically inside working area
         if (targetLeft + winW - ShadowMarginRight > workRight - 8)
             targetLeft = workRight - 8 - (winW - ShadowMarginRight);
         if (targetLeft + ShadowMarginLeft < workLeft + 8)
@@ -163,76 +223,15 @@ public partial class QuickClipboardWindow : Window
         Top = targetTop;
     }
 
-    private bool MatchesSearch(object obj)
-    {
-        if (obj is not SyncHistoryItem item) return false;
-        var query = SearchBox.Text.Trim();
-        if (string.IsNullOrEmpty(query)) return true;
-
-        var tokens = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        foreach (var token in tokens)
-        {
-            var matched =
-                (!string.IsNullOrEmpty(item.FullText) && item.FullText.Contains(token, StringComparison.OrdinalIgnoreCase)) ||
-                item.PreviewText.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.SenderName.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.KindBadge.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.DisplayBadgeText.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                (item.IsPinned && "置顶".Contains(token, StringComparison.OrdinalIgnoreCase));
-            if (!matched) return false;
-        }
-        return true;
-    }
-
-    private void UpdateEmptyAndSelection(bool preserveCurrent)
-    {
-        var current = preserveCurrent ? QuickList.SelectedItem as SyncHistoryItem : null;
-        var count = 0;
-        SyncHistoryItem? first = null;
-        var currentStillVisible = false;
-
-        foreach (var obj in _view)
-        {
-            if (obj is SyncHistoryItem item)
-            {
-                first ??= item;
-                if (ReferenceEquals(item, current))
-                    currentStillVisible = true;
-                count++;
-            }
-        }
-
-        CountHintText.Text = $"{count} 条";
-        QuickList.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        EmptyStatePanel.Visibility = count > 0 ? Visibility.Collapsed : Visibility.Visible;
-        EmptyStateText.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
-            ? "暂无可粘贴的剪贴板记录"
-            : "未找到匹配的剪贴板内容";
-
-        if (count == 0)
-        {
-            QuickList.SelectedIndex = -1;
-            return;
-        }
-
-        if (currentStillVisible && current is not null)
-        {
-            QuickList.SelectedItem = current;
-        }
-        else if (first is not null)
-        {
-            QuickList.SelectedItem = first;
-            QuickList.ScrollIntoView(first);
-        }
-    }
-
     private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
     {
         var empty = string.IsNullOrEmpty(SearchBox.Text);
         SearchPlaceholder.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
         ClearSearchBtn.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
-        _view.Refresh();
-        UpdateEmptyAndSelection(preserveCurrent: false);
+        if (!IsVisible) return;
+
+        _searchDebounceTimer.Stop();
+        _searchDebounceTimer.Start();
     }
 
     private void OnClearSearchClick(object sender, RoutedEventArgs e)
@@ -281,8 +280,8 @@ public partial class QuickClipboardWindow : Window
         if (e.Key == Key.Enter)
         {
             var selected = QuickList.SelectedItem as SyncHistoryItem;
-            if (selected is null && QuickList.Items.Count > 0)
-                selected = QuickList.Items[0] as SyncHistoryItem;
+            if (selected is null && _results.Count > 0)
+                selected = _results[0];
 
             e.Handled = true;
             if (selected is not null)
@@ -298,16 +297,14 @@ public partial class QuickClipboardWindow : Window
             {
                 e.Handled = true;
                 TogglePinRequested?.Invoke(item);
-                _view.Refresh();
-                QuickList.SelectedItem = item;
-                QuickList.ScrollIntoView(item);
+                _ = QueryResultsAsync(SearchBox.Text.Trim(), preserveEventId: item.EventId);
             }
         }
     }
 
     private void MoveSelection(int delta)
     {
-        var count = QuickList.Items.Count;
+        var count = _results.Count;
         if (count == 0) return;
 
         var idx = QuickList.SelectedIndex;
@@ -333,8 +330,7 @@ public partial class QuickClipboardWindow : Window
         if (sender is FrameworkElement { Tag: SyncHistoryItem item })
         {
             TogglePinRequested?.Invoke(item);
-            _view.Refresh();
-            QuickList.SelectedItem = item;
+            _ = QueryResultsAsync(SearchBox.Text.Trim(), preserveEventId: item.EventId);
             SearchBox.Focus();
         }
     }
@@ -347,7 +343,6 @@ public partial class QuickClipboardWindow : Window
             return;
         }
 
-        // Ignore clicks originating inside the pin button
         if (e.OriginalSource is DependencyObject dep && HasAncestorButton(dep))
             return;
 

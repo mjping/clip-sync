@@ -1,13 +1,16 @@
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
-using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using ClipSync.Protocol.Wire;
 
 namespace ClipSync.Windows.Storage;
 
+/// <summary>
+/// Lightweight UI view-model for a single clipboard history card.
+/// Full text / HTML / RTF bodies live in SQLite (clipboard_history_body) and are fetched lazily on copy/paste.
+/// </summary>
 public sealed class SyncHistoryItem : INotifyPropertyChanged
 {
     private string _transportLabel;
@@ -26,15 +29,12 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
     public string Mime { get; }
     public string SenderName { get; }
     public string PreviewText { get; }
-    public string? FullText { get; }
-    public string? HtmlContent { get; }
-    public string? RtfContent { get; }
+    public bool HasHtml { get; }
+    public bool HasRtf { get; }
     public string? ImageFilePath { get; }
     public int ByteSize { get; }
 
     public string DirectionBadge => IsIncoming ? "收" : "发";
-    public bool HasHtml => !string.IsNullOrWhiteSpace(HtmlContent);
-    public bool HasRtf => !string.IsNullOrWhiteSpace(RtfContent);
     public bool HasRichContent => HasHtml || HasRtf;
     public bool CanPin => Kind == ProtocolConstants.KindText;
     public string KindBadge =>
@@ -180,14 +180,14 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
         string mime,
         string senderName,
         string previewText,
-        string? fullText,
         string? imageFilePath,
         int byteSize,
         string transportLabel,
         string statusLabel,
         bool isError = false,
-        string? htmlContent = null,
-        string? rtfContent = null,
+        bool isPendingBackfill = false,
+        bool hasHtml = false,
+        bool hasRtf = false,
         bool isPinned = false,
         long pinnedAtUnixMs = 0)
     {
@@ -198,113 +198,36 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
         Mime = mime;
         SenderName = senderName;
         PreviewText = previewText;
-        FullText = fullText;
-        HtmlContent = string.IsNullOrWhiteSpace(htmlContent) ? null : htmlContent;
-        RtfContent = string.IsNullOrWhiteSpace(rtfContent) ? null : rtfContent;
+        HasHtml = hasHtml;
+        HasRtf = hasRtf;
         ImageFilePath = imageFilePath;
         ByteSize = byteSize;
         _transportLabel = transportLabel;
         _statusLabel = statusLabel;
         _isError = isError;
+        _isPendingBackfill = isPendingBackfill;
         _isPinned = isPinned;
         _pinnedAtUnixMs = pinnedAtUnixMs;
     }
 
-    public event PropertyChangedEventHandler? PropertyChanged;
-    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
-}
-
-public static class HistoryPersistenceHelper
-{
-    private static readonly JsonSerializerOptions JsonOpts = new()
-    {
-        WriteIndented = false,
-        PropertyNameCaseInsensitive = true
-    };
-
-    private sealed record PersistedHistoryRecord(
-        string EventId,
-        long UnixTimeMs,
-        bool IsIncoming,
-        string Kind,
-        string Mime,
-        string SenderName,
-        string PreviewText,
-        string? FullText,
-        string? ImageFilePath,
-        int ByteSize,
-        string TransportLabel,
-        string StatusLabel,
-        bool IsError,
-        bool IsPendingBackfill,
-        string? HtmlContent = null,
-        string? RtfContent = null,
-        bool IsPinned = false,
-        long PinnedAtUnixMs = 0);
-
-    public static List<SyncHistoryItem> Load(int retentionHours, out bool normalizedOrPruned)
-    {
-        normalizedOrPruned = false;
-        if (!File.Exists(AppSettingsStore.HistoryPath))
-            return [];
-
-        try
-        {
-            var json = File.ReadAllText(AppSettingsStore.HistoryPath);
-            if (string.IsNullOrWhiteSpace(json))
-                return [];
-
-            var records = JsonSerializer.Deserialize<List<PersistedHistoryRecord>>(json, JsonOpts) ?? [];
-            var cutoff = retentionHours > 0 ? DateTime.Now.AddHours(-retentionHours) : DateTime.MinValue;
-            var result = new List<SyncHistoryItem>(records.Count);
-
-            foreach (var r in records)
-            {
-                var localTime = DateTimeOffset.FromUnixTimeMilliseconds(r.UnixTimeMs).LocalDateTime;
-                if (!r.IsPinned && retentionHours > 0 && localTime < cutoff)
-                {
-                    normalizedOrPruned = true;
-                    continue;
-                }
-
-                var statusLabel = r.StatusLabel;
-                var isError = r.IsError;
-                if (r.IsPendingBackfill || statusLabel is "发送中..." or "发送中")
-                {
-                    statusLabel = "未同步";
-                    isError = true;
-                    normalizedOrPruned = true;
-                }
-
-                result.Add(new SyncHistoryItem(
-                    r.EventId,
-                    localTime,
-                    r.IsIncoming,
-                    r.Kind,
-                    r.Mime,
-                    r.SenderName,
-                    r.PreviewText,
-                    r.FullText,
-                    r.ImageFilePath,
-                    r.ByteSize,
-                    r.TransportLabel,
-                    statusLabel,
-                    isError,
-                    r.HtmlContent,
-                    r.RtfContent,
-                    r.IsPinned,
-                    r.PinnedAtUnixMs));
-            }
-
-            result.Sort(CompareDisplayOrder);
-            return result;
-        }
-        catch
-        {
-            return [];
-        }
-    }
+    public static SyncHistoryItem FromRow(HistoryRowRecord row) => new(
+        eventId: row.EventId,
+        localTime: DateTimeOffset.FromUnixTimeMilliseconds(row.TimeMs).LocalDateTime,
+        isIncoming: row.IsIncoming,
+        kind: row.Kind,
+        mime: row.Mime,
+        senderName: row.SenderName,
+        previewText: row.PreviewText,
+        imageFilePath: row.ImageFilePath,
+        byteSize: row.ByteSize,
+        transportLabel: row.TransportLabel,
+        statusLabel: row.StatusLabel,
+        isError: row.IsError,
+        isPendingBackfill: row.IsPendingBackfill,
+        hasHtml: row.HasHtml,
+        hasRtf: row.HasRtf,
+        isPinned: row.IsPinned,
+        pinnedAtUnixMs: row.PinnedAtMs);
 
     public static int CompareDisplayOrder(SyncHistoryItem a, SyncHistoryItem b)
     {
@@ -318,40 +241,9 @@ public static class HistoryPersistenceHelper
         return b.LocalTime.CompareTo(a.LocalTime);
     }
 
-    public static void Save(IEnumerable<SyncHistoryItem> items)
-    {
-        try
-        {
-            Directory.CreateDirectory(AppSettingsStore.AppDataDir);
-            var records = items.Select(i => new PersistedHistoryRecord(
-                i.EventId,
-                new DateTimeOffset(i.LocalTime).ToUnixTimeMilliseconds(),
-                i.IsIncoming,
-                i.Kind,
-                i.Mime,
-                i.SenderName,
-                i.PreviewText,
-                i.FullText,
-                i.ImageFilePath,
-                i.ByteSize,
-                i.TransportLabel,
-                i.StatusLabel,
-                i.IsError,
-                i.IsPendingBackfill,
-                i.HtmlContent,
-                i.RtfContent,
-                i.IsPinned,
-                i.PinnedAtUnixMs)).ToList();
-
-            var tmp = AppSettingsStore.HistoryPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(records, JsonOpts));
-            File.Move(tmp, AppSettingsStore.HistoryPath, overwrite: true);
-        }
-        catch
-        {
-            // Ignore persistence IO errors.
-        }
-    }
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
 public static class ImageCacheHelper

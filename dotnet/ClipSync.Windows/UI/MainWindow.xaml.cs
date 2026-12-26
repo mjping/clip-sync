@@ -26,18 +26,22 @@ namespace ClipSync.Windows.UI;
 
 public partial class MainWindow : Window
 {
+    private const int HistoryPageSize = 100;
     private const int MaxFileItems = 50;
     private const int DwmwaWindowCornerPreference = 33;
     private const int DwmwaBorderColor = 34;
     private const int DwmwcpRound = 2;
 
+    private readonly HistoryDatabase _historyDb;
     private readonly ObservableCollection<SyncHistoryItem> _history = [];
     private readonly ObservableCollection<FileTransferItem> _files = [];
     private readonly ObservableCollection<DiscoveredLanDevice> _lanDevices = [];
-    private readonly ICollectionView _historyView;
-    private readonly DispatcherTimer _historySaveTimer;
+    private readonly DispatcherTimer _historySearchDebounceTimer;
     private readonly DispatcherTimer _historyPruneTimer;
-    private bool _historyDirty;
+    private CancellationTokenSource? _historyQueryCts;
+    private int _totalHistoryCount;
+    private bool _hasMoreHistory;
+    private bool _isLoadingHistoryPage;
     private string _historySearchQuery = string.Empty;
     private string _historyKindFilter = "all"; // "all" | "text" | "image"
     private AppSettings _settings;
@@ -45,8 +49,6 @@ public partial class MainWindow : Window
     private string _currentPairingUri = string.Empty;
     private bool _allowClose;
     private bool _loadingSettingsForm;
-
-    public ObservableCollection<SyncHistoryItem> HistoryItems => _history;
 
     public event Action? ReconnectClicked;
     public event Action? TogglePauseClicked;
@@ -60,46 +62,33 @@ public partial class MainWindow : Window
     public event Action<string>? DisconnectLanDeviceRequested;
     public event Action? CancelOutboundPairRequested;
 
-    public MainWindow(AppSettings initialSettings)
+    public MainWindow(AppSettings initialSettings, HistoryDatabase historyDb)
     {
         InitializeComponent();
         Icon = CreateAppWindowIcon();
         _settings = initialSettings;
+        _historyDb = historyDb;
 
-        _historyView = CollectionViewSource.GetDefaultView(_history);
-        _historyView.Filter = MatchesHistoryFilter;
-
-        _historySaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
-        _historySaveTimer.Tick += (_, _) =>
+        _historySearchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+        _historySearchDebounceTimer.Tick += (_, _) =>
         {
-            _historySaveTimer.Stop();
-            SaveHistoryNow();
+            _historySearchDebounceTimer.Stop();
+            _ = ReloadHistoryFromDbAsync();
         };
 
         _historyPruneTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(10) };
-        _historyPruneTimer.Tick += (_, _) => PruneExpiredHistory();
+        _historyPruneTimer.Tick += (_, _) => _ = PruneExpiredHistoryAsync();
         _historyPruneTimer.Start();
 
-        var loadedHistory = HistoryPersistenceHelper.Load(initialSettings.HistoryRetentionHours, out var needsRewrite);
-        foreach (var item in loadedHistory)
-        {
-            item.PropertyChanged += OnHistoryItemPropertyChanged;
-            _history.Add(item);
-        }
-        PruneExpiredImageCache();
-        if (needsRewrite)
-            SaveHistoryNow();
-
-        _history.CollectionChanged += (_, _) => UpdateHistoryEmptyState();
         _files.CollectionChanged += (_, _) => UpdateFilesEmptyState();
-        HistoryList.ItemsSource = _historyView;
+        HistoryList.ItemsSource = _history;
         FileList.ItemsSource = _files;
         LanDevicesList.ItemsSource = _lanDevices;
 
         AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
         LoadSettingsIntoForm(initialSettings);
-        UpdateHistoryEmptyState();
         UpdateFilesEmptyState();
+        _ = ReloadHistoryFromDbAsync();
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -119,17 +108,9 @@ public partial class MainWindow : Window
     public void AllowRealClose()
     {
         _allowClose = true;
-        FlushHistoryPersistence();
-    }
-
-    public void FlushHistoryPersistence()
-    {
-        Dispatcher.Invoke(() =>
-        {
-            _historySaveTimer.Stop();
-            if (_historyDirty)
-                SaveHistoryNow();
-        });
+        _historyQueryCts?.Cancel();
+        _historySearchDebounceTimer.Stop();
+        _historyPruneTimer.Stop();
     }
 
     public void UpdateStatus(SyncStatusSnapshot snapshot, bool syncEnabled)
@@ -172,7 +153,14 @@ public partial class MainWindow : Window
     {
         Dispatcher.Invoke(() =>
         {
-            item.PropertyChanged += OnHistoryItemPropertyChanged;
+            _totalHistoryCount++;
+            var isFiltering = !string.IsNullOrWhiteSpace(_historySearchQuery) || _historyKindFilter != "all";
+            if (isFiltering)
+            {
+                _ = ReloadHistoryFromDbAsync();
+                return;
+            }
+
             var insertIdx = 0;
             if (!item.IsPinned)
             {
@@ -180,8 +168,20 @@ public partial class MainWindow : Window
                     insertIdx++;
             }
             _history.Insert(insertIdx, item);
-            PruneExpiredHistory(saveIfChanged: false);
-            ScheduleHistorySave();
+            UpdateHistoryEmptyState();
+        });
+    }
+
+    public void ApplyHistoryStatusUpdate(string eventId, string transportLabel, string statusLabel, bool isError, bool isPendingBackfill)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            var match = _history.FirstOrDefault(i => string.Equals(i.EventId, eventId, StringComparison.Ordinal));
+            if (match is null) return;
+            match.TransportLabel = transportLabel;
+            match.StatusLabel = statusLabel;
+            match.IsError = isError;
+            match.IsPendingBackfill = isPendingBackfill;
         });
     }
 
@@ -190,84 +190,157 @@ public partial class MainWindow : Window
         Dispatcher.Invoke(() =>
         {
             if (!item.CanPin) return;
-            var oldIdx = _history.IndexOf(item);
-            if (oldIdx < 0) return;
 
             var nowPinned = !item.IsPinned;
-            item.IsPinned = nowPinned;
-            item.PinnedAtUnixMs = nowPinned ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : 0;
+            var pinnedAtMs = nowPinned ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : 0L;
+            _historyDb.UpdatePin(item.EventId, nowPinned, pinnedAtMs);
 
-            _history.RemoveAt(oldIdx);
-            var targetIdx = 0;
-            while (targetIdx < _history.Count &&
-                   HistoryPersistenceHelper.CompareDisplayOrder(item, _history[targetIdx]) > 0)
+            var live = _history.FirstOrDefault(i => string.Equals(i.EventId, item.EventId, StringComparison.Ordinal));
+            if (live is not null)
             {
-                targetIdx++;
+                live.IsPinned = nowPinned;
+                live.PinnedAtUnixMs = pinnedAtMs;
+                var oldIdx = _history.IndexOf(live);
+                if (oldIdx >= 0)
+                {
+                    _history.RemoveAt(oldIdx);
+                    var targetIdx = 0;
+                    while (targetIdx < _history.Count &&
+                           SyncHistoryItem.CompareDisplayOrder(live, _history[targetIdx]) > 0)
+                    {
+                        targetIdx++;
+                    }
+                    _history.Insert(targetIdx, live);
+                }
             }
-            _history.Insert(targetIdx, item);
-            _historyView.Refresh();
-            SaveHistoryNow();
+            else
+            {
+                _ = ReloadHistoryFromDbAsync();
+            }
+
             ShowNotice(nowPinned ? "已置顶该文本（不受过期与清空影响）" : "已取消置顶");
         });
     }
 
-    private void OnHistoryItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    private async Task ReloadHistoryFromDbAsync()
     {
-        if (e.PropertyName is nameof(SyncHistoryItem.TransportLabel)
-            or nameof(SyncHistoryItem.StatusLabel)
-            or nameof(SyncHistoryItem.IsError)
-            or nameof(SyncHistoryItem.IsPendingBackfill)
-            or nameof(SyncHistoryItem.IsPinned))
+        _historyQueryCts?.Cancel();
+        _historyQueryCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _historyQueryCts = cts;
+        var ct = cts.Token;
+
+        var query = _historySearchQuery;
+        var kind = _historyKindFilter;
+        _isLoadingHistoryPage = true;
+
+        try
         {
-            Dispatcher.BeginInvoke(ScheduleHistorySave);
+            var page = await Task.Run(
+                () => _historyDb.QueryPage(query, kind, HistoryPageSize, 0, ct),
+                ct).ConfigureAwait(true);
+
+            if (ct.IsCancellationRequested) return;
+
+            _history.Clear();
+            foreach (var row in page.Items)
+                _history.Add(SyncHistoryItem.FromRow(row));
+
+            _totalHistoryCount = page.TotalCount;
+            _hasMoreHistory = page.HasMore;
+            UpdateHistoryEmptyState();
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by newer search keystroke.
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("History", $"Failed querying SQLite history: {ex.Message}", ex);
+        }
+        finally
+        {
+            if (ReferenceEquals(_historyQueryCts, cts))
+                _isLoadingHistoryPage = false;
         }
     }
 
-    private void ScheduleHistorySave()
+    private async Task LoadNextHistoryPageAsync()
     {
-        _historyDirty = true;
-        _historySaveTimer.Stop();
-        _historySaveTimer.Start();
+        if (_isLoadingHistoryPage || !_hasMoreHistory) return;
+        var cts = _historyQueryCts;
+        var ct = cts?.Token ?? CancellationToken.None;
+        var query = _historySearchQuery;
+        var kind = _historyKindFilter;
+        var offset = _history.Count;
+
+        _isLoadingHistoryPage = true;
+        try
+        {
+            var page = await Task.Run(
+                () => _historyDb.QueryPage(query, kind, HistoryPageSize, offset, ct),
+                ct).ConfigureAwait(true);
+
+            if (ct.IsCancellationRequested ||
+                !string.Equals(query, _historySearchQuery, StringComparison.Ordinal) ||
+                !string.Equals(kind, _historyKindFilter, StringComparison.Ordinal))
+                return;
+
+            var existingIds = _history.Select(i => i.EventId).ToHashSet(StringComparer.Ordinal);
+            foreach (var row in page.Items)
+            {
+                if (existingIds.Add(row.EventId))
+                    _history.Add(SyncHistoryItem.FromRow(row));
+            }
+
+            _totalHistoryCount = page.TotalCount;
+            _hasMoreHistory = page.HasMore;
+            UpdateHistoryEmptyState();
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by newer query.
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("History", $"Failed loading next SQLite history page: {ex.Message}", ex);
+        }
+        finally
+        {
+            _isLoadingHistoryPage = false;
+        }
     }
 
-    private void SaveHistoryNow()
+    private void OnHistoryListScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        _historyDirty = false;
-        HistoryPersistenceHelper.Save(_history);
+        if (!_hasMoreHistory || _isLoadingHistoryPage) return;
+        if (e.ExtentHeight <= 0) return;
+
+        var remaining = e.ExtentHeight - (e.VerticalOffset + e.ViewportHeight);
+        if (remaining < 180)
+            _ = LoadNextHistoryPageAsync();
     }
 
-    private void PruneExpiredHistory(bool saveIfChanged = true)
+    private async Task PruneExpiredHistoryAsync()
     {
         var hours = _settings.HistoryRetentionHours;
-        var removedAny = false;
-        if (hours > 0)
+        try
         {
-            var cutoff = DateTime.Now.AddHours(-hours);
-            for (var i = _history.Count - 1; i >= 0; i--)
+            var deleted = await Task.Run(() =>
             {
-                if (!_history[i].IsPinned && _history[i].LocalTime < cutoff)
-                {
-                    _history[i].PropertyChanged -= OnHistoryItemPropertyChanged;
-                    _history.RemoveAt(i);
-                    removedAny = true;
-                }
-            }
+                var count = _historyDb.PruneExpired(hours);
+                var activeImages = _historyDb.GetAllActiveImagePaths();
+                ImageCacheHelper.PruneExpiredImages(hours, activeImages);
+                return count;
+            }).ConfigureAwait(true);
+
+            if (deleted > 0)
+                await ReloadHistoryFromDbAsync().ConfigureAwait(true);
         }
-
-        PruneExpiredImageCache();
-        if (removedAny && saveIfChanged)
-            SaveHistoryNow();
-    }
-
-    private void PruneExpiredImageCache()
-    {
-        var activeImages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in _history)
+        catch (Exception ex)
         {
-            if (!string.IsNullOrWhiteSpace(item.ImageFilePath))
-                activeImages.Add(item.ImageFilePath);
+            AppLogger.Warn("History", $"PruneExpiredHistory failed: {ex.Message}", ex);
         }
-        ImageCacheHelper.PruneExpiredImages(_settings.HistoryRetentionHours, activeImages);
     }
 
     public void AddFileTransferItem(FileTransferItem item)
@@ -352,7 +425,7 @@ public partial class MainWindow : Window
                     : settings.EffectiveRelayUrl;
                 FileDirHintText.Text = $"接收文件自动保存至 {settings.FileDownloadDir}（最多显示 50 条记录）";
 
-                PruneExpiredHistory();
+                _ = PruneExpiredHistoryAsync();
                 UpdateHistoryEmptyState();
                 RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
             }
@@ -415,53 +488,20 @@ public partial class MainWindow : Window
         RetentionForeverBtn.IsChecked == true ? 0 :
         168;
 
-    private bool MatchesHistoryFilter(object obj)
-    {
-        if (obj is not SyncHistoryItem item) return false;
-
-        if (_historyKindFilter == ProtocolConstants.KindText && item.Kind != ProtocolConstants.KindText)
-            return false;
-        if (_historyKindFilter == ProtocolConstants.KindImage && item.Kind != ProtocolConstants.KindImage)
-            return false;
-
-        if (string.IsNullOrWhiteSpace(_historySearchQuery))
-            return true;
-
-        var tokens = _historySearchQuery.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        foreach (var token in tokens)
-        {
-            var matched =
-                (!string.IsNullOrEmpty(item.FullText) && item.FullText.Contains(token, StringComparison.OrdinalIgnoreCase)) ||
-                item.PreviewText.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.SenderName.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.TransportLabel.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.KindBadge.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.DirectionBadge.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.DisplayBadgeText.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.TimeLabel.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                (item.IsPinned && "置顶".Contains(token, StringComparison.OrdinalIgnoreCase));
-            if (!matched)
-                return false;
-        }
-
-        return true;
-    }
-
     private void UpdateHistoryEmptyState()
     {
-        var totalCount = _history.Count;
-        var filteredCount = 0;
-        foreach (var _ in _historyView) filteredCount++;
-
+        var loadedCount = _history.Count;
+        var totalCount = Math.Max(_totalHistoryCount, loadedCount);
         var isFiltering = !string.IsNullOrWhiteSpace(_historySearchQuery) || _historyKindFilter != "all";
 
         HistoryCountText.Text = totalCount.ToString();
-        HistoryList.Visibility = filteredCount > 0 ? Visibility.Visible : Visibility.Collapsed;
-        EmptyHistoryState.Visibility = filteredCount > 0 ? Visibility.Collapsed : Visibility.Visible;
+        HistoryList.Visibility = loadedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        EmptyHistoryState.Visibility = loadedCount > 0 ? Visibility.Collapsed : Visibility.Visible;
 
         if (isFiltering && totalCount > 0)
         {
-            HistorySubheaderText.Text = $"找到 {filteredCount} / {totalCount} 条匹配记录 · 点击任意卡片可重新复制到剪贴板";
+            var moreHint = _hasMoreHistory ? "+" : string.Empty;
+            HistorySubheaderText.Text = $"已加载 {loadedCount}{moreHint} 条匹配记录（共 {totalCount} 条）· 点击任意卡片可重新复制";
             EmptyHistoryIcon.Text = "\uE721";
             EmptyHistoryTitle.Text = "未找到匹配的剪贴板记录";
             EmptyHistorySubtitle.Text = "试试更换关键词或切换类型筛选（在搜索框按 Esc 可快速清空）。";
@@ -469,7 +509,8 @@ public partial class MainWindow : Window
         else
         {
             var retentionLabel = AppSettings.FormatRetentionLabel(_settings.HistoryRetentionHours);
-            HistorySubheaderText.Text = $"点击任意卡片可重新复制到本机剪贴板（保留时长：{retentionLabel} · 图片 ≤10MB）";
+            var pagedNote = _hasMoreHistory ? $" · 已加载 {loadedCount}/{totalCount} 条，下滑加载更多" : string.Empty;
+            HistorySubheaderText.Text = $"点击任意卡片可重新复制（保留时长：{retentionLabel} · 图片 ≤10MB{pagedNote}）";
             EmptyHistoryIcon.Text = "\uE77F";
             EmptyHistoryTitle.Text = "暂无剪贴板同步记录";
             EmptyHistorySubtitle.Text = "在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。";
@@ -482,8 +523,8 @@ public partial class MainWindow : Window
         ClearHistorySearchButton.Visibility = string.IsNullOrEmpty(HistorySearchBox.Text)
             ? Visibility.Collapsed
             : Visibility.Visible;
-        _historyView.Refresh();
-        UpdateHistoryEmptyState();
+        _historySearchDebounceTimer.Stop();
+        _historySearchDebounceTimer.Start();
     }
 
     private void OnHistorySearchKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -503,14 +544,14 @@ public partial class MainWindow : Window
 
     private void OnHistoryFilterChanged(object sender, RoutedEventArgs e)
     {
-        if (_historyView is null) return;
+        if (!IsInitialized) return;
         _historyKindFilter = FilterTextBtn.IsChecked == true
             ? ProtocolConstants.KindText
             : FilterImageBtn.IsChecked == true
                 ? ProtocolConstants.KindImage
                 : "all";
-        _historyView.Refresh();
-        UpdateHistoryEmptyState();
+        _historySearchDebounceTimer.Stop();
+        _ = ReloadHistoryFromDbAsync();
     }
 
     private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -1032,32 +1073,27 @@ public partial class MainWindow : Window
     private void OnReconnectClick(object sender, RoutedEventArgs e) => ReconnectClicked?.Invoke();
     private void OnTogglePauseClick(object sender, RoutedEventArgs e) => TogglePauseClicked?.Invoke();
 
-    private void OnClearHistoryClick(object sender, RoutedEventArgs e)
+    private async void OnClearHistoryClick(object sender, RoutedEventArgs e)
     {
-        var keptPinned = 0;
-        for (var i = _history.Count - 1; i >= 0; i--)
+        var keptPinned = await Task.Run(() =>
         {
-            if (_history[i].IsPinned)
+            var kept = _historyDb.ClearUnpinned();
+            if (kept == 0)
             {
-                keptPinned++;
-                continue;
+                ImageCacheHelper.ClearAll();
             }
-            _history[i].PropertyChanged -= OnHistoryItemPropertyChanged;
-            _history.RemoveAt(i);
-        }
+            else
+            {
+                var activeImages = _historyDb.GetAllActiveImagePaths();
+                ImageCacheHelper.PruneExpiredImages(_settings.HistoryRetentionHours, activeImages);
+            }
+            return kept;
+        }).ConfigureAwait(true);
 
-        _historySaveTimer.Stop();
-        SaveHistoryNow();
-        if (keptPinned == 0)
-        {
-            ImageCacheHelper.ClearAll();
-            ShowNotice("已清空剪贴板历史与缓存图片");
-        }
-        else
-        {
-            PruneExpiredImageCache();
-            ShowNotice($"已清空未置顶记录（保留 {keptPinned} 条置顶文本）");
-        }
+        await ReloadHistoryFromDbAsync().ConfigureAwait(true);
+        ShowNotice(keptPinned == 0
+            ? "已清空剪贴板历史与缓存图片"
+            : $"已清空未置顶记录（保留 {keptPinned} 条置顶文本）");
     }
 
     private void OnPinHistoryItemClick(object sender, RoutedEventArgs e)

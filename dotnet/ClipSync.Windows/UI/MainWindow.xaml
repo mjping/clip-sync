@@ -393,6 +393,7 @@
                              Padding="0,0,4,0"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                              ScrollViewer.CanContentScroll="True"
+                             ScrollViewer.ScrollChanged="OnHistoryListScrollChanged"
                              VirtualizingPanel.IsVirtualizing="True"
                              VirtualizingPanel.ScrollUnit="Pixel"
                              MouseLeftButtonUp="OnHistoryItemClick">

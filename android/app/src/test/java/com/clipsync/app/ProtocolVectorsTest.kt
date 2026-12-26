@@ -4,6 +4,8 @@ import com.clipsync.app.clipboard.AndroidClipboardController
 import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.DailyFileLogger
+import com.clipsync.app.data.HistoryFtsMode
+import com.clipsync.app.data.HistoryQueryPlanner
 import com.clipsync.app.data.HistoryStore
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.protocol.BinaryChunkCodec
@@ -535,6 +537,21 @@ class ProtocolVectorsTest {
             val kept = pinStore.clear()
             assertEquals(2, kept)
             assertEquals(listOf("u1", "p1"), pinStore.items.value.map { it.eventId })
+
+            // Verify SQLite FTS5 trigram query planner vs short-token and meta-alias fallback
+            val trigramPlan = HistoryQueryPlanner.buildQuery("订单9527 ClipSync", "text", 100, 0, HistoryFtsMode.TRIGRAM)
+            assertTrue(trigramPlan.usesFtsTrigram)
+            assertTrue(trigramPlan.sql.contains("clipboard_history_fts MATCH ?"))
+            assertTrue(trigramPlan.args.contains("\"订单9527\" AND \"ClipSync\""))
+
+            val shortPlan = HistoryQueryPlanner.buildQuery("密码", "all", 100, 0, HistoryFtsMode.TRIGRAM)
+            assertFalse(shortPlan.usesFtsTrigram)
+            assertTrue(shortPlan.sql.contains("LEFT JOIN clipboard_history_body b"))
+            assertTrue(shortPlan.sql.contains("LIMIT ? OFFSET ?"))
+
+            val aliasPlan = HistoryQueryPlanner.buildQuery("置顶", "all", 100, 0, HistoryFtsMode.TRIGRAM)
+            assertFalse(aliasPlan.usesFtsTrigram)
+            assertTrue(aliasPlan.sql.contains("h.is_pinned = 1"))
         } finally {
             tempDir.deleteRecursively()
         }

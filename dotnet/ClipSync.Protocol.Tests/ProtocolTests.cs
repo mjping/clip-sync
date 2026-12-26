@@ -6,6 +6,8 @@ using ClipSync.Protocol.Diagnostics;
 using ClipSync.Protocol.Discovery;
 using ClipSync.Protocol.Sync;
 using ClipSync.Protocol.Wire;
+using ClipSync.Windows.Storage;
+using Microsoft.Data.Sqlite;
 using Xunit;
 
 namespace ClipSync.Protocol.Tests;
@@ -421,6 +423,109 @@ public class ProtocolTests
         var plainOnly = ClipboardPayload.CreateRichText("evt-plain-1", "win-1", "PC", 1735100009000L, plain, null, null);
         Assert.Equal(ProtocolConstants.MimeTextPlain, plainOnly.Mime);
         Assert.Equal(plain, plainOnly.GetTextUtf8());
+    }
+
+    [Fact]
+    public void HistoryDatabase_WalFts5TrigramSplitBodyPagingPinAndMigration_Works()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"clipsync-db-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var dbPath = Path.Combine(tempDir, "history.db");
+        var legacyPath = Path.Combine(tempDir, "history.json");
+
+        try
+        {
+            var nowMs = 1_800_000_000_000L;
+
+            // Prepare legacy history.json with 1 pinned + 1 normal + 1 expired item
+            var legacyJson = $$"""
+                [
+                  {"EventId":"leg-pin","UnixTimeMs":{{nowMs - 48L * 3_600_000L}},"IsIncoming":false,"Kind":"text","Mime":"application/vnd.clipsync.richtext+json","SenderName":"PC","PreviewText":"常用SQL模板","FullText":"SELECT * FROM orders WHERE status = 'PAID'","ImageFilePath":null,"ByteSize":42,"TransportLabel":"局域网","StatusLabel":"已同步","IsError":false,"IsPendingBackfill":false,"HtmlContent":"<b>SELECT</b>","RtfContent":null,"IsPinned":true,"PinnedAtUnixMs":{{nowMs - 10_000L}}},
+                  {"EventId":"leg-ok","UnixTimeMs":{{nowMs - 1_000L}},"IsIncoming":true,"Kind":"text","Mime":"text/plain;charset=utf-8","SenderName":"Phone","PreviewText":"微信支付单号 998877","FullText":"微信支付单号 998877","ImageFilePath":null,"ByteSize":24,"TransportLabel":"局域网","StatusLabel":"发送中...","IsError":false,"IsPendingBackfill":true,"IsPinned":false,"PinnedAtUnixMs":0},
+                  {"EventId":"leg-old","UnixTimeMs":{{nowMs - 200L * 3_600_000L}},"IsIncoming":false,"Kind":"text","Mime":"text/plain;charset=utf-8","SenderName":"PC","PreviewText":"expired","FullText":"expired","ImageFilePath":null,"ByteSize":7,"TransportLabel":"局域网","StatusLabel":"已同步","IsError":false,"IsPendingBackfill":false,"IsPinned":false,"PinnedAtUnixMs":0}
+                ]
+                """;
+            File.WriteAllText(legacyPath, legacyJson);
+
+            using var db = new HistoryDatabase(dbPath);
+            Assert.Equal(HistoryFtsMode.Trigram, db.FtsMode);
+
+            // 1. Lossless migration skips expired unpinned, preserves pinned & normalizes stale pending
+            var migrated = db.MigrateFromLegacyJsonIfNeeded(legacyPath, retentionHours: 168, nowUnixMs: nowMs);
+            Assert.Equal(2, migrated);
+            Assert.False(File.Exists(legacyPath));
+            Assert.True(File.Exists(legacyPath + ".migrated.bak"));
+
+            var initial = db.QueryPage(null, "all", limit: 100, offset: 0);
+            Assert.Equal(2, initial.TotalCount);
+            Assert.Equal("leg-pin", initial.Items[0].EventId);
+            Assert.True(initial.Items[0].IsPinned);
+            Assert.True(initial.Items[0].HasHtml);
+            Assert.Equal("leg-ok", initial.Items[1].EventId);
+            Assert.Equal("未同步", initial.Items[1].StatusLabel);
+            Assert.True(initial.Items[1].IsError);
+
+            // 2. Large body split storage: preview truncated <= 201 chars, full body & RTF retrieved lazily
+            var hugeBody = new string('A', 60_000) + " ClipSyncFtsNeedle_订单9527 " + new string('B', 40_000);
+            db.Insert("evt-huge", nowMs + 1000, false, "text", ProtocolConstants.MimeRichTextBundle,
+                "WorkPC", hugeBody, hugeBody, "<p>html</p>", @"{\rtf1 rtf}", null, hugeBody.Length,
+                "局域网", "已同步");
+
+            var pageHuge = db.QueryPage("ClipSyncFtsNeedle", "text", limit: 50, offset: 0);
+            Assert.Single(pageHuge.Items);
+            Assert.Equal("evt-huge", pageHuge.Items[0].EventId);
+            Assert.True(pageHuge.Items[0].PreviewText.Length <= HistoryDatabase.MaxPreviewChars + 1);
+            Assert.True(pageHuge.Items[0].HasHtml);
+            Assert.True(pageHuge.Items[0].HasRtf);
+
+            var lazyBody = db.GetBody("evt-huge");
+            Assert.NotNull(lazyBody);
+            Assert.Equal(hugeBody, lazyBody!.FullText);
+            Assert.Equal("<p>html</p>", lazyBody.HtmlContent);
+            Assert.Equal(@"{\rtf1 rtf}", lazyBody.RtfContent);
+
+            // 3. CJK trigram search (>=3 chars) + short 2-char query (<3 chars) + meta alias search
+            var cjkHit = db.QueryPage("订单9527", "all", limit: 50, offset: 0);
+            Assert.Single(cjkHit.Items);
+            Assert.Equal("evt-huge", cjkHit.Items[0].EventId);
+
+            var shortHit = db.QueryPage("单号", "all", limit: 50, offset: 0);
+            Assert.Single(shortHit.Items);
+            Assert.Equal("leg-ok", shortHit.Items[0].EventId);
+
+            var pinAliasHit = db.QueryPage("置顶", "all", limit: 50, offset: 0);
+            Assert.Single(pinAliasHit.Items);
+            Assert.Equal("leg-pin", pinAliasHit.Items[0].EventId);
+
+            // 4. Pagination over 150 rows (page 1 = 100 with HasMore=true, page 2 = rest with HasMore=false)
+            for (var i = 0; i < 150; i++)
+            {
+                db.Insert($"bulk-{i}", nowMs + 2000 + i, false, "text", ProtocolConstants.MimeTextPlain,
+                    "PC", $"item-{i}", $"item-{i}", null, null, null, 8, "局域网", "已同步");
+            }
+
+            var p1 = db.QueryPage(null, "all", limit: 100, offset: 0);
+            Assert.Equal(100, p1.Items.Count);
+            Assert.True(p1.HasMore);
+            Assert.Equal(153, p1.TotalCount);
+            Assert.Equal("leg-pin", p1.Items[0].EventId); // pinned stays #1
+
+            var p2 = db.QueryPage(null, "all", limit: 100, offset: 100);
+            Assert.Equal(53, p2.Items.Count);
+            Assert.False(p2.HasMore);
+
+            // 5. ClearUnpinned preserves pinned item
+            var keptPinned = db.ClearUnpinned();
+            Assert.Equal(1, keptPinned);
+            Assert.Equal(1, db.GetTotalCount());
+            Assert.Equal("leg-pin", db.QueryPage(null, "all").Items[0].EventId);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
     }
 
     private static string FindRepoFile(string relativePath)
