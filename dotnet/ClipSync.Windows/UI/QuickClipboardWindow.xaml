@@ -482,7 +482,7 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0"
-                               Text="↑↓ 选择 · Tab 分类 · Ctrl+Home 回顶 · Enter 粘贴 · Ctrl+P 置顶 · Esc 关闭"
+                               Text="↑↓ 选择 · Ctrl+Home 回顶 · Enter 粘贴 · Ctrl+P 置顶 · Esc 关闭"
                                FontSize="10"
                                Foreground="#94A3B8"
                                TextTrimming="CharacterEllipsis"
