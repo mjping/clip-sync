@@ -39,7 +39,7 @@ class ClipSyncApplication : Application() {
         }
 
         configStore = AppConfigStore(this)
-        historyStore = HistoryStore(this)
+        historyStore = HistoryStore(this, configStore.current.historyRetentionHours)
         fileTransferStore = FileTransferStore(this)
         loopGuard = LoopGuard(windowMs = 6_000L)
         clipboardController = AndroidClipboardController(this, loopGuard, historyStore)

@@ -14,6 +14,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Wire;
 using ClipSync.Windows.Network;
@@ -25,7 +26,6 @@ namespace ClipSync.Windows.UI;
 
 public partial class MainWindow : Window
 {
-    private const int MaxHistoryItems = 50;
     private const int MaxFileItems = 50;
     private const int DwmwaWindowCornerPreference = 33;
     private const int DwmwaBorderColor = 34;
@@ -35,6 +35,9 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<FileTransferItem> _files = [];
     private readonly ObservableCollection<DiscoveredLanDevice> _lanDevices = [];
     private readonly ICollectionView _historyView;
+    private readonly DispatcherTimer _historySaveTimer;
+    private readonly DispatcherTimer _historyPruneTimer;
+    private bool _historyDirty;
     private string _historySearchQuery = string.Empty;
     private string _historyKindFilter = "all"; // "all" | "text" | "image"
     private AppSettings _settings;
@@ -62,6 +65,27 @@ public partial class MainWindow : Window
         _historyView = CollectionViewSource.GetDefaultView(_history);
         _historyView.Filter = MatchesHistoryFilter;
 
+        _historySaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _historySaveTimer.Tick += (_, _) =>
+        {
+            _historySaveTimer.Stop();
+            SaveHistoryNow();
+        };
+
+        _historyPruneTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(10) };
+        _historyPruneTimer.Tick += (_, _) => PruneExpiredHistory();
+        _historyPruneTimer.Start();
+
+        var loadedHistory = HistoryPersistenceHelper.Load(initialSettings.HistoryRetentionHours, out var needsRewrite);
+        foreach (var item in loadedHistory)
+        {
+            item.PropertyChanged += OnHistoryItemPropertyChanged;
+            _history.Add(item);
+        }
+        PruneExpiredImageCache();
+        if (needsRewrite)
+            SaveHistoryNow();
+
         _history.CollectionChanged += (_, _) => UpdateHistoryEmptyState();
         _files.CollectionChanged += (_, _) => UpdateFilesEmptyState();
         HistoryList.ItemsSource = _historyView;
@@ -88,7 +112,21 @@ public partial class MainWindow : Window
             : new Thickness(0);
     }
 
-    public void AllowRealClose() => _allowClose = true;
+    public void AllowRealClose()
+    {
+        _allowClose = true;
+        FlushHistoryPersistence();
+    }
+
+    public void FlushHistoryPersistence()
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _historySaveTimer.Stop();
+            if (_historyDirty)
+                SaveHistoryNow();
+        });
+    }
 
     public void UpdateStatus(SyncStatusSnapshot snapshot, bool syncEnabled)
     {
@@ -130,10 +168,69 @@ public partial class MainWindow : Window
     {
         Dispatcher.Invoke(() =>
         {
+            item.PropertyChanged += OnHistoryItemPropertyChanged;
             _history.Insert(0, item);
-            while (_history.Count > MaxHistoryItems)
-                _history.RemoveAt(_history.Count - 1);
+            PruneExpiredHistory(saveIfChanged: false);
+            ScheduleHistorySave();
         });
+    }
+
+    private void OnHistoryItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(SyncHistoryItem.TransportLabel)
+            or nameof(SyncHistoryItem.StatusLabel)
+            or nameof(SyncHistoryItem.IsError)
+            or nameof(SyncHistoryItem.IsPendingBackfill))
+        {
+            Dispatcher.BeginInvoke(ScheduleHistorySave);
+        }
+    }
+
+    private void ScheduleHistorySave()
+    {
+        _historyDirty = true;
+        _historySaveTimer.Stop();
+        _historySaveTimer.Start();
+    }
+
+    private void SaveHistoryNow()
+    {
+        _historyDirty = false;
+        HistoryPersistenceHelper.Save(_history);
+    }
+
+    private void PruneExpiredHistory(bool saveIfChanged = true)
+    {
+        var hours = _settings.HistoryRetentionHours;
+        var removedAny = false;
+        if (hours > 0)
+        {
+            var cutoff = DateTime.Now.AddHours(-hours);
+            for (var i = _history.Count - 1; i >= 0; i--)
+            {
+                if (_history[i].LocalTime < cutoff)
+                {
+                    _history[i].PropertyChanged -= OnHistoryItemPropertyChanged;
+                    _history.RemoveAt(i);
+                    removedAny = true;
+                }
+            }
+        }
+
+        PruneExpiredImageCache();
+        if (removedAny && saveIfChanged)
+            SaveHistoryNow();
+    }
+
+    private void PruneExpiredImageCache()
+    {
+        var activeImages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in _history)
+        {
+            if (!string.IsNullOrWhiteSpace(item.ImageFilePath))
+                activeImages.Add(item.ImageFilePath);
+        }
+        ImageCacheHelper.PruneExpiredImages(_settings.HistoryRetentionHours, activeImages);
     }
 
     public void AddFileTransferItem(FileTransferItem item)
@@ -204,6 +301,7 @@ public partial class MainWindow : Window
             LanUdpPortBox.Text = settings.LanUdpPort.ToString();
             FileDownloadDirBox.Text = settings.FileDownloadDir;
             AutoStartCheck.IsChecked = settings.AutoStart;
+            ApplyRetentionSelection(settings.HistoryRetentionHours);
 
             PairingDeviceNameText.Text = settings.DeviceName;
             PairingRelaySummaryText.Text = string.IsNullOrWhiteSpace(settings.RelayUrl)
@@ -211,9 +309,36 @@ public partial class MainWindow : Window
                 : settings.RelayUrl;
             FileDirHintText.Text = $"接收文件自动保存至 {settings.FileDownloadDir}（最多显示 50 条记录）";
 
+            PruneExpiredHistory();
+            UpdateHistoryEmptyState();
             RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
         });
     }
+
+    private void ApplyRetentionSelection(int hours)
+    {
+        var normalized = AppSettings.NormalizeRetentionHours(hours);
+        Retention24hBtn.IsChecked = normalized == 24;
+        Retention3dBtn.IsChecked = normalized == 72;
+        Retention7dBtn.IsChecked = normalized == 168;
+        Retention30dBtn.IsChecked = normalized == 720;
+        RetentionForeverBtn.IsChecked = normalized == 0;
+        if (Retention24hBtn.IsChecked != true &&
+            Retention3dBtn.IsChecked != true &&
+            Retention7dBtn.IsChecked != true &&
+            Retention30dBtn.IsChecked != true &&
+            RetentionForeverBtn.IsChecked != true)
+        {
+            Retention7dBtn.IsChecked = true;
+        }
+    }
+
+    private int ReadSelectedRetentionHours() =>
+        Retention24hBtn.IsChecked == true ? 24 :
+        Retention3dBtn.IsChecked == true ? 72 :
+        Retention30dBtn.IsChecked == true ? 720 :
+        RetentionForeverBtn.IsChecked == true ? 0 :
+        168;
 
     private bool MatchesHistoryFilter(object obj)
     {
@@ -266,7 +391,8 @@ public partial class MainWindow : Window
         }
         else
         {
-            HistorySubheaderText.Text = "点击任意卡片可重新复制到本机剪贴板（最多保留 50 条，图片 ≤10MB）";
+            var retentionLabel = AppSettings.FormatRetentionLabel(_settings.HistoryRetentionHours);
+            HistorySubheaderText.Text = $"点击任意卡片可重新复制到本机剪贴板（保留时长：{retentionLabel} · 图片 ≤10MB）";
             EmptyHistoryIcon.Text = "\uE77F";
             EmptyHistoryTitle.Text = "暂无剪贴板同步记录";
             EmptyHistorySubtitle.Text = "在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。";
@@ -831,8 +957,13 @@ public partial class MainWindow : Window
 
     private void OnClearHistoryClick(object sender, RoutedEventArgs e)
     {
+        foreach (var item in _history)
+            item.PropertyChanged -= OnHistoryItemPropertyChanged;
         _history.Clear();
-        ShowNotice("已清空最近同步列表");
+        _historySaveTimer.Stop();
+        SaveHistoryNow();
+        ImageCacheHelper.ClearAll();
+        ShowNotice("已清空剪贴板历史与缓存图片");
     }
 
     private void OnHistoryItemClick(object sender, MouseButtonEventArgs e)
@@ -908,7 +1039,8 @@ public partial class MainWindow : Window
             LanUdpPort = udpPort,
             FileDownloadDir = downloadDir,
             AutoStart = AutoStartCheck.IsChecked == true,
-            SyncEnabled = _settings.SyncEnabled
+            SyncEnabled = _settings.SyncEnabled,
+            HistoryRetentionHours = ReadSelectedRetentionHours()
         };
 
         SettingsSaved?.Invoke(updated);

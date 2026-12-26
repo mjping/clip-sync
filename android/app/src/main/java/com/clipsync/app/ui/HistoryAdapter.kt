@@ -18,6 +18,7 @@ import com.clipsync.app.databinding.ItemHistoryBinding
 import com.clipsync.app.protocol.ProtocolConstants
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -26,6 +27,7 @@ class HistoryAdapter(
 ) : ListAdapter<SyncHistoryItem, HistoryAdapter.VH>(Diff) {
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val dateTimeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
     private val thumbCache = LruCache<String, Bitmap>(32)
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
@@ -50,10 +52,15 @@ class HistoryAdapter(
             tvKind.backgroundTintList = ColorStateList.valueOf(kindBg)
             tvKind.setTextColor(kindFg)
 
-            tvSenderTime.text = "${item.senderName} · ${timeFmt.format(Date(item.timeMillis))}"
+            tvSenderTime.text = "${item.senderName} · ${formatTimeLabel(item.timeMillis)}"
 
-            val statusBg = ContextCompat.getColor(ctx, if (item.isError) R.color.rose_soft else R.color.canvas_bg)
-            val statusFg = ContextCompat.getColor(ctx, if (item.isError) R.color.rose_text else R.color.slate_text)
+            val (statusBgRes, statusFgRes) = when {
+                item.isPendingBackfill -> R.color.amber_soft to R.color.amber_text
+                item.isError -> R.color.rose_soft to R.color.rose_text
+                else -> R.color.canvas_bg to R.color.slate_text
+            }
+            val statusBg = ContextCompat.getColor(ctx, statusBgRes)
+            val statusFg = ContextCompat.getColor(ctx, statusFgRes)
             tvTransportStatus.text = "${item.transportLabel} · ${item.statusLabel}"
             tvTransportStatus.backgroundTintList = ColorStateList.valueOf(statusBg)
             tvTransportStatus.setTextColor(statusFg)
@@ -73,6 +80,14 @@ class HistoryAdapter(
 
             root.setOnClickListener { onClick(item) }
         }
+    }
+
+    private fun formatTimeLabel(timeMillis: Long): String {
+        val now = Calendar.getInstance()
+        val target = Calendar.getInstance().apply { timeInMillis = timeMillis }
+        val sameDay = now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+            now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
+        return if (sameDay) timeFmt.format(Date(timeMillis)) else dateTimeFmt.format(Date(timeMillis))
     }
 
     private fun loadThumbnail(path: String?): Bitmap? {

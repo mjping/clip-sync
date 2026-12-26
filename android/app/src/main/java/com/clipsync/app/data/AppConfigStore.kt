@@ -4,9 +4,12 @@ import android.content.Context
 import android.os.Build
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.protocol.ProtocolConstants
+import com.clipsync.app.protocol.ProtocolJson
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import java.io.File
 import java.security.SecureRandom
 
@@ -19,8 +22,25 @@ data class AppConfig(
     val lanHint: String,
     val lanUdpPort: Int,
     val autoStartOnBoot: Boolean,
-    val syncEnabled: Boolean
-)
+    val syncEnabled: Boolean,
+    val historyRetentionHours: Int = DEFAULT_HISTORY_RETENTION_HOURS
+) {
+    companion object {
+        const val DEFAULT_HISTORY_RETENTION_HOURS = 168 // 7 days; 0 = forever
+
+        fun normalizeRetentionHours(hours: Int): Int = when {
+            hours < 0 -> DEFAULT_HISTORY_RETENTION_HOURS
+            else -> hours
+        }
+
+        fun formatRetentionLabel(hours: Int): String = when {
+            hours <= 0 -> "永久"
+            hours == 24 -> "24 小时"
+            hours % 24 == 0 -> "${hours / 24} 天"
+            else -> "$hours 小时"
+        }
+    }
+}
 
 class AppConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("clipsync_config", Context.MODE_PRIVATE)
@@ -46,6 +66,9 @@ class AppConfigStore(context: Context) {
         val lanUdpPort = prefs.getInt("lan_udp_port", ProtocolConstants.DEFAULT_LAN_UDP_PORT)
         val autoStart = prefs.getBoolean("auto_start", true)
         val syncEnabled = prefs.getBoolean("sync_enabled", true)
+        val retentionHours = AppConfig.normalizeRetentionHours(
+            prefs.getInt("history_retention_hours", AppConfig.DEFAULT_HISTORY_RETENTION_HOURS)
+        )
 
         return AppConfig(
             deviceId = deviceId,
@@ -56,23 +79,27 @@ class AppConfigStore(context: Context) {
             lanHint = lanHint,
             lanUdpPort = lanUdpPort,
             autoStartOnBoot = autoStart,
-            syncEnabled = syncEnabled
+            syncEnabled = syncEnabled,
+            historyRetentionHours = retentionHours
         )
     }
 
     fun save(updated: AppConfig) {
+        val normalizedRetention = AppConfig.normalizeRetentionHours(updated.historyRetentionHours)
+        val normalized = updated.copy(historyRetentionHours = normalizedRetention)
         prefs.edit()
-            .putString("device_id", updated.deviceId)
-            .putString("device_name", updated.deviceName.trim())
-            .putString("sync_key", updated.syncKey.trim())
-            .putString("relay_url", updated.relayUrl.trim())
-            .putString("relay_token", updated.relayToken.trim())
-            .putString("lan_hint", updated.lanHint.trim())
-            .putInt("lan_udp_port", updated.lanUdpPort)
-            .putBoolean("auto_start", updated.autoStartOnBoot)
-            .putBoolean("sync_enabled", updated.syncEnabled)
+            .putString("device_id", normalized.deviceId)
+            .putString("device_name", normalized.deviceName.trim())
+            .putString("sync_key", normalized.syncKey.trim())
+            .putString("relay_url", normalized.relayUrl.trim())
+            .putString("relay_token", normalized.relayToken.trim())
+            .putString("lan_hint", normalized.lanHint.trim())
+            .putInt("lan_udp_port", normalized.lanUdpPort)
+            .putBoolean("auto_start", normalized.autoStartOnBoot)
+            .putBoolean("sync_enabled", normalized.syncEnabled)
+            .putInt("history_retention_hours", normalized.historyRetentionHours)
             .apply()
-        _config.value = updated
+        _config.value = normalized
     }
 
     fun saveLastLanEndpoint(endpoint: String) {
@@ -88,6 +115,7 @@ class AppConfigStore(context: Context) {
         prefs.getString("last_lan_endpoint", null)?.takeIf { it.isNotBlank() }
 }
 
+@Serializable
 data class SyncHistoryItem(
     val eventId: String,
     val timeMillis: Long,
@@ -105,29 +133,80 @@ data class SyncHistoryItem(
     val isPendingBackfill: Boolean = false
 )
 
-class HistoryStore internal constructor(private val imageDir: File) {
-    constructor(context: Context) : this(File(context.filesDir, "synced_images"))
+class HistoryStore internal constructor(
+    private val imageDir: File,
+    private val historyFile: File? = null,
+    initialRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS,
+    private val nowMillisProvider: () -> Long = { System.currentTimeMillis() }
+) {
+    constructor(
+        context: Context,
+        initialRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
+    ) : this(
+        imageDir = File(context.filesDir, "synced_images"),
+        historyFile = File(context.filesDir, "clipboard_history.json"),
+        initialRetentionHours = initialRetentionHours
+    )
 
     companion object {
         internal fun supersededStatusFor(transportLabel: String): String =
             if (transportLabel == "中转") "未送达(已覆盖)" else "未发送(已覆盖)"
     }
 
-    init {
-        imageDir.mkdirs()
-    }
-
-    private val maxItems = 50
+    private val gate = Any()
+    @Volatile
+    private var retentionHours: Int = AppConfig.normalizeRetentionHours(initialRetentionHours)
     private val _items = MutableStateFlow<List<SyncHistoryItem>>(emptyList())
     val items: StateFlow<List<SyncHistoryItem>> = _items.asStateFlow()
 
-    fun add(item: SyncHistoryItem) {
-        val current = _items.value.toMutableList()
-        current.add(0, item)
-        if (current.size > maxItems) {
-            current.subList(maxItems, current.size).clear()
+    init {
+        imageDir.mkdirs()
+        val loaded = loadPersistedItems()
+        val pruned = filterRetained(loaded)
+        _items.value = pruned
+        if (pruned != loaded) {
+            persistSnapshot(pruned)
         }
-        _items.value = current
+        pruneImages(pruned)
+    }
+
+    fun setRetentionHours(hours: Int) {
+        val normalized = AppConfig.normalizeRetentionHours(hours)
+        synchronized(gate) {
+            retentionHours = normalized
+            val current = _items.value
+            val pruned = filterRetained(current)
+            if (pruned.size != current.size) {
+                _items.value = pruned
+                persistSnapshot(pruned)
+            }
+            pruneImages(pruned)
+        }
+    }
+
+    fun pruneExpired() {
+        synchronized(gate) {
+            val current = _items.value
+            val pruned = filterRetained(current)
+            if (pruned.size != current.size) {
+                _items.value = pruned
+                persistSnapshot(pruned)
+            }
+            pruneImages(pruned)
+        }
+    }
+
+    fun add(item: SyncHistoryItem) {
+        synchronized(gate) {
+            val current = _items.value.toMutableList()
+            current.add(0, item)
+            val pruned = filterRetained(current)
+            _items.value = pruned
+            persistSnapshot(pruned)
+            if (pruned.size != current.size) {
+                pruneImages(pruned)
+            }
+        }
     }
 
     fun updateStatus(
@@ -137,35 +216,45 @@ class HistoryStore internal constructor(private val imageDir: File) {
         isError: Boolean = false,
         isPendingBackfill: Boolean = false
     ) {
-        _items.value = _items.value.map {
-            when {
-                it.eventId == eventId -> it.copy(
-                    transportLabel = transportLabel,
-                    statusLabel = statusLabel,
-                    isError = isError,
-                    isPendingBackfill = isPendingBackfill
-                )
-                isPendingBackfill && it.isPendingBackfill -> it.copy(
-                    statusLabel = supersededStatusFor(it.transportLabel),
-                    isPendingBackfill = false
-                )
-                else -> it
+        synchronized(gate) {
+            val updated = _items.value.map {
+                when {
+                    it.eventId == eventId -> it.copy(
+                        transportLabel = transportLabel,
+                        statusLabel = statusLabel,
+                        isError = isError,
+                        isPendingBackfill = isPendingBackfill
+                    )
+                    isPendingBackfill && it.isPendingBackfill -> it.copy(
+                        statusLabel = supersededStatusFor(it.transportLabel),
+                        isError = true,
+                        isPendingBackfill = false
+                    )
+                    else -> it
+                }
             }
+            _items.value = updated
+            persistSnapshot(updated)
         }
     }
 
     fun supersedePendingBackfill(exceptEventId: String? = null) {
-        val list = _items.value
-        if (list.none { it.isPendingBackfill && it.eventId != exceptEventId }) return
-        _items.value = list.map {
-            if (it.isPendingBackfill && it.eventId != exceptEventId) {
-                it.copy(
-                    statusLabel = supersededStatusFor(it.transportLabel),
-                    isPendingBackfill = false
-                )
-            } else {
-                it
+        synchronized(gate) {
+            val list = _items.value
+            if (list.none { it.isPendingBackfill && it.eventId != exceptEventId }) return
+            val updated = list.map {
+                if (it.isPendingBackfill && it.eventId != exceptEventId) {
+                    it.copy(
+                        statusLabel = supersededStatusFor(it.transportLabel),
+                        isError = true,
+                        isPendingBackfill = false
+                    )
+                } else {
+                    it
+                }
             }
+            _items.value = updated
+            persistSnapshot(updated)
         }
     }
 
@@ -176,24 +265,34 @@ class HistoryStore internal constructor(private val imageDir: File) {
         isError: Boolean = false,
         keepPendingBackfill: Boolean = false
     ) {
-        val list = _items.value
-        if (list.none { it.eventId == eventId && it.isPendingBackfill }) return
-        _items.value = list.map {
-            if (it.eventId == eventId && it.isPendingBackfill) {
-                it.copy(
-                    transportLabel = transportLabel ?: it.transportLabel,
-                    statusLabel = statusLabel,
-                    isError = isError,
-                    isPendingBackfill = keepPendingBackfill
-                )
-            } else {
-                it
+        synchronized(gate) {
+            val list = _items.value
+            if (list.none { it.eventId == eventId && it.isPendingBackfill }) return
+            val updated = list.map {
+                if (it.eventId == eventId && it.isPendingBackfill) {
+                    it.copy(
+                        transportLabel = transportLabel ?: it.transportLabel,
+                        statusLabel = statusLabel,
+                        isError = isError,
+                        isPendingBackfill = keepPendingBackfill
+                    )
+                } else {
+                    it
+                }
             }
+            _items.value = updated
+            persistSnapshot(updated)
         }
     }
 
     fun clear() {
-        _items.value = emptyList()
+        synchronized(gate) {
+            _items.value = emptyList()
+            persistSnapshot(emptyList())
+            runCatching {
+                imageDir.listFiles()?.forEach { it.delete() }
+            }
+        }
     }
 
     fun saveImageFile(eventId: String, mime: String, bytes: ByteArray): File {
@@ -205,16 +304,63 @@ class HistoryStore internal constructor(private val imageDir: File) {
         val safe = eventId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
         val file = File(imageDir, "$safe$ext")
         file.writeBytes(bytes)
-        pruneImages()
+        pruneImages(_items.value, keepPath = file.absolutePath)
         return file
     }
 
-    private fun pruneImages() {
+    private fun filterRetained(list: List<SyncHistoryItem>): List<SyncHistoryItem> {
+        val hours = retentionHours
+        if (hours <= 0) return list
+        val cutoffMs = nowMillisProvider() - hours.toLong() * 3_600_000L
+        return list.filter { it.timeMillis >= cutoffMs }
+    }
+
+    private fun loadPersistedItems(): List<SyncHistoryItem> {
+        val file = historyFile ?: return emptyList()
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val raw = file.readText()
+            if (raw.isBlank()) return emptyList()
+            ProtocolJson.json.decodeFromString<List<SyncHistoryItem>>(raw).map { item ->
+                if (item.isPendingBackfill || item.statusLabel == "发送中...") {
+                    item.copy(
+                        statusLabel = if (item.transportLabel == "中转") "未送达(已过期)" else "未发送",
+                        isError = true,
+                        isPendingBackfill = false
+                    )
+                } else {
+                    item
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistSnapshot(items: List<SyncHistoryItem>) {
+        val file = historyFile ?: return
         runCatching {
-            imageDir.listFiles()
-                ?.sortedByDescending { it.lastModified() }
-                ?.drop(maxItems)
-                ?.forEach { it.delete() }
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(ProtocolJson.json.encodeToString(items))
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun pruneImages(retainedItems: List<SyncHistoryItem>, keepPath: String? = null) {
+        val hours = retentionHours
+        if (hours <= 0) return
+        val cutoffMs = nowMillisProvider() - hours.toLong() * 3_600_000L
+        val activePaths = retainedItems.mapNotNullTo(HashSet()) { it.imageFilePath }
+        if (!keepPath.isNullOrBlank()) activePaths.add(keepPath)
+
+        runCatching {
+            imageDir.listFiles()?.forEach { file ->
+                if (file.absolutePath !in activePaths && file.lastModified() < cutoffMs) {
+                    file.delete()
+                }
+            }
         }
     }
 }

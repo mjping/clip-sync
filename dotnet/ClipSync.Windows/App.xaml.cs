@@ -209,7 +209,8 @@ public partial class App : System.Windows.Application
                 LanUdpPort = _settings.LanUdpPort,
                 FileDownloadDir = _settings.FileDownloadDir,
                 AutoStart = _settings.AutoStart,
-                SyncEnabled = _settings.SyncEnabled
+                SyncEnabled = _settings.SyncEnabled,
+                HistoryRetentionHours = _settings.HistoryRetentionHours
             };
 
             _settings = updated;

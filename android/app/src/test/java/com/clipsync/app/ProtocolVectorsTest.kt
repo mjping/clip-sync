@@ -402,13 +402,21 @@ class ProtocolVectorsTest {
     }
 
     @Test
-    fun historyStoreKeepsOnlyLatestPendingBackfill() {
+    fun historyStoreKeepsOnlyLatestPendingBackfillAndPrunesByRetention() {
         val tempDir = File(System.getProperty("java.io.tmpdir"), "clipsync-hist-${UUID.randomUUID()}")
         try {
-            val store = HistoryStore(tempDir)
-            fun makeItem(id: String) = SyncHistoryItem(
+            var nowMs = 1_800_000_000_000L
+            val historyFile = File(tempDir, "clipboard_history.json")
+            val imageDir = File(tempDir, "synced_images")
+            val store = HistoryStore(
+                imageDir = imageDir,
+                historyFile = historyFile,
+                initialRetentionHours = 168,
+                nowMillisProvider = { nowMs }
+            )
+            fun makeItem(id: String, ts: Long = nowMs) = SyncHistoryItem(
                 eventId = id,
-                timeMillis = 1000L,
+                timeMillis = ts,
                 isIncoming = false,
                 kind = ProtocolConstants.KIND_TEXT,
                 mime = ProtocolConstants.MIME_TEXT_PLAIN,
@@ -422,16 +430,18 @@ class ProtocolVectorsTest {
             )
 
             store.add(makeItem("e1"))
-            store.updateStatus("e1", "离线", "待重连补发", isError = true, isPendingBackfill = true)
+            store.updateStatus("e1", "离线", "待重连补发", isError = false, isPendingBackfill = true)
 
             store.add(makeItem("e2"))
             store.supersedePendingBackfill(exceptEventId = "e2")
-            store.updateStatus("e2", "离线", "待重连补发", isError = true, isPendingBackfill = true)
+            store.updateStatus("e2", "离线", "待重连补发", isError = false, isPendingBackfill = true)
 
             val afterSecond = store.items.value.associateBy { it.eventId }
             assertEquals("未发送(已覆盖)", afterSecond["e1"]!!.statusLabel)
+            assertTrue(afterSecond["e1"]!!.isError)
             assertFalse(afterSecond["e1"]!!.isPendingBackfill)
             assertEquals("待重连补发", afterSecond["e2"]!!.statusLabel)
+            assertFalse(afterSecond["e2"]!!.isError)
             assertTrue(afterSecond["e2"]!!.isPendingBackfill)
 
             // Reconnect backfill succeeds for e2
@@ -448,7 +458,43 @@ class ProtocolVectorsTest {
             store.supersedePendingBackfill(exceptEventId = "e4")
             val afterRemote = store.items.value.associateBy { it.eventId }
             assertEquals("未送达(已覆盖)", afterRemote["e3"]!!.statusLabel)
+            assertTrue(afterRemote["e3"]!!.isError)
             assertFalse(afterRemote["e3"]!!.isPendingBackfill)
+
+            // Unlimited count within retention window (> 50 items)
+            store.clear()
+            for (i in 1..75) {
+                store.add(makeItem("bulk-$i", ts = nowMs - (i * 60_000L)))
+            }
+            assertEquals(75, store.items.value.size)
+
+            // Add an older item (48h ago) and switch retention to 24h -> prunes only older item
+            store.add(makeItem("old-48h", ts = nowMs - 48L * 3_600_000L))
+            assertEquals(76, store.items.value.size)
+            store.setRetentionHours(24)
+            assertEquals(75, store.items.value.size)
+            assertFalse(store.items.value.any { it.eventId == "old-48h" })
+
+            // Persistence & cold-reload normalizes stale pending backfill
+            store.add(makeItem("stale-pending", ts = nowMs))
+            store.updateStatus("stale-pending", "离线", "待重连补发", isError = false, isPendingBackfill = true)
+            val reloaded = HistoryStore(
+                imageDir = imageDir,
+                historyFile = historyFile,
+                initialRetentionHours = 24,
+                nowMillisProvider = { nowMs }
+            )
+            assertEquals(76, reloaded.items.value.size)
+            val reloadedPending = reloaded.items.value.first { it.eventId == "stale-pending" }
+            assertFalse(reloadedPending.isPendingBackfill)
+            assertTrue(reloadedPending.isError)
+            assertEquals("未发送", reloadedPending.statusLabel)
+
+            // Retention 0 (forever) retains ancient records
+            nowMs += 365L * 24L * 3_600_000L
+            reloaded.setRetentionHours(0)
+            reloaded.pruneExpired()
+            assertEquals(76, reloaded.items.value.size)
         } finally {
             tempDir.deleteRecursively()
         }

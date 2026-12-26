@@ -8,6 +8,8 @@ namespace ClipSync.Windows.Storage;
 
 public sealed class AppSettings
 {
+    public const int DefaultHistoryRetentionHours = 168; // 7 days; 0 = forever
+
     public string DeviceId { get; set; } = string.Empty;
     public string DeviceName { get; set; } = string.Empty;
     public string SyncKey { get; set; } = string.Empty;
@@ -18,6 +20,18 @@ public sealed class AppSettings
     public string FileDownloadDir { get; set; } = string.Empty;
     public bool AutoStart { get; set; }
     public bool SyncEnabled { get; set; } = true;
+    public int HistoryRetentionHours { get; set; } = DefaultHistoryRetentionHours;
+
+    public static int NormalizeRetentionHours(int hours) =>
+        hours < 0 ? DefaultHistoryRetentionHours : hours;
+
+    public static string FormatRetentionLabel(int hours) => hours switch
+    {
+        <= 0 => "永久",
+        24 => "24 小时",
+        _ when hours % 24 == 0 => $"{hours / 24} 天",
+        _ => $"{hours} 小时"
+    };
 }
 
 public static class AppSettingsStore
@@ -32,6 +46,7 @@ public static class AppSettingsStore
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClipSync");
 
     public static string SettingsPath => Path.Combine(AppDataDir, "config.json");
+    public static string HistoryPath => Path.Combine(AppDataDir, "history.json");
     public static string ImageCacheDir => Path.Combine(AppDataDir, "cache");
     public static string LogDir => Path.Combine(AppDataDir, "logs");
     public static string DefaultFileDownloadDir =>
@@ -96,6 +111,12 @@ public static class AppSettingsStore
         if (string.IsNullOrWhiteSpace(settings.FileDownloadDir))
         {
             settings.FileDownloadDir = DefaultFileDownloadDir;
+            changed = true;
+        }
+
+        if (settings.HistoryRetentionHours < 0)
+        {
+            settings.HistoryRetentionHours = AppSettings.DefaultHistoryRetentionHours;
             changed = true;
         }
 

@@ -65,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lanDeviceAdapter: LanDeviceAdapter
     private var currentTab: MainTab = MainTab.CLIPBOARD
     private var activePairJob: Job? = null
+    private var selectedRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
     private val historySearchQuery = MutableStateFlow("")
     private val historyFilter = MutableStateFlow(HistoryFilter.ALL)
 
@@ -129,6 +130,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        app.historyStore.pruneExpired()
         app.syncEngine.startForegroundDiscoveryResponder()
     }
 
@@ -293,6 +295,12 @@ class MainActivity : AppCompatActivity() {
         binding.chipFilterText.setOnClickListener { selectHistoryFilter(HistoryFilter.TEXT) }
         binding.chipFilterImage.setOnClickListener { selectHistoryFilter(HistoryFilter.IMAGE) }
         selectHistoryFilter(HistoryFilter.ALL)
+
+        binding.chipRetention24h.setOnClickListener { selectRetentionHours(24) }
+        binding.chipRetention3d.setOnClickListener { selectRetentionHours(72) }
+        binding.chipRetention7d.setOnClickListener { selectRetentionHours(168) }
+        binding.chipRetention30d.setOnClickListener { selectRetentionHours(720) }
+        binding.chipRetentionForever.setOnClickListener { selectRetentionHours(0) }
 
         binding.btnScanLanDevices.setOnClickListener {
             app.syncEngine.scanLanDevices()
@@ -497,7 +505,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch {
-            combine(app.historyStore.items, historySearchQuery, historyFilter) { allItems, query, filter ->
+            combine(
+                app.historyStore.items,
+                historySearchQuery,
+                historyFilter,
+                app.configStore.config
+            ) { allItems, query, filter, cfg ->
                 val tokens = query.split(" ").filter { it.isNotBlank() }
                 val filtered = allItems.filter { item ->
                     val kindMatch = when (filter) {
@@ -519,15 +532,21 @@ class MainActivity : AppCompatActivity() {
                             dirLabel.contains(tok, ignoreCase = true)
                     }
                 }
-                Triple(allItems.size, filtered, query.isNotBlank() || filter != HistoryFilter.ALL)
-            }.collect { (totalCount, filtered, isFiltering) ->
+                Triple(
+                    Pair(allItems.size, cfg.historyRetentionHours),
+                    filtered,
+                    query.isNotBlank() || filter != HistoryFilter.ALL
+                )
+            }.collect { (meta, filtered, isFiltering) ->
+                val (totalCount, retentionHours) = meta
+                val retentionLabel = AppConfig.formatRetentionLabel(retentionHours)
                 historyAdapter.submitList(filtered)
                 val hasItems = filtered.isNotEmpty()
                 binding.historyActionRow.visibility = if (totalCount > 0) View.VISIBLE else View.GONE
                 binding.tvHistorySummary.text = if (isFiltering) {
                     "匹配 ${filtered.size} / 共 $totalCount 条"
                 } else {
-                    "点击卡片可重新复制 · 共 $totalCount 条"
+                    "共 $totalCount 条 · 保留$retentionLabel · 点击复制"
                 }
                 binding.rvHistory.visibility = if (hasItems) View.VISIBLE else View.GONE
                 binding.emptyStateCard.visibility = if (hasItems) View.GONE else View.VISIBLE
@@ -586,6 +605,15 @@ class MainActivity : AppCompatActivity() {
         view.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
     }
 
+    private fun selectRetentionHours(hours: Int) {
+        selectedRetentionHours = AppConfig.normalizeRetentionHours(hours)
+        applyFilterChipStyle(binding.chipRetention24h, selectedRetentionHours == 24)
+        applyFilterChipStyle(binding.chipRetention3d, selectedRetentionHours == 72)
+        applyFilterChipStyle(binding.chipRetention7d, selectedRetentionHours == 168)
+        applyFilterChipStyle(binding.chipRetention30d, selectedRetentionHours == 720)
+        applyFilterChipStyle(binding.chipRetentionForever, selectedRetentionHours == 0)
+    }
+
     private fun loadConfigIntoUi(config: AppConfig) {
         binding.etDeviceName.setText(config.deviceName)
         binding.etSyncKey.setText(config.syncKey)
@@ -594,6 +622,7 @@ class MainActivity : AppCompatActivity() {
         binding.etLanHint.setText(config.lanHint)
         binding.switchAutoStart.isChecked = config.autoStartOnBoot
         binding.switchSyncEnabled.isChecked = config.syncEnabled
+        selectRetentionHours(config.historyRetentionHours)
     }
 
     private fun saveSettingsFromUi() {
@@ -621,9 +650,11 @@ class MainActivity : AppCompatActivity() {
             lanHint = binding.etLanHint.text.toString().trim(),
             lanUdpPort = ProtocolConstants.DEFAULT_LAN_UDP_PORT,
             autoStartOnBoot = binding.switchAutoStart.isChecked,
-            syncEnabled = binding.switchSyncEnabled.isChecked
+            syncEnabled = binding.switchSyncEnabled.isChecked,
+            historyRetentionHours = selectedRetentionHours
         )
         app.configStore.save(updated)
+        app.historyStore.setRetentionHours(updated.historyRetentionHours)
         app.syncEngine.applyConfigAndRestart(updated)
         Toast.makeText(this, "设置已保存并重新连接", Toast.LENGTH_SHORT).show()
     }

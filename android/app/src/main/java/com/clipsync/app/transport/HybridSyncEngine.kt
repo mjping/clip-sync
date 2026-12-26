@@ -488,13 +488,13 @@ class HybridSyncEngine(
                 historyStore.updateStatus(eventId, "中转", "已中转发送")
             delivery.sentToRelay ->
                 if (isStillLatest) {
-                    historyStore.updateStatus(eventId, "中转", "已缓存(待补发)", isPendingBackfill = true)
+                    historyStore.updateStatus(eventId, "中转", "已缓存(待补发)", isError = false, isPendingBackfill = true)
                 } else {
-                    historyStore.updateStatus(eventId, "中转", HistoryStore.supersededStatusFor("中转"))
+                    historyStore.updateStatus(eventId, "中转", HistoryStore.supersededStatusFor("中转"), isError = true)
                 }
             else ->
                 if (isStillLatest) {
-                    historyStore.updateStatus(eventId, "离线", "待重连补发", isError = true, isPendingBackfill = true)
+                    historyStore.updateStatus(eventId, "离线", "待重连补发", isError = false, isPendingBackfill = true)
                 } else {
                     historyStore.updateStatus(eventId, "离线", HistoryStore.supersededStatusFor("离线"), isError = true)
                 }

@@ -325,15 +325,15 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
         else if (delivery.SentToRelay)
         {
-            ApplyPendingOrSupersededStatus(historyItem, "中转", "已缓存(待补发)", isError: false);
+            ApplyPendingOrSupersededStatus(historyItem, "中转", "已缓存(待补发)");
         }
         else if (delivery.LanTargetCount == 0 && _relayClient is null)
         {
-            ApplyPendingOrSupersededStatus(historyItem, "本地", "待接入补发", isError: false);
+            ApplyPendingOrSupersededStatus(historyItem, "本地", "待接入补发");
         }
         else
         {
-            ApplyPendingOrSupersededStatus(historyItem, "离线", "待重连补发", isError: true);
+            ApplyPendingOrSupersededStatus(historyItem, "离线", "待重连补发");
         }
     }
 
@@ -870,7 +870,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private static string SupersededStatusFor(string transportLabel) =>
         transportLabel == "中转" ? "未送达(已覆盖)" : "未发送(已覆盖)";
 
-    private void ApplyPendingOrSupersededStatus(SyncHistoryItem item, string transportLabel, string pendingStatus, bool isError)
+    private void ApplyPendingOrSupersededStatus(SyncHistoryItem item, string transportLabel, string pendingStatus)
     {
         SyncHistoryItem? previousPending = null;
         bool isStillLatest;
@@ -892,19 +892,21 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         if (previousPending is not null)
         {
             previousPending.IsPendingBackfill = false;
+            previousPending.IsError = true;
             previousPending.StatusLabel = SupersededStatusFor(previousPending.TransportLabel);
         }
 
         item.TransportLabel = transportLabel;
-        item.IsError = isError;
         if (isStillLatest)
         {
+            item.IsError = false;
             item.IsPendingBackfill = true;
             item.StatusLabel = pendingStatus;
         }
         else
         {
             item.IsPendingBackfill = false;
+            item.IsError = true;
             item.StatusLabel = SupersededStatusFor(transportLabel);
         }
     }
@@ -950,6 +952,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         if (superseded is not null)
         {
             superseded.IsPendingBackfill = false;
+            superseded.IsError = true;
             superseded.StatusLabel = SupersededStatusFor(superseded.TransportLabel);
         }
     }

@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using ClipSync.Protocol.Wire;
@@ -12,6 +13,7 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
     private string _transportLabel;
     private string _statusLabel;
     private bool _isError;
+    private bool _isPendingBackfill;
     private ImageSource? _thumbnailImage;
     private bool _thumbnailLoaded;
 
@@ -28,7 +30,8 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
 
     public string DirectionBadge => IsIncoming ? "收" : "发";
     public string KindBadge => Kind == ProtocolConstants.KindImage ? "图片" : "文本";
-    public string TimeLabel => LocalTime.ToString("HH:mm:ss");
+    public string TimeLabel =>
+        LocalTime.Date == DateTime.Today ? LocalTime.ToString("HH:mm:ss") : LocalTime.ToString("MM-dd HH:mm");
     public string ImageSizeLabel => FileSaveHelper.FormatSize(ByteSize);
     public bool HasImagePreview =>
         Kind == ProtocolConstants.KindImage &&
@@ -91,7 +94,11 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
         set { if (_isError != value) { _isError = value; OnPropertyChanged(); } }
     }
 
-    public bool IsPendingBackfill { get; set; }
+    public bool IsPendingBackfill
+    {
+        get => _isPendingBackfill;
+        set { if (_isPendingBackfill != value) { _isPendingBackfill = value; OnPropertyChanged(); } }
+    }
 
     public SyncHistoryItem(
         string eventId,
@@ -128,10 +135,122 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
+public static class HistoryPersistenceHelper
+{
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = false,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private sealed record PersistedHistoryRecord(
+        string EventId,
+        long UnixTimeMs,
+        bool IsIncoming,
+        string Kind,
+        string Mime,
+        string SenderName,
+        string PreviewText,
+        string? FullText,
+        string? ImageFilePath,
+        int ByteSize,
+        string TransportLabel,
+        string StatusLabel,
+        bool IsError,
+        bool IsPendingBackfill);
+
+    public static List<SyncHistoryItem> Load(int retentionHours, out bool normalizedOrPruned)
+    {
+        normalizedOrPruned = false;
+        if (!File.Exists(AppSettingsStore.HistoryPath))
+            return [];
+
+        try
+        {
+            var json = File.ReadAllText(AppSettingsStore.HistoryPath);
+            if (string.IsNullOrWhiteSpace(json))
+                return [];
+
+            var records = JsonSerializer.Deserialize<List<PersistedHistoryRecord>>(json, JsonOpts) ?? [];
+            var cutoff = retentionHours > 0 ? DateTime.Now.AddHours(-retentionHours) : DateTime.MinValue;
+            var result = new List<SyncHistoryItem>(records.Count);
+
+            foreach (var r in records)
+            {
+                var localTime = DateTimeOffset.FromUnixTimeMilliseconds(r.UnixTimeMs).LocalDateTime;
+                if (retentionHours > 0 && localTime < cutoff)
+                {
+                    normalizedOrPruned = true;
+                    continue;
+                }
+
+                var statusLabel = r.StatusLabel;
+                var isError = r.IsError;
+                if (r.IsPendingBackfill || statusLabel == "发送中...")
+                {
+                    statusLabel = r.TransportLabel == "中转" ? "未送达(已过期)" : "未发送";
+                    isError = true;
+                    normalizedOrPruned = true;
+                }
+
+                result.Add(new SyncHistoryItem(
+                    r.EventId,
+                    localTime,
+                    r.IsIncoming,
+                    r.Kind,
+                    r.Mime,
+                    r.SenderName,
+                    r.PreviewText,
+                    r.FullText,
+                    r.ImageFilePath,
+                    r.ByteSize,
+                    r.TransportLabel,
+                    statusLabel,
+                    isError));
+            }
+
+            return result;
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    public static void Save(IEnumerable<SyncHistoryItem> items)
+    {
+        try
+        {
+            Directory.CreateDirectory(AppSettingsStore.AppDataDir);
+            var records = items.Select(i => new PersistedHistoryRecord(
+                i.EventId,
+                new DateTimeOffset(i.LocalTime).ToUnixTimeMilliseconds(),
+                i.IsIncoming,
+                i.Kind,
+                i.Mime,
+                i.SenderName,
+                i.PreviewText,
+                i.FullText,
+                i.ImageFilePath,
+                i.ByteSize,
+                i.TransportLabel,
+                i.StatusLabel,
+                i.IsError,
+                i.IsPendingBackfill)).ToList();
+
+            var tmp = AppSettingsStore.HistoryPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(records, JsonOpts));
+            File.Move(tmp, AppSettingsStore.HistoryPath, overwrite: true);
+        }
+        catch
+        {
+            // Ignore persistence IO errors.
+        }
+    }
+}
+
 public static class ImageCacheHelper
 {
-    private const int MaxCachedImages = 50;
-
     public static string SaveImage(string eventId, string mime, byte[] bytes)
     {
         Directory.CreateDirectory(AppSettingsStore.ImageCacheDir);
@@ -145,27 +264,46 @@ public static class ImageCacheHelper
         var safeId = string.Concat(eventId.Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_'));
         var path = Path.Combine(AppSettingsStore.ImageCacheDir, $"{safeId}{ext}");
         File.WriteAllBytes(path, bytes);
-        PruneOldImages();
         return path;
     }
 
-    private static void PruneOldImages()
+    public static void PruneExpiredImages(int retentionHours, IReadOnlySet<string> activeImagePaths)
     {
+        if (retentionHours <= 0 || !Directory.Exists(AppSettingsStore.ImageCacheDir))
+            return;
+
         try
         {
-            var files = new DirectoryInfo(AppSettingsStore.ImageCacheDir)
-                .GetFiles()
-                .OrderByDescending(f => f.LastWriteTimeUtc)
-                .Skip(MaxCachedImages);
+            var cutoffUtc = DateTime.UtcNow.AddHours(-retentionHours);
+            foreach (var f in new DirectoryInfo(AppSettingsStore.ImageCacheDir).GetFiles())
+            {
+                if (!activeImagePaths.Contains(f.FullName) && f.LastWriteTimeUtc < cutoffUtc)
+                {
+                    try { f.Delete(); } catch { }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore pruning errors.
+        }
+    }
 
-            foreach (var f in files)
+    public static void ClearAll()
+    {
+        if (!Directory.Exists(AppSettingsStore.ImageCacheDir))
+            return;
+
+        try
+        {
+            foreach (var f in new DirectoryInfo(AppSettingsStore.ImageCacheDir).GetFiles())
             {
                 try { f.Delete(); } catch { }
             }
         }
         catch
         {
-            // Ignore pruning errors.
+            // Ignore cache clear errors.
         }
     }
 }
