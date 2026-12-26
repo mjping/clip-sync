@@ -47,7 +47,7 @@ public enum HistoryFtsMode
 /// - Lightweight main table (clipboard_history) with <= 200 char preview for fast paging
 /// - Split heavy payload table (clipboard_history_body) loaded lazily by event_id on copy/paste
 /// - FTS5 trigram full-text index (clipboard_history_fts) for millisecond substring search on 10k-100k+ rows
-/// - Bounded LIMIT scan fallback for 1-2 char short queries & badge aliases
+/// - Bounded LIMIT scan fallback for 1-2 char short queries
 /// </summary>
 public sealed class HistoryDatabase : IDisposable
 {
@@ -56,11 +56,6 @@ public sealed class HistoryDatabase : IDisposable
     private static readonly JsonSerializerOptions LegacyJsonOpts = new()
     {
         PropertyNameCaseInsensitive = true
-    };
-
-    private static readonly HashSet<string> MetaAliasTokens = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "置顶", "html", "富文本", "文本", "图片", "待补发", "未同步", "失败", "收", "发", "局域网", "中转"
     };
 
     private readonly string _dbPath;
@@ -554,7 +549,7 @@ public sealed class HistoryDatabase : IDisposable
 
         foreach (var tok in tokens)
         {
-            if (FtsMode == HistoryFtsMode.Trigram && tok.Length >= 3 && !MetaAliasTokens.Contains(tok))
+            if (FtsMode == HistoryFtsMode.Trigram && tok.Length >= 3)
                 ftsTokens.Add(tok);
             else
                 filterTokens.Add(tok);
@@ -598,25 +593,7 @@ public sealed class HistoryDatabase : IDisposable
             var tok = filterTokens[i];
             var paramName = $"@tok{i}";
             cmd.Parameters.AddWithValue(paramName, $"%{EscapeLike(tok)}%");
-
-            var textMatch = $"(h.preview_text LIKE {paramName} ESCAPE '\\' OR h.sender_name LIKE {paramName} ESCAPE '\\' OR h.transport_label LIKE {paramName} ESCAPE '\\' OR b.full_text LIKE {paramName} ESCAPE '\\')";
-
-            var aliasClause = tok.ToLowerInvariant() switch
-            {
-                "置顶" => $"(h.is_pinned = 1 OR {textMatch})",
-                "html" => $"(h.has_html = 1 OR {textMatch})",
-                "富文本" => $"(h.has_rtf = 1 OR {textMatch})",
-                "图片" => $"(h.kind = 'image' OR {textMatch})",
-                "文本" => $"(h.kind = 'text' OR {textMatch})",
-                "待补发" => $"(h.is_pending_backfill = 1 OR {textMatch})",
-                "未同步" => $"((h.is_error = 1 AND h.is_pending_backfill = 0) OR {textMatch})",
-                "失败" => $"(h.status_label = '失败' OR {textMatch})",
-                "收" => $"(h.is_incoming = 1 OR {textMatch})",
-                "发" => $"(h.is_incoming = 0 OR {textMatch})",
-                _ => textMatch
-            };
-
-            where.Add(aliasClause);
+            where.Add($"(h.preview_text LIKE {paramName} ESCAPE '\\' OR h.sender_name LIKE {paramName} ESCAPE '\\' OR b.full_text LIKE {paramName} ESCAPE '\\')");
         }
 
         if (where.Count > 0)

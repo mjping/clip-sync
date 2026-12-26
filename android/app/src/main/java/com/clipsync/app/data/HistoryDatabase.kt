@@ -37,10 +37,6 @@ data class PlannedHistoryQuery(
 object HistoryQueryPlanner {
     const val MAX_PREVIEW_CHARS = 200
 
-    private val metaAliasTokens = setOf(
-        "置顶", "html", "富文本", "文本", "图片", "待补发", "未同步", "失败", "收", "发", "局域网", "中转"
-    )
-
     fun truncatePreview(text: String?): String {
         if (text.isNullOrEmpty()) return ""
         val single = text.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ').trim()
@@ -67,7 +63,7 @@ object HistoryQueryPlanner {
         val ftsTokens = ArrayList<String>()
         val filterTokens = ArrayList<String>()
         for (tok in tokens) {
-            if (ftsMode == HistoryFtsMode.TRIGRAM && tok.length >= 3 && tok.lowercase() !in metaAliasTokens) {
+            if (ftsMode == HistoryFtsMode.TRIGRAM && tok.length >= 3) {
                 ftsTokens.add(tok)
             } else {
                 filterTokens.add(tok)
@@ -106,23 +102,8 @@ object HistoryQueryPlanner {
 
         for (tok in filterTokens) {
             val likeArg = "%${escapeLike(tok)}%"
-            val textMatch =
-                "(h.preview_text LIKE ? ESCAPE '\\' OR h.sender_name LIKE ? ESCAPE '\\' OR h.transport_label LIKE ? ESCAPE '\\' OR b.full_text LIKE ? ESCAPE '\\')"
-            val clause = when (tok.lowercase()) {
-                "置顶" -> "(h.is_pinned = 1 OR $textMatch)"
-                "html" -> "(h.has_html = 1 OR $textMatch)"
-                "富文本" -> "(h.has_rtf = 1 OR $textMatch)"
-                "图片" -> "(h.kind = 'image' OR $textMatch)"
-                "文本" -> "(h.kind = 'text' OR $textMatch)"
-                "待补发" -> "(h.is_pending_backfill = 1 OR $textMatch)"
-                "未同步" -> "((h.is_error = 1 AND h.is_pending_backfill = 0) OR $textMatch)"
-                "失败" -> "(h.status_label = '失败' OR $textMatch)"
-                "收" -> "(h.is_incoming = 1 OR $textMatch)"
-                "发" -> "(h.is_incoming = 0 OR $textMatch)"
-                else -> textMatch
-            }
-            where.add(clause)
-            repeat(4) { args.add(likeArg) }
+            where.add("(h.preview_text LIKE ? ESCAPE '\\' OR h.sender_name LIKE ? ESCAPE '\\' OR b.full_text LIKE ? ESCAPE '\\')")
+            repeat(3) { args.add(likeArg) }
         }
 
         if (where.isNotEmpty()) {

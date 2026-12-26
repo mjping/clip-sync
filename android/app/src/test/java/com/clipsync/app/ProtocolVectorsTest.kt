@@ -538,20 +538,30 @@ class ProtocolVectorsTest {
             assertEquals(2, kept)
             assertEquals(listOf("u1", "p1"), pinStore.items.value.map { it.eventId })
 
-            // Verify SQLite FTS5 trigram query planner vs short-token and meta-alias fallback
+            // Verify SQLite FTS5 trigram query planner vs short-token fallback (no status/direction alias pollution)
             val trigramPlan = HistoryQueryPlanner.buildQuery("订单9527 ClipSync", "text", 100, 0, HistoryFtsMode.TRIGRAM)
             assertTrue(trigramPlan.usesFtsTrigram)
             assertTrue(trigramPlan.sql.contains("clipboard_history_fts MATCH ?"))
             assertTrue(trigramPlan.args.contains("\"订单9527\" AND \"ClipSync\""))
 
             val shortPlan = HistoryQueryPlanner.buildQuery("密码", "all", 100, 0, HistoryFtsMode.TRIGRAM)
+            val shortWhere = shortPlan.sql.substringAfter("WHERE ").substringBefore(" ORDER BY")
             assertFalse(shortPlan.usesFtsTrigram)
             assertTrue(shortPlan.sql.contains("LEFT JOIN clipboard_history_body b"))
+            assertFalse(shortWhere.contains("transport_label"))
             assertTrue(shortPlan.sql.contains("LIMIT ? OFFSET ?"))
 
-            val aliasPlan = HistoryQueryPlanner.buildQuery("置顶", "all", 100, 0, HistoryFtsMode.TRIGRAM)
-            assertFalse(aliasPlan.usesFtsTrigram)
-            assertTrue(aliasPlan.sql.contains("h.is_pinned = 1"))
+            // Status / direction words must be searched as plain text only (never as metadata clauses in WHERE)
+            val dirPlan = HistoryQueryPlanner.buildQuery("收", "all", 100, 0, HistoryFtsMode.TRIGRAM)
+            val dirWhere = dirPlan.sql.substringAfter("WHERE ").substringBefore(" ORDER BY")
+            assertFalse(dirWhere.contains("is_incoming"))
+            assertFalse(dirWhere.contains("is_pinned"))
+
+            val statusPlan = HistoryQueryPlanner.buildQuery("未同步", "all", 100, 0, HistoryFtsMode.TRIGRAM)
+            val statusWhere = statusPlan.sql.substringAfter("WHERE ").substringBefore(" ORDER BY")
+            assertTrue(statusPlan.usesFtsTrigram)
+            assertFalse(statusWhere.contains("is_error"))
+            assertFalse(statusWhere.contains("is_pending_backfill"))
         } finally {
             tempDir.deleteRecursively()
         }
