@@ -6,6 +6,8 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -44,6 +46,7 @@ public partial class MainWindow : Window
         _settings = initialSettings;
         _history.CollectionChanged += OnHistoryCollectionChanged;
         HistoryList.ItemsSource = _history;
+        AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
         LoadSettingsIntoForm(initialSettings);
         UpdateHistoryEmptyState();
     }
@@ -155,6 +158,55 @@ public partial class MainWindow : Window
     private void OnHideToTrayClick(object sender, RoutedEventArgs e)
     {
         Hide();
+    }
+
+    private static void OnAnyContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        if (e.OriginalSource is not DependencyObject source) return;
+        var target = FindAncestorOrSelf<System.Windows.Controls.TextBox>(source);
+        if (target?.ContextMenu is not { } menu) return;
+
+        var isMouse = e.CursorLeft >= 0 && e.CursorTop >= 0;
+        var dipPos = isMouse
+            ? Mouse.GetPosition(target)
+            : new System.Windows.Point(0, target.ActualHeight);
+        var dpi = VisualTreeHelper.GetDpi(target);
+
+        e.Handled = true;
+        target.Focus();
+        menu.IsOpen = false;
+        menu.PlacementTarget = target;
+        menu.Placement = PlacementMode.Custom;
+        menu.HorizontalOffset = 0;
+        menu.VerticalOffset = 0;
+        menu.CustomPopupPlacementCallback = (popupSize, _, _) =>
+        {
+            var shadowLeft = 12.0 * dpi.DpiScaleX;
+            var shadowTop = 8.0 * dpi.DpiScaleY;
+            var anchorX = dipPos.X * dpi.DpiScaleX;
+            var anchorY = dipPos.Y * dpi.DpiScaleY;
+            return
+            [
+                new CustomPopupPlacement(
+                    new System.Windows.Point(anchorX - shadowLeft, anchorY - shadowTop),
+                    PopupPrimaryAxis.Horizontal),
+                new CustomPopupPlacement(
+                    new System.Windows.Point(anchorX - popupSize.Width + shadowLeft, anchorY - shadowTop),
+                    PopupPrimaryAxis.Horizontal)
+            ];
+        };
+        menu.IsOpen = true;
+    }
+
+    private static T? FindAncestorOrSelf<T>(DependencyObject current) where T : DependencyObject
+    {
+        var node = current;
+        while (node is not null)
+        {
+            if (node is T match) return match;
+            node = VisualTreeHelper.GetParent(node);
+        }
+        return null;
     }
 
     private void RefreshQrCode(string? lanEndpoint)
