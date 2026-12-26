@@ -40,6 +40,7 @@ public partial class App : System.Windows.Application
         _mainWindow.SettingsSaved += OnSettingsSaved;
         _mainWindow.HistoryRecopyRequested += OnHistoryRecopyRequested;
         _mainWindow.FilesSendRequested += paths => _ = SendFilesAsync(paths);
+        _mainWindow.FileCancelRequested += transferId => _syncEngine?.CancelFileTransfer(transferId);
 
         _trayIcon = new TrayIconHost(_settings.AutoStart);
         _trayIcon.OpenRequested += ShowMainWindow;
@@ -123,18 +124,12 @@ public partial class App : System.Windows.Application
     {
         if (_syncEngine is null || paths.Count == 0) return;
 
-        var sentCount = 0;
         foreach (var path in paths)
         {
             var err = await _syncEngine.SendFileAsync(path).ConfigureAwait(true);
             if (err is not null)
                 _mainWindow?.ShowNotice(err);
-            else
-                sentCount++;
         }
-
-        if (sentCount > 0)
-            _mainWindow?.ShowNotice(sentCount == 1 ? "文件发送完成" : $"已完成 {sentCount} 个文件发送");
     }
 
     private async void OnHistoryRecopyRequested(SyncHistoryItem item)

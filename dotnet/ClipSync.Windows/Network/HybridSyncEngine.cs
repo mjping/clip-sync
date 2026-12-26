@@ -41,6 +41,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private LanWsServer? _lanServer;
     private LanUdpDiscovery? _udpDiscovery;
     private ManagedWsClient? _relayClient;
+    private FileStreamTransferManager? _fileTransferManager;
     private EncryptedBlobEnvelope? _latestEnvelope;
     private bool _syncEnabled;
     private bool _disposed;
@@ -63,6 +64,17 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     public void Start()
     {
+        _fileTransferManager = new FileStreamTransferManager(
+            _keys,
+            _settings.DeviceId,
+            _settings.DeviceName,
+            () => _settings.FileDownloadDir,
+            GetLanStreamChannels,
+            GetRelayStreamChannel,
+            _dedup);
+        _fileTransferManager.FileTransferAdded += item => FileTransferAdded?.Invoke(item);
+        _fileTransferManager.RemoteFileReceived += item => RemoteFileReceived?.Invoke(item);
+
         _lanServer = new LanWsServer(
             _settings.LanWsPort,
             _settings.DeviceId,
@@ -70,9 +82,25 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _keys,
             GetLatestEnvelope);
         _lanServer.PeersChanged += EmitStatus;
+        _lanServer.PeerDisconnected += peerId => _fileTransferManager?.OnChannelDisconnected($"lan-in:{peerId}");
         _lanServer.AckReceived += HandleAck;
         _lanServer.EnvelopeReceived += (env, peerId, replyAck) =>
             _ = HandleIncomingEnvelopeAsync(env, "局域网", replyAck);
+        _lanServer.FileOfferReceived += (offer, peerId, conn) =>
+        {
+            var ch = new StreamTransportChannel(
+                $"lan-in:{peerId}",
+                "局域网",
+                IsLan: true,
+                [peerId],
+                async (text, ct) => { try { await conn.SendTextAsync(text, ct).ConfigureAwait(false); return true; } catch { return false; } },
+                async (bin, ct) => { try { await conn.SendBinaryAsync(bin, ct).ConfigureAwait(false); return true; } catch { return false; } });
+            _fileTransferManager?.HandleIncomingOffer(offer, ch);
+        };
+        _lanServer.FileChunkReceived += (frame, _) => _fileTransferManager?.HandleIncomingChunk(frame);
+        _lanServer.FileDoneReceived += (done, _) => _fileTransferManager?.HandleIncomingDone(done);
+        _lanServer.FileAckReceived += (ack, peerId) => _fileTransferManager?.HandleIncomingAck(ack, $"lan-in:{peerId}");
+        _lanServer.FileCancelReceived += (cancel, _) => _fileTransferManager?.HandleIncomingCancel(cancel);
         _lanServer.Start();
 
         _udpDiscovery = new LanUdpDiscovery(
@@ -97,11 +125,25 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 _settings.RelayToken,
                 GetLatestMetaTuple);
             _relayClient.StateChanged += (_, _) => EmitStatus();
-            _relayClient.PeersChanged += _ => EmitStatus();
+            _relayClient.PeersChanged += peers =>
+            {
+                _fileTransferManager?.OnRelayPeersUpdated(peers);
+                EmitStatus();
+            };
+            _relayClient.SessionDisconnected += () => _fileTransferManager?.OnChannelDisconnected("relay");
             _relayClient.AckReceived += HandleAck;
             _relayClient.Authenticated += authOk => _ = HandleAuthenticatedAsync(_relayClient, authOk);
             _relayClient.EnvelopeReceived += env =>
                 _ = HandleIncomingEnvelopeAsync(env, "中转", (ack, ct) => _relayClient.SendControlAsync(ack, ct));
+            _relayClient.FileOfferReceived += offer =>
+            {
+                var ch = GetRelayStreamChannel();
+                if (ch is not null) _fileTransferManager?.HandleIncomingOffer(offer, ch);
+            };
+            _relayClient.FileChunkReceived += frame => _fileTransferManager?.HandleIncomingChunk(frame);
+            _relayClient.FileDoneReceived += done => _fileTransferManager?.HandleIncomingDone(done);
+            _relayClient.FileAckReceived += ack => _fileTransferManager?.HandleIncomingAck(ack, "relay");
+            _relayClient.FileCancelReceived += cancel => _fileTransferManager?.HandleIncomingCancel(cancel);
             _relayClient.Start();
         }
 
@@ -249,76 +291,16 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
     }
 
-    public async Task<string?> SendFileAsync(string localFilePath)
+    public Task<string?> SendFileAsync(string localFilePath)
     {
-        if (_disposed) return "同步服务已停止";
-        if (string.IsNullOrWhiteSpace(localFilePath) || !File.Exists(localFilePath))
-            return "文件不存在";
+        if (_disposed || _fileTransferManager is null)
+            return Task.FromResult<string?>("同步服务已停止");
+        return _fileTransferManager.SendFileAsync(localFilePath);
+    }
 
-        var info = new FileInfo(localFilePath);
-        if (info.Length == 0)
-            return $"无法发送空文件：{info.Name}";
-        if (info.Length > ProtocolConstants.MaxFileBytes)
-            return $"文件超过 50 MB 上限：{info.Name} ({FileSaveHelper.FormatSize(info.Length)})";
-
-        byte[] bytes;
-        try
-        {
-            bytes = await File.ReadAllBytesAsync(localFilePath).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            return $"读取文件失败：{ex.Message}";
-        }
-
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var eventId = EventIdGenerator.Next();
-        var mime = FileSaveHelper.GuessMimeFromFileName(info.Name);
-        var payload = ClipboardPayload.CreateFile(eventId, _settings.DeviceId, _settings.DeviceName, nowMs, info.Name, mime, bytes);
-
-        _dedup.TryMarkSeen(eventId);
-        var envelope = SyncCrypto.EncryptPayload(_keys, payload);
-
-        var transferItem = new FileTransferItem(
-            eventId,
-            DateTime.Now,
-            isIncoming: false,
-            payload.FileName ?? info.Name,
-            payload.Mime,
-            _settings.DeviceName,
-            localFilePath,
-            bytes.Length,
-            "发送中",
-            "传输中...");
-        FileTransferAdded?.Invoke(transferItem);
-
-        var delivery = await DeliverEnvelopeAsync(envelope, ProtocolConstants.KindFile).ConfigureAwait(false);
-
-        if (delivery.AckedLanCount > 0 && delivery.SentToRelay)
-        {
-            transferItem.TransportLabel = "局域网+中转";
-            transferItem.StatusLabel = "已送达";
-        }
-        else if (delivery.AckedLanCount > 0)
-        {
-            transferItem.TransportLabel = "局域网";
-            transferItem.StatusLabel = "已直连送达";
-        }
-        else if (delivery.SentToRelay)
-        {
-            transferItem.TransportLabel = "中转";
-            transferItem.StatusLabel = delivery.RelayPeerCount > 0 ? "已通过中转发送" : "中转在线但无对端";
-            transferItem.IsError = delivery.RelayPeerCount == 0;
-        }
-        else
-        {
-            transferItem.TransportLabel = "离线";
-            transferItem.StatusLabel = "无在线设备，发送失败";
-            transferItem.IsError = true;
-            return $"未找到在线设备，未能发送：{info.Name}";
-        }
-
-        return null;
+    public void CancelFileTransfer(string transferId)
+    {
+        _fileTransferManager?.CancelTransfer(transferId);
     }
 
     private sealed record DeliveryResult(int LanTargetCount, int AckedLanCount, bool SentToRelay, int RelayPeerCount);
@@ -561,11 +543,28 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             return;
         }
 
+        var channelId = $"lan-out:{packet.DeviceId}";
         client.StateChanged += (_, _) => EmitStatus();
+        client.SessionDisconnected += () => _fileTransferManager?.OnChannelDisconnected(channelId);
         client.AckReceived += HandleAck;
         client.Authenticated += authOk => _ = HandleAuthenticatedAsync(client, authOk);
         client.EnvelopeReceived += env =>
             _ = HandleIncomingEnvelopeAsync(env, "局域网", (ack, ct) => client.SendControlAsync(ack, ct));
+        client.FileOfferReceived += offer =>
+        {
+            var ch = new StreamTransportChannel(
+                channelId,
+                "局域网",
+                IsLan: true,
+                [packet.DeviceId],
+                client.SendTextRawAsync,
+                client.SendBinaryFrameAsync);
+            _fileTransferManager?.HandleIncomingOffer(offer, ch);
+        };
+        client.FileChunkReceived += frame => _fileTransferManager?.HandleIncomingChunk(frame);
+        client.FileDoneReceived += done => _fileTransferManager?.HandleIncomingDone(done);
+        client.FileAckReceived += ack => _fileTransferManager?.HandleIncomingAck(ack, channelId);
+        client.FileCancelReceived += cancel => _fileTransferManager?.HandleIncomingCancel(cancel);
         client.Start();
     }
 
@@ -625,6 +624,55 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         return targets;
     }
 
+    private List<StreamTransportChannel> GetLanStreamChannels()
+    {
+        var channels = new List<StreamTransportChannel>();
+        var added = new HashSet<string>(StringComparer.Ordinal);
+
+        if (_lanServer is not null)
+        {
+            foreach (var peer in _lanServer.GetConnectedPeers())
+            {
+                if (!added.Add(peer.DeviceId)) continue;
+                var conn = peer.Connection;
+                channels.Add(new StreamTransportChannel(
+                    $"lan-in:{peer.DeviceId}",
+                    "局域网",
+                    IsLan: true,
+                    [peer.DeviceId],
+                    async (text, ct) => { try { await conn.SendTextAsync(text, ct).ConfigureAwait(false); return true; } catch { return false; } },
+                    async (bin, ct) => { try { await conn.SendBinaryAsync(bin, ct).ConfigureAwait(false); return true; } catch { return false; } }));
+            }
+        }
+
+        foreach (var (peerId, client) in _outboundLanPeers)
+        {
+            if (!client.IsReady || !added.Add(peerId)) continue;
+            channels.Add(new StreamTransportChannel(
+                $"lan-out:{peerId}",
+                "局域网",
+                IsLan: true,
+                [peerId],
+                client.SendTextRawAsync,
+                client.SendBinaryFrameAsync));
+        }
+
+        return channels;
+    }
+
+    private StreamTransportChannel? GetRelayStreamChannel()
+    {
+        if (_relayClient is not { IsReady: true }) return null;
+        var peerIds = _relayClient.Peers.Select(p => p.DeviceId).ToList();
+        return new StreamTransportChannel(
+            "relay",
+            "中转",
+            IsLan: false,
+            peerIds,
+            _relayClient.SendTextRawAsync,
+            _relayClient.SendBinaryFrameAsync);
+    }
+
     private EncryptedBlobEnvelope? GetLatestEnvelope()
     {
         lock (_latestGate) return _latestEnvelope;
@@ -672,6 +720,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         NetworkChange.NetworkAvailabilityChanged -= OnOsNetworkAvailabilityChanged;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
 
+        if (_fileTransferManager is not null) await _fileTransferManager.DisposeAsync().ConfigureAwait(false);
         if (_udpDiscovery is not null) await _udpDiscovery.DisposeAsync().ConfigureAwait(false);
         if (_lanServer is not null) await _lanServer.DisposeAsync().ConfigureAwait(false);
         if (_relayClient is not null) await _relayClient.DisposeAsync().ConfigureAwait(false);

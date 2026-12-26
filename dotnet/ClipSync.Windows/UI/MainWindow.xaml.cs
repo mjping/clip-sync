@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -32,6 +33,9 @@ public partial class MainWindow : Window
 
     private readonly ObservableCollection<SyncHistoryItem> _history = [];
     private readonly ObservableCollection<FileTransferItem> _files = [];
+    private readonly ICollectionView _historyView;
+    private string _historySearchQuery = string.Empty;
+    private string _historyKindFilter = "all"; // "all" | "text" | "image"
     private AppSettings _settings;
     private string _currentGroupId = string.Empty;
     private string _currentPairingUri = string.Empty;
@@ -42,6 +46,7 @@ public partial class MainWindow : Window
     public event Action<AppSettings>? SettingsSaved;
     public event Action<SyncHistoryItem>? HistoryRecopyRequested;
     public event Action<IReadOnlyList<string>>? FilesSendRequested;
+    public event Action<string>? FileCancelRequested;
 
     public MainWindow(AppSettings initialSettings)
     {
@@ -49,9 +54,12 @@ public partial class MainWindow : Window
         Icon = CreateAppWindowIcon();
         _settings = initialSettings;
 
+        _historyView = CollectionViewSource.GetDefaultView(_history);
+        _historyView.Filter = MatchesHistoryFilter;
+
         _history.CollectionChanged += (_, _) => UpdateHistoryEmptyState();
         _files.CollectionChanged += (_, _) => UpdateFilesEmptyState();
-        HistoryList.ItemsSource = _history;
+        HistoryList.ItemsSource = _historyView;
         FileList.ItemsSource = _files;
 
         AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
@@ -87,6 +95,11 @@ public partial class MainWindow : Window
 
             PauseButtonLabel.Text = syncEnabled ? "暂停" : "恢复";
             PauseButtonIcon.Text = syncEnabled ? "\uE769" : "\uE768";
+
+            var showReconnect = snapshot.Level is TrayStatusLevel.Connecting or TrayStatusLevel.Error or TrayStatusLevel.Idle;
+            ReconnectButton.Visibility = showReconnect ? Visibility.Visible : Visibility.Collapsed;
+            ReconnectCol.Width = showReconnect ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            ActionGapCol.Width = showReconnect ? new GridLength(6) : new GridLength(0);
 
             var (dotColor, haloColor) = snapshot.Level switch
             {
@@ -156,12 +169,110 @@ public partial class MainWindow : Window
         });
     }
 
+    private bool MatchesHistoryFilter(object obj)
+    {
+        if (obj is not SyncHistoryItem item) return false;
+
+        if (_historyKindFilter == ProtocolConstants.KindText && item.Kind != ProtocolConstants.KindText)
+            return false;
+        if (_historyKindFilter == ProtocolConstants.KindImage && item.Kind != ProtocolConstants.KindImage)
+            return false;
+
+        if (string.IsNullOrWhiteSpace(_historySearchQuery))
+            return true;
+
+        var tokens = _historySearchQuery.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (var token in tokens)
+        {
+            var matched =
+                (!string.IsNullOrEmpty(item.FullText) && item.FullText.Contains(token, StringComparison.OrdinalIgnoreCase)) ||
+                item.PreviewText.Contains(token, StringComparison.OrdinalIgnoreCase) ||
+                item.SenderName.Contains(token, StringComparison.OrdinalIgnoreCase) ||
+                item.TransportLabel.Contains(token, StringComparison.OrdinalIgnoreCase) ||
+                item.KindBadge.Contains(token, StringComparison.OrdinalIgnoreCase) ||
+                item.DirectionBadge.Contains(token, StringComparison.OrdinalIgnoreCase) ||
+                item.TimeLabel.Contains(token, StringComparison.OrdinalIgnoreCase);
+            if (!matched)
+                return false;
+        }
+
+        return true;
+    }
+
     private void UpdateHistoryEmptyState()
     {
-        var hasItems = _history.Count > 0;
-        HistoryCountText.Text = _history.Count.ToString();
-        HistoryList.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
-        EmptyHistoryState.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
+        var totalCount = _history.Count;
+        var filteredCount = 0;
+        foreach (var _ in _historyView) filteredCount++;
+
+        var isFiltering = !string.IsNullOrWhiteSpace(_historySearchQuery) || _historyKindFilter != "all";
+
+        HistoryCountText.Text = totalCount.ToString();
+        HistoryList.Visibility = filteredCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        EmptyHistoryState.Visibility = filteredCount > 0 ? Visibility.Collapsed : Visibility.Visible;
+
+        if (isFiltering && totalCount > 0)
+        {
+            HistorySubheaderText.Text = $"找到 {filteredCount} / {totalCount} 条匹配记录 · 点击任意卡片可重新复制到剪贴板";
+            EmptyHistoryIcon.Text = "\uE721";
+            EmptyHistoryTitle.Text = "未找到匹配的剪贴板记录";
+            EmptyHistorySubtitle.Text = "试试更换关键词或切换类型筛选（在搜索框按 Esc 可快速清空）。";
+        }
+        else
+        {
+            HistorySubheaderText.Text = "点击任意卡片可重新复制到本机剪贴板（最多保留 50 条，图片 ≤10MB）";
+            EmptyHistoryIcon.Text = "\uE77F";
+            EmptyHistoryTitle.Text = "暂无剪贴板同步记录";
+            EmptyHistorySubtitle.Text = "在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。";
+        }
+    }
+
+    private void OnHistorySearchTextChanged(object sender, TextChangedEventArgs e)
+    {
+        _historySearchQuery = HistorySearchBox.Text.Trim();
+        ClearHistorySearchButton.Visibility = string.IsNullOrEmpty(HistorySearchBox.Text)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        _historyView.Refresh();
+        UpdateHistoryEmptyState();
+    }
+
+    private void OnHistorySearchKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && !string.IsNullOrEmpty(HistorySearchBox.Text))
+        {
+            HistorySearchBox.Clear();
+            e.Handled = true;
+        }
+    }
+
+    private void OnClearHistorySearchClick(object sender, RoutedEventArgs e)
+    {
+        HistorySearchBox.Clear();
+        HistorySearchBox.Focus();
+    }
+
+    private void OnHistoryFilterChanged(object sender, RoutedEventArgs e)
+    {
+        if (_historyView is null) return;
+        _historyKindFilter = FilterTextBtn.IsChecked == true
+            ? ProtocolConstants.KindText
+            : FilterImageBtn.IsChecked == true
+                ? ProtocolConstants.KindImage
+                : "all";
+        _historyView.Refresh();
+        UpdateHistoryEmptyState();
+    }
+
+    private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.F && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        {
+            NavClipboard.IsChecked = true;
+            HistorySearchBox.Focus();
+            HistorySearchBox.SelectAll();
+            e.Handled = true;
+        }
     }
 
     private void UpdateFilesEmptyState()
@@ -185,7 +296,7 @@ public partial class MainWindow : Window
         (PageTitleText.Text, PageSubtitleText.Text) = NavClipboard.IsChecked == true
             ? ("剪贴板同步", "纯文本与图片静默双向加密同步")
             : NavFiles.IsChecked == true
-                ? ("文件传输", "支持拖拽或多选发送，单文件上限 50 MB")
+                ? ("文件传输", "支持拖拽或多选流式发送，无文件大小上限")
                 : NavPairing.IsChecked == true
                     ? ("设备配对", "扫码快速建立端到端加密信任组")
                     : ("系统设置", "常规、接收路径、安全密钥与中转配置");
@@ -203,7 +314,7 @@ public partial class MainWindow : Window
     {
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
-            Title = "选择要发送到手机的文件（单文件 ≤ 50 MB）",
+            Title = "选择要发送到手机的文件",
             Multiselect = true,
             CheckFileExists = true
         };
@@ -282,8 +393,19 @@ public partial class MainWindow : Window
 
     private void OnClearFilesClick(object sender, RoutedEventArgs e)
     {
-        _files.Clear();
-        ShowNotice("已清空文件传输记录（本地已保存文件不受影响）");
+        for (var i = _files.Count - 1; i >= 0; i--)
+        {
+            if (!_files[i].IsInProgress)
+                _files.RemoveAt(i);
+        }
+        ShowNotice("已清空已完成的文件记录（传输中及本地文件不受影响）");
+    }
+
+    private void OnCancelFileTransferClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
+        FileCancelRequested?.Invoke(item.EventId);
+        ShowNotice($"正在取消传输 {item.FileName}...");
     }
 
     private void OnOpenFileClick(object sender, RoutedEventArgs e)
@@ -410,25 +532,202 @@ public partial class MainWindow : Window
         try
         {
             if (string.IsNullOrWhiteSpace(_settings.SyncKey)) return;
-            _currentPairingUri = PairingUri.Encode(_settings.SyncKey, _settings.RelayUrl, _settings.RelayToken, lanEndpoint);
+            var nextUri = PairingUri.Encode(_settings.SyncKey, _settings.RelayUrl, _settings.RelayToken, lanEndpoint);
+            if (string.Equals(nextUri, _currentPairingUri, StringComparison.Ordinal) && QrCodeImage.Source is not null)
+                return;
+            _currentPairingUri = nextUri;
 
             using var gen = new QRCodeGenerator();
-            using var data = gen.CreateQrCode(_currentPairingUri, QRCodeGenerator.ECCLevel.M);
-            using var pngCode = new PngByteQRCode(data);
-            var pngBytes = pngCode.GetGraphic(8);
-
-            using var ms = new MemoryStream(pngBytes, writable: false);
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.StreamSource = ms;
-            bmp.EndInit();
-            bmp.Freeze();
-            QrCodeImage.Source = bmp;
+            using var data = gen.CreateQrCode(_currentPairingUri, QRCodeGenerator.ECCLevel.H);
+            QrCodeImage.Source = RenderStyledQrCode(data);
         }
         catch
         {
             // Ignore transient QR render failure.
+        }
+    }
+
+    private static BitmapImage RenderStyledQrCode(QRCodeData data)
+    {
+        var matrix = data.ModuleMatrix;
+        var rawSize = matrix.Count;
+
+        // Trim QRCoder's built-in quiet zone so we control exact balanced padding
+        var minIdx = rawSize;
+        var maxIdx = -1;
+        for (var r = 0; r < rawSize; r++)
+        {
+            for (var c = 0; c < rawSize; c++)
+            {
+                if (matrix[r][c])
+                {
+                    if (r < minIdx) minIdx = r;
+                    if (c < minIdx) minIdx = c;
+                    if (r > maxIdx) maxIdx = r;
+                    if (c > maxIdx) maxIdx = c;
+                }
+            }
+        }
+
+        if (maxIdx < minIdx)
+        {
+            minIdx = 0;
+            maxIdx = rawSize - 1;
+        }
+
+        var activeModules = maxIdx - minIdx + 1;
+        const int quietModules = 2;
+        var totalModules = activeModules + quietModules * 2;
+        const int canvasPx = 540;
+        var cell = (float)canvasPx / totalModules;
+        var origin = quietModules * cell;
+
+        // Center logo cutout (~21% of active QR width, ~4.4% of area; well inside ECC-H 30% tolerance)
+        var logoModules = (int)Math.Floor(activeModules * 0.21);
+        if (logoModules % 2 == 0) logoModules--;
+        logoModules = Math.Clamp(logoModules, 5, 11);
+        var logoStart = (activeModules - logoModules) / 2;
+        var logoEnd = logoStart + logoModules - 1;
+
+        using var bmp = new Bitmap(canvasPx, canvasPx);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.Clear(System.Drawing.Color.White);
+
+            var darkNavy = System.Drawing.Color.FromArgb(15, 23, 42);      // #0F172A
+            var brandEmerald = System.Drawing.Color.FromArgb(4, 120, 87);  // #047857 (5.5:1 contrast for reliable scanning)
+
+            using var darkBrush = new SolidBrush(darkNavy);
+            using var emeraldBrush = new SolidBrush(brandEmerald);
+
+            bool IsInFinder(int r, int c) =>
+                (r < 7 && c < 7) ||
+                (r < 7 && c >= activeModules - 7) ||
+                (r >= activeModules - 7 && c < 7);
+
+            bool IsInLogoCutout(int r, int c) =>
+                r >= logoStart && r <= logoEnd && c >= logoStart && c <= logoEnd;
+
+            // 1. Draw rounded data modules
+            var dotInset = cell * 0.08f;
+            var dotSize = cell - dotInset * 2f;
+            var dotRadius = dotSize * 0.34f;
+            for (var r = 0; r < activeModules; r++)
+            {
+                for (var c = 0; c < activeModules; c++)
+                {
+                    if (!matrix[minIdx + r][minIdx + c]) continue;
+                    if (IsInFinder(r, c) || IsInLogoCutout(r, c)) continue;
+
+                    var rect = new RectangleF(origin + c * cell + dotInset, origin + r * cell + dotInset, dotSize, dotSize);
+                    using var path = CreateRoundedRectPath(rect, dotRadius);
+                    g.FillPath(darkBrush, path);
+                }
+            }
+
+            // 2. Draw crisp rounded finder eyes (dark navy outer ring + brand emerald inner core)
+            DrawFinderEye(g, origin, origin, cell, darkNavy, brandEmerald);
+            DrawFinderEye(g, origin + (activeModules - 7) * cell, origin, cell, darkNavy, brandEmerald);
+            DrawFinderEye(g, origin, origin + (activeModules - 7) * cell, cell, darkNavy, brandEmerald);
+
+            // 3. Draw centered ClipSync brand emblem badge
+            var badgeOuterSize = logoModules * cell;
+            var badgeX = origin + logoStart * cell;
+            var badgeY = origin + logoStart * cell;
+            var outerRect = new RectangleF(badgeX, badgeY, badgeOuterSize, badgeOuterSize);
+
+            using (var whiteBg = CreateRoundedRectPath(outerRect, badgeOuterSize * 0.26f))
+            using (var whiteBrush = new SolidBrush(System.Drawing.Color.White))
+            using (var haloPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(209, 250, 229), Math.Max(2f, cell * 0.18f)))
+            {
+                g.FillPath(whiteBrush, whiteBg);
+                g.DrawPath(haloPen, whiteBg);
+            }
+
+            var pad = badgeOuterSize * 0.11f;
+            var innerRect = new RectangleF(badgeX + pad, badgeY + pad, badgeOuterSize - pad * 2f, badgeOuterSize - pad * 2f);
+            using (var iconBg = CreateRoundedRectPath(innerRect, innerRect.Width * 0.26f))
+            using (var gradBrush = new System.Drawing.Drawing2D.LinearGradientBrush(
+                       innerRect,
+                       System.Drawing.Color.FromArgb(0, 196, 149),
+                       System.Drawing.Color.FromArgb(0, 152, 114),
+                       LinearGradientMode.ForwardDiagonal))
+            {
+                g.FillPath(gradBrush, iconBg);
+            }
+
+            // Draw minimalist white clipboard silhouette inside emblem
+            var cx = innerRect.X + innerRect.Width / 2f;
+            var cy = innerRect.Y + innerRect.Height / 2f;
+            var boardW = innerRect.Width * 0.48f;
+            var boardH = innerRect.Height * 0.56f;
+            var boardRect = new RectangleF(cx - boardW / 2f, cy - boardH / 2f + innerRect.Height * 0.04f, boardW, boardH);
+            using (var boardPath = CreateRoundedRectPath(boardRect, boardW * 0.18f))
+            using (var boardPen = new System.Drawing.Pen(System.Drawing.Color.White, Math.Max(2.5f, innerRect.Width * 0.075f)))
+            {
+                g.DrawPath(boardPen, boardPath);
+            }
+
+            var clipW = innerRect.Width * 0.26f;
+            var clipH = innerRect.Height * 0.15f;
+            var clipRect = new RectangleF(cx - clipW / 2f, boardRect.Y - clipH * 0.52f, clipW, clipH);
+            using (var clipPath = CreateRoundedRectPath(clipRect, clipH * 0.4f))
+            using (var whiteBrush = new SolidBrush(System.Drawing.Color.White))
+            {
+                g.FillPath(whiteBrush, clipPath);
+            }
+
+            // Two crisp horizontal sync lines on the clipboard
+            using (var linePen = new System.Drawing.Pen(System.Drawing.Color.White, Math.Max(2f, innerRect.Width * 0.055f))
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round
+            })
+            {
+                var lineLeft = boardRect.X + boardRect.Width * 0.24f;
+                var lineRight = boardRect.Right - boardRect.Width * 0.24f;
+                var y1 = boardRect.Y + boardRect.Height * 0.44f;
+                var y2 = boardRect.Y + boardRect.Height * 0.68f;
+                g.DrawLine(linePen, lineLeft, y1, lineRight, y1);
+                g.DrawLine(linePen, lineLeft, y2, lineRight - boardRect.Width * 0.16f, y2);
+            }
+        }
+
+        using var ms = new MemoryStream();
+        bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+        ms.Position = 0;
+
+        var img = new BitmapImage();
+        img.BeginInit();
+        img.CacheOption = BitmapCacheOption.OnLoad;
+        img.StreamSource = ms;
+        img.EndInit();
+        img.Freeze();
+        return img;
+    }
+
+    private static void DrawFinderEye(
+        Graphics g,
+        float x,
+        float y,
+        float cell,
+        System.Drawing.Color outerColor,
+        System.Drawing.Color innerColor)
+    {
+        var outerRect = new RectangleF(x + cell * 0.5f, y + cell * 0.5f, cell * 6f, cell * 6f);
+        using (var outerPath = CreateRoundedRectPath(outerRect, cell * 1.45f))
+        using (var outerPen = new System.Drawing.Pen(outerColor, cell))
+        {
+            g.DrawPath(outerPen, outerPath);
+        }
+
+        var coreRect = new RectangleF(x + cell * 2f, y + cell * 2f, cell * 3f, cell * 3f);
+        using (var corePath = CreateRoundedRectPath(coreRect, cell * 0.85f))
+        using (var coreBrush = new SolidBrush(innerColor))
+        {
+            g.FillPath(coreBrush, corePath);
         }
     }
 

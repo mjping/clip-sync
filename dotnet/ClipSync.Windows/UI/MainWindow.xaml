@@ -13,6 +13,7 @@
         AllowDrop="True"
         DragOver="OnWindowDragOver"
         Drop="OnWindowDrop"
+        PreviewKeyDown="OnWindowPreviewKeyDown"
         Background="{StaticResource CanvasBrush}"
         Foreground="{StaticResource TextPrimaryBrush}"
         FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"
@@ -166,8 +167,8 @@
 
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="6"/>
+                                <ColumnDefinition x:Name="ReconnectCol" Width="*"/>
+                                <ColumnDefinition x:Name="ActionGapCol" Width="6"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
 
@@ -251,15 +252,91 @@
                 <Grid x:Name="ClipboardView" Margin="22,2,18,12">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
-                    <Grid Grid.Row="0" Margin="2,0,4,10">
+                    <!-- Search & Type Filter Bar -->
+                    <Grid Grid.Row="0" Margin="0,0,4,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0"
+
+                        <!-- Search Input with Leading Icon & Clear Button -->
+                        <Grid Grid.Column="0" Margin="0,0,8,0">
+                            <TextBox x:Name="HistorySearchBox"
+                                     Style="{StaticResource ModernTextBox}"
+                                     Height="34"
+                                     Padding="30,0,28,0"
+                                     Background="#FFFFFF"
+                                     FontSize="12.5"
+                                     Tag="搜索剪贴板内容、设备名... (Ctrl+F)"
+                                     TextChanged="OnHistorySearchTextChanged"
+                                     PreviewKeyDown="OnHistorySearchKeyDown"/>
+                            <TextBlock Text="&#xE721;"
+                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                       FontSize="12.5"
+                                       Foreground="#94A3B8"
+                                       HorizontalAlignment="Left"
+                                       VerticalAlignment="Center"
+                                       Margin="11,0,0,0"
+                                       IsHitTestVisible="False"/>
+                            <Button x:Name="ClearHistorySearchButton"
+                                    Content="&#xE711;"
+                                    Style="{StaticResource TitleBarIconButton}"
+                                    Width="24"
+                                    Height="24"
+                                    FontSize="9"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center"
+                                    Margin="0,0,5,0"
+                                    ToolTip="清空搜索 (Esc)"
+                                    Visibility="Collapsed"
+                                    Click="OnClearHistorySearchClick"/>
+                        </Grid>
+
+                        <!-- Compact Kind Filter Segmented Track -->
+                        <Border Grid.Column="1"
+                                Background="#E8EDF5"
+                                CornerRadius="10"
+                                Padding="3"
+                                Height="34"
+                                VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal">
+                                <RadioButton x:Name="FilterAllBtn"
+                                             GroupName="HistoryKindFilter"
+                                             Style="{StaticResource SegmentedTabButton}"
+                                             Content="全部"
+                                             FontSize="11.5"
+                                             Padding="10,0"
+                                             IsChecked="True"
+                                             Checked="OnHistoryFilterChanged"/>
+                                <RadioButton x:Name="FilterTextBtn"
+                                             GroupName="HistoryKindFilter"
+                                             Style="{StaticResource SegmentedTabButton}"
+                                             Content="文本"
+                                             FontSize="11.5"
+                                             Padding="10,0"
+                                             Checked="OnHistoryFilterChanged"/>
+                                <RadioButton x:Name="FilterImageBtn"
+                                             GroupName="HistoryKindFilter"
+                                             Style="{StaticResource SegmentedTabButton}"
+                                             Content="图片"
+                                             FontSize="11.5"
+                                             Padding="10,0"
+                                             Checked="OnHistoryFilterChanged"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <Grid Grid.Row="1" Margin="2,0,4,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="HistorySubheaderText"
+                                   Grid.Column="0"
                                    Text="点击任意卡片可重新复制到本机剪贴板（最多保留 50 条，图片 ≤10MB）"
                                    FontSize="12"
                                    Foreground="{StaticResource TextMutedBrush}"
@@ -273,7 +350,7 @@
 
                     <!-- Empty State -->
                     <Border x:Name="EmptyHistoryState"
-                            Grid.Row="1"
+                            Grid.Row="2"
                             Margin="0,2,4,2"
                             Background="{StaticResource SurfaceBrush}"
                             BorderBrush="{StaticResource BorderSubtleBrush}"
@@ -282,19 +359,22 @@
                             Padding="28">
                         <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
                             <Border Width="54" Height="54" CornerRadius="16" Background="{StaticResource AccentSoftBrush}" Margin="0,0,0,14">
-                                <TextBlock Text="&#xE77F;"
+                                <TextBlock x:Name="EmptyHistoryIcon"
+                                           Text="&#xE77F;"
                                            FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                                            FontSize="23"
                                            Foreground="{StaticResource AccentBrush}"
                                            HorizontalAlignment="Center"
                                            VerticalAlignment="Center"/>
                             </Border>
-                            <TextBlock Text="暂无剪贴板同步记录"
+                            <TextBlock x:Name="EmptyHistoryTitle"
+                                       Text="暂无剪贴板同步记录"
                                        FontSize="15"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}"
                                        HorizontalAlignment="Center"/>
-                            <TextBlock Text="在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。"
+                            <TextBlock x:Name="EmptyHistorySubtitle"
+                                       Text="在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。"
                                        FontSize="12"
                                        Foreground="{StaticResource TextMutedBrush}"
                                        TextAlignment="Center"
@@ -306,7 +386,7 @@
 
                     <!-- History Cards -->
                     <ListBox x:Name="HistoryList"
-                             Grid.Row="1"
+                             Grid.Row="2"
                              Visibility="Collapsed"
                              BorderThickness="0"
                              Background="Transparent"
@@ -378,7 +458,8 @@
                                             </StackPanel>
                                         </Grid>
 
-                                        <TextBlock Grid.Row="1"
+                                        <TextBlock x:Name="TextPreviewBlock"
+                                                   Grid.Row="1"
                                                    Text="{Binding PreviewText}"
                                                    FontSize="13"
                                                    LineHeight="19"
@@ -387,6 +468,31 @@
                                                    TextWrapping="Wrap"
                                                    MaxHeight="42"
                                                    TextTrimming="CharacterEllipsis"/>
+
+                                        <StackPanel x:Name="ImagePreviewPanel"
+                                                    Grid.Row="1"
+                                                    Orientation="Horizontal"
+                                                    Margin="0,8,0,0"
+                                                    Visibility="Collapsed">
+                                            <Border Background="#F8FAFC"
+                                                    BorderBrush="#E2E8F0"
+                                                    BorderThickness="1"
+                                                    CornerRadius="8"
+                                                    Padding="4"
+                                                    SnapsToDevicePixels="True">
+                                                <Image Source="{Binding ThumbnailImage}"
+                                                       MaxHeight="116"
+                                                       MaxWidth="260"
+                                                       Stretch="Uniform"
+                                                       StretchDirection="DownOnly"
+                                                       RenderOptions.BitmapScalingMode="HighQuality"/>
+                                            </Border>
+                                            <TextBlock Text="{Binding ImageSizeLabel}"
+                                                       FontSize="11"
+                                                       Foreground="#94A3B8"
+                                                       VerticalAlignment="Bottom"
+                                                       Margin="8,0,0,2"/>
+                                        </StackPanel>
                                     </Grid>
                                 </Border>
 
@@ -398,6 +504,10 @@
                                     <DataTrigger Binding="{Binding Kind}" Value="image">
                                         <Setter TargetName="KindPill" Property="Background" Value="#F3EEFF"/>
                                         <Setter TargetName="KindText" Property="Foreground" Value="#6D28D9"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding HasImagePreview}" Value="True">
+                                        <Setter TargetName="TextPreviewBlock" Property="Visibility" Value="Collapsed"/>
+                                        <Setter TargetName="ImagePreviewPanel" Property="Visibility" Value="Visible"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding IsError}" Value="True">
                                         <Setter TargetName="StatusTxt" Property="Foreground" Value="#DC2626"/>
@@ -462,7 +572,7 @@
                                                FontSize="14"
                                                FontWeight="SemiBold"
                                                Foreground="{StaticResource TextPrimaryBrush}"/>
-                                    <TextBlock Text="端到端加密传输 · 优先局域网直连，跨网自动中转 · 单文件上限 50 MB"
+                                    <TextBlock Text="端到端逐块加密流式传输 · 优先局域网直连，跨网自动中转 · 无文件大小上限"
                                                FontSize="11.5"
                                                Foreground="{StaticResource TextMutedBrush}"
                                                Margin="0,3,0,0"
@@ -620,9 +730,9 @@
                                             </StackPanel>
 
                                             <StackPanel Orientation="Horizontal" Margin="0,5,0,0" VerticalAlignment="Center">
-                                                <TextBlock Text="{Binding SizeLabel}" FontSize="11.5" Foreground="#4B5563" VerticalAlignment="Center"/>
+                                                <TextBlock Text="{Binding ProgressSummaryText}" FontSize="11.5" Foreground="#4B5563" VerticalAlignment="Center"/>
                                                 <TextBlock Text=" · " FontSize="11.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
-                                                <TextBlock Text="{Binding SenderName}" FontSize="11.5" Foreground="#64748B" VerticalAlignment="Center" MaxWidth="110" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock Text="{Binding SenderName}" FontSize="11.5" Foreground="#64748B" VerticalAlignment="Center" MaxWidth="100" TextTrimming="CharacterEllipsis"/>
                                                 <TextBlock Text=" · " FontSize="11.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
                                                 <TextBlock Text="{Binding TimeLabel}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center"/>
 
@@ -631,22 +741,56 @@
                                                 </Border>
                                                 <TextBlock x:Name="FileStatusTxt" Text="{Binding StatusLabel}" FontSize="11" Foreground="#64748B" VerticalAlignment="Center" Margin="6,0,0,0"/>
                                             </StackPanel>
+
+                                            <!-- Streaming Progress Bar (visible only while transferring) -->
+                                            <ProgressBar x:Name="FileProgressBar"
+                                                         Minimum="0"
+                                                         Maximum="100"
+                                                         Value="{Binding ProgressPercent, Mode=OneWay}"
+                                                         Height="4"
+                                                         Margin="0,7,0,0"
+                                                         Foreground="#00B386"
+                                                         Background="#E2E8F0"
+                                                         BorderThickness="0"
+                                                         Visibility="Collapsed">
+                                                <ProgressBar.Template>
+                                                    <ControlTemplate TargetType="ProgressBar">
+                                                        <Grid x:Name="TemplateRoot">
+                                                            <Border x:Name="PART_Track"
+                                                                    CornerRadius="2"
+                                                                    Background="{TemplateBinding Background}"/>
+                                                            <Border x:Name="PART_Indicator"
+                                                                    HorizontalAlignment="Left"
+                                                                    CornerRadius="2"
+                                                                    Background="{TemplateBinding Foreground}"/>
+                                                        </Grid>
+                                                    </ControlTemplate>
+                                                </ProgressBar.Template>
+                                            </ProgressBar>
                                         </StackPanel>
 
-                                        <!-- Open / Reveal Buttons -->
+                                        <!-- Cancel / Open / Reveal Buttons -->
                                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                            <Button Content="打开"
-                                                    Style="{StaticResource SubtleActionButton}"
-                                                    Margin="0,0,6,0"
+                                            <Button x:Name="CancelTransferBtn"
+                                                    Content="取消"
+                                                    Style="{StaticResource DangerGhostButton}"
+                                                    Visibility="Collapsed"
                                                     Tag="{Binding}"
-                                                    Click="OnOpenFileClick"/>
-                                            <Button Content="定位"
-                                                    Style="{StaticResource PillButton}"
-                                                    Height="28"
-                                                    FontSize="11.5"
-                                                    Padding="10,0"
-                                                    Tag="{Binding}"
-                                                    Click="OnRevealFileClick"/>
+                                                    Click="OnCancelFileTransferClick"/>
+                                            <StackPanel x:Name="CompletedActionsPanel" Orientation="Horizontal" Visibility="Collapsed">
+                                                <Button Content="打开"
+                                                        Style="{StaticResource SubtleActionButton}"
+                                                        Margin="0,0,6,0"
+                                                        Tag="{Binding}"
+                                                        Click="OnOpenFileClick"/>
+                                                <Button Content="定位"
+                                                        Style="{StaticResource PillButton}"
+                                                        Height="28"
+                                                        FontSize="11.5"
+                                                        Padding="10,0"
+                                                        Tag="{Binding}"
+                                                        Click="OnRevealFileClick"/>
+                                            </StackPanel>
                                         </StackPanel>
                                     </Grid>
                                 </Border>
@@ -657,6 +801,14 @@
                                         <Setter TargetName="FileDirText" Property="Foreground" Value="#1D4ED8"/>
                                         <Setter TargetName="ExtTile" Property="Background" Value="#EBF5FF"/>
                                         <Setter TargetName="ExtText" Property="Foreground" Value="#1D4ED8"/>
+                                        <Setter TargetName="FileProgressBar" Property="Foreground" Value="#2563EB"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsInProgress}" Value="True">
+                                        <Setter TargetName="FileProgressBar" Property="Visibility" Value="Visible"/>
+                                        <Setter TargetName="CancelTransferBtn" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding CanOpenFile}" Value="True">
+                                        <Setter TargetName="CompletedActionsPanel" Property="Visibility" Value="Visible"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding IsError}" Value="True">
                                         <Setter TargetName="FileStatusTxt" Property="Foreground" Value="#DC2626"/>
@@ -693,13 +845,14 @@
 
                                 <Border Grid.Column="0"
                                         Background="#FFFFFF"
-                                        BorderBrush="#E5EAF2"
-                                        BorderThickness="1"
-                                        CornerRadius="14"
+                                        BorderBrush="#D1FAE5"
+                                        BorderThickness="1.5"
+                                        CornerRadius="16"
                                         Padding="10"
                                         Margin="0,0,22,0"
-                                        VerticalAlignment="Center">
-                                    <Image x:Name="QrCodeImage" Width="172" Height="172" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+                                        VerticalAlignment="Center"
+                                        Effect="{StaticResource CardShadow}">
+                                    <Image x:Name="QrCodeImage" Width="178" Height="178" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
                                 </Border>
 
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
@@ -1038,7 +1191,7 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse Width="6" Height="6" Fill="{StaticResource AccentBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
                     <TextBlock x:Name="FooterNoticeText"
-                               Text="就绪 · 支持纯文本、图片 (≤10MB) 与文件传输 (≤50MB)"
+                               Text="就绪 · 支持纯文本、图片 (≤10MB) 与流式文件传输（无大小上限）"
                                FontSize="11.5"
                                Foreground="{StaticResource TextSecondaryBrush}"
                                TextTrimming="CharacterEllipsis"/>

@@ -49,8 +49,14 @@ public sealed class LanWsServer : IAsyncDisposable
     private Task? _acceptLoop;
 
     public event Action? PeersChanged;
+    public event Action<string>? PeerDisconnected;
     public event Action<EncryptedBlobEnvelope, string, Func<AckMessage, CancellationToken, Task>>? EnvelopeReceived;
     public event Action<AckMessage>? AckReceived;
+    public event Action<FileOfferMessage, string, WebSocketConnection>? FileOfferReceived;
+    public event Action<DecodedFileChunkFrame, string>? FileChunkReceived;
+    public event Action<FileDoneMessage, string>? FileDoneReceived;
+    public event Action<FileAckMessage, string>? FileAckReceived;
+    public event Action<FileCancelMessage, string>? FileCancelReceived;
 
     public LanWsServer(
         int port,
@@ -219,11 +225,49 @@ public sealed class LanWsServer : IAsyncDisposable
                                 }
                                 break;
                             }
+                            case "file_offer":
+                            {
+                                var offer = ControlMessageParser.Deserialize<FileOfferMessage>(json);
+                                FileStreamCodec.ValidateOffer(offer);
+                                if (string.Equals(offer.SenderId, peer.DeviceId, StringComparison.Ordinal))
+                                    FileOfferReceived?.Invoke(offer, peer.DeviceId, conn);
+                                break;
+                            }
+                            case "file_ack":
+                            {
+                                var fileAck = ControlMessageParser.Deserialize<FileAckMessage>(json);
+                                if (string.Equals(fileAck.ReceiverId, peer.DeviceId, StringComparison.Ordinal))
+                                    FileAckReceived?.Invoke(fileAck, peer.DeviceId);
+                                break;
+                            }
+                            case "file_done":
+                            {
+                                var done = ControlMessageParser.Deserialize<FileDoneMessage>(json);
+                                if (string.Equals(done.SenderId, peer.DeviceId, StringComparison.Ordinal))
+                                    FileDoneReceived?.Invoke(done, peer.DeviceId);
+                                break;
+                            }
+                            case "file_cancel":
+                            {
+                                var cancel = ControlMessageParser.Deserialize<FileCancelMessage>(json);
+                                if (string.Equals(cancel.ActorId, peer.DeviceId, StringComparison.Ordinal))
+                                    FileCancelReceived?.Invoke(cancel, peer.DeviceId);
+                                break;
+                            }
                         }
                     }
                     else if (incoming.Value.MessageType == WebSocketMessageType.Binary)
                     {
-                        var completed = peer.Reassembler.AddFrame(incoming.Value.Payload);
+                        var payload = incoming.Value.Payload;
+                        if (payload.Length > 0 && payload[0] == ProtocolConstants.BinaryFrameTypeFileChunk)
+                        {
+                            var decodedFile = FileStreamCodec.DecodeChunkFrame(payload);
+                            if (string.Equals(decodedFile.Header.SenderId, peer.DeviceId, StringComparison.Ordinal))
+                                FileChunkReceived?.Invoke(decodedFile, peer.DeviceId);
+                            continue;
+                        }
+
+                        var completed = peer.Reassembler.AddFrame(payload);
                         if (completed is not null)
                         {
                             EnvelopeReceived?.Invoke(
@@ -245,6 +289,7 @@ public sealed class LanWsServer : IAsyncDisposable
             {
                 _peers.TryRemove(peer.DeviceId, out _);
                 PeersChanged?.Invoke();
+                PeerDisconnected?.Invoke(peer.DeviceId);
             }
         }
     }

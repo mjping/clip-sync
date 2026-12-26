@@ -51,6 +51,12 @@ public sealed class ManagedWsClient : IAsyncDisposable
     public event Action<AuthOkMessage>? Authenticated;
     public event Action<EncryptedBlobEnvelope>? EnvelopeReceived;
     public event Action<AckMessage>? AckReceived;
+    public event Action? SessionDisconnected;
+    public event Action<FileOfferMessage>? FileOfferReceived;
+    public event Action<DecodedFileChunkFrame>? FileChunkReceived;
+    public event Action<FileDoneMessage>? FileDoneReceived;
+    public event Action<FileAckMessage>? FileAckReceived;
+    public event Action<FileCancelMessage>? FileCancelReceived;
 
     public ManagedWsClient(
         Uri endpoint,
@@ -110,6 +116,40 @@ public sealed class ManagedWsClient : IAsyncDisposable
         var conn = _activeConn;
         if (conn is not null && conn.IsOpen)
             await conn.SendControlAsync(message, ct).ConfigureAwait(false);
+    }
+
+    public async Task<bool> SendTextRawAsync(string text, CancellationToken ct)
+    {
+        var conn = _activeConn;
+        if (conn is null || !conn.IsOpen || _state != WsClientState.Ready)
+            return false;
+
+        try
+        {
+            await conn.SendTextAsync(text, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> SendBinaryFrameAsync(ReadOnlyMemory<byte> frame, CancellationToken ct)
+    {
+        var conn = _activeConn;
+        if (conn is null || !conn.IsOpen || _state != WsClientState.Ready)
+            return false;
+
+        try
+        {
+            await conn.SendBinaryAsync(frame, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private async Task RunLoopAsync(CancellationToken ct)
@@ -208,6 +248,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
                     _peers = [];
                     PeersChanged?.Invoke(_peers);
                     ClearPendingPongs();
+                    SessionDisconnected?.Invoke();
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -294,11 +335,44 @@ public sealed class ManagedWsClient : IAsyncDisposable
                         AckReceived?.Invoke(ack);
                         break;
                     }
+                    case "file_offer":
+                    {
+                        var offer = ControlMessageParser.Deserialize<FileOfferMessage>(json);
+                        FileStreamCodec.ValidateOffer(offer);
+                        FileOfferReceived?.Invoke(offer);
+                        break;
+                    }
+                    case "file_ack":
+                    {
+                        var fileAck = ControlMessageParser.Deserialize<FileAckMessage>(json);
+                        FileAckReceived?.Invoke(fileAck);
+                        break;
+                    }
+                    case "file_done":
+                    {
+                        var done = ControlMessageParser.Deserialize<FileDoneMessage>(json);
+                        FileDoneReceived?.Invoke(done);
+                        break;
+                    }
+                    case "file_cancel":
+                    {
+                        var cancel = ControlMessageParser.Deserialize<FileCancelMessage>(json);
+                        FileCancelReceived?.Invoke(cancel);
+                        break;
+                    }
                 }
             }
             else if (incoming.Value.MessageType == WebSocketMessageType.Binary)
             {
-                var completed = _reassembler.AddFrame(incoming.Value.Payload);
+                var payload = incoming.Value.Payload;
+                if (payload.Length > 0 && payload[0] == ProtocolConstants.BinaryFrameTypeFileChunk)
+                {
+                    var decodedFile = FileStreamCodec.DecodeChunkFrame(payload);
+                    FileChunkReceived?.Invoke(decodedFile);
+                    continue;
+                }
+
+                var completed = _reassembler.AddFrame(payload);
                 if (completed is not null)
                     EnvelopeReceived?.Invoke(completed.Envelope);
             }
