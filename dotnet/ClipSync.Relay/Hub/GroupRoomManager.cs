@@ -186,6 +186,14 @@ public sealed class GroupRoomManager
             }
         }
 
+        // Files are streamed directly through to online peers without buffering or overwriting the latest clipboard cache.
+        if (string.Equals(header.Kind, ProtocolConstants.KindFile, StringComparison.Ordinal))
+        {
+            if (header.ChunkIndex == header.TotalChunks - 1)
+                sender.EventExcludes.TryRemove(header.EventId, out _);
+            return;
+        }
+
         var reassembled = sender.Reassembler.AddChunk(decoded);
         if (reassembled is not null)
         {

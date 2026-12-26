@@ -16,7 +16,8 @@ public sealed record ClipboardPayload(
     string Kind,
     string Mime,
     string Sha256Hex,
-    byte[] Data)
+    byte[] Data,
+    string? FileName = null)
 {
     public string GetTextUtf8() => Encoding.UTF8.GetString(Data);
 
@@ -48,6 +49,42 @@ public sealed record ClipboardPayload(
 
         var sha = Convert.ToHexString(SHA256.HashData(imageBytes)).ToLowerInvariant();
         return new ClipboardPayload(eventId, senderId, senderName, ts, ProtocolConstants.KindImage, mime, sha, imageBytes);
+    }
+
+    public static ClipboardPayload CreateFile(
+        string eventId,
+        string senderId,
+        string senderName,
+        long ts,
+        string fileName,
+        string mime,
+        byte[] fileBytes)
+    {
+        if (fileBytes.Length == 0 || fileBytes.Length > ProtocolConstants.MaxFileBytes)
+            throw new InvalidOperationException($"File size must be between 1 and {ProtocolConstants.MaxFileBytes} bytes.");
+
+        var safeName = SanitizeFileName(fileName);
+        var resolvedMime = string.IsNullOrWhiteSpace(mime) ? ProtocolConstants.MimeOctetStream : mime.Trim();
+        var sha = Convert.ToHexString(SHA256.HashData(fileBytes)).ToLowerInvariant();
+        return new ClipboardPayload(eventId, senderId, senderName, ts, ProtocolConstants.KindFile, resolvedMime, sha, fileBytes, safeName);
+    }
+
+    public static string SanitizeFileName(string? rawName)
+    {
+        var trimmed = (rawName ?? string.Empty).Replace('\\', '/').Trim();
+        var idx = trimmed.LastIndexOf('/');
+        var baseName = idx >= 0 ? trimmed[(idx + 1)..] : trimmed;
+        var invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(baseName.Length);
+        foreach (var ch in baseName)
+        {
+            if (ch < 32 || Array.IndexOf(invalid, ch) >= 0) continue;
+            sb.Append(ch);
+        }
+        var cleaned = sb.ToString().Trim().Trim('.');
+        if (string.IsNullOrWhiteSpace(cleaned))
+            return "file.bin";
+        return cleaned.Length > 180 ? cleaned[..180] : cleaned;
     }
 }
 
@@ -137,7 +174,8 @@ public static class SyncCrypto
             payload.Ts,
             payload.Kind,
             payload.Mime,
-            payload.Sha256Hex);
+            payload.Sha256Hex,
+            payload.FileName);
 
         var metaBytes = JsonSerializer.SerializeToUtf8Bytes(meta, ProtocolJson.Options);
         if (metaBytes.Length > ushort.MaxValue)
@@ -219,7 +257,8 @@ public static class SyncCrypto
             meta.Kind,
             meta.Mime,
             actualSha,
-            data);
+            data,
+            meta.FileName is null ? null : ClipboardPayload.SanitizeFileName(meta.FileName));
     }
 
     public static string Sha256Hex(ReadOnlySpan<byte> bytes) =>
@@ -241,5 +280,6 @@ public static class SyncCrypto
         long Ts,
         string Kind,
         string Mime,
-        string Sha256);
+        string Sha256,
+        string? FileName = null);
 }

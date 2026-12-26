@@ -89,7 +89,7 @@ public static class BinaryChunkCodec
             throw new InvalidDataException($"Unsupported clipboard kind: {header.Kind}");
         if (header.TotalSize <= 0 || header.TotalSize > ProtocolConstants.MaxEncryptedBlobBytes)
             throw new InvalidDataException($"TotalSize out of bounds: {header.TotalSize}");
-        if (header.TotalChunks <= 0 || header.TotalChunks > 128)
+        if (header.TotalChunks <= 0 || header.TotalChunks > ProtocolConstants.MaxTotalChunks)
             throw new InvalidDataException($"TotalChunks out of bounds: {header.TotalChunks}");
         if (header.ChunkIndex < 0 || header.ChunkIndex >= header.TotalChunks)
             throw new InvalidDataException($"ChunkIndex out of bounds: {header.ChunkIndex}/{header.TotalChunks}");

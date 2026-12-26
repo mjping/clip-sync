@@ -80,7 +80,7 @@ object BinaryChunkCodec {
         if (header.totalSize <= 0 || header.totalSize > ProtocolConstants.MAX_ENCRYPTED_BLOB_BYTES) {
             throw IOException("totalSize out of bounds: ${header.totalSize}")
         }
-        if (header.totalChunks <= 0 || header.totalChunks > 128) {
+        if (header.totalChunks <= 0 || header.totalChunks > ProtocolConstants.MAX_TOTAL_CHUNKS) {
             throw IOException("totalChunks out of bounds: ${header.totalChunks}")
         }
         if (header.chunkIndex < 0 || header.chunkIndex >= header.totalChunks) {

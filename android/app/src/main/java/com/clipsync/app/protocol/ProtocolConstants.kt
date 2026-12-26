@@ -10,8 +10,10 @@ object ProtocolConstants {
 
     const val MAX_TEXT_BYTES = 2 * 1024 * 1024
     const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
-    const val MAX_ENCRYPTED_BLOB_BYTES = 10 * 1024 * 1024 + 64 * 1024
+    const val MAX_FILE_BYTES = 50 * 1024 * 1024
+    const val MAX_ENCRYPTED_BLOB_BYTES = MAX_FILE_BYTES + 64 * 1024
     const val CHUNK_SIZE_BYTES = 256 * 1024
+    const val MAX_TOTAL_CHUNKS = 256
     const val MAX_WS_FRAME_BYTES = 512 * 1024
 
     const val HEARTBEAT_INTERVAL_MS = 25_000L
@@ -20,11 +22,13 @@ object ProtocolConstants {
     const val CONNECT_TIMEOUT_MS = 8_000L
     const val LAN_ACK_FALLBACK_TEXT_TIMEOUT_MS = 2_000L
     const val LAN_ACK_FALLBACK_IMAGE_TIMEOUT_MS = 8_000L
+    const val LAN_ACK_FALLBACK_FILE_TIMEOUT_MS = 20_000L
     const val DISCOVERY_REPLAY_WINDOW_MS = 300_000L
-    const val REASSEMBLY_TIMEOUT_MS = 30_000L
+    const val REASSEMBLY_TIMEOUT_MS = 60_000L
 
     const val KIND_TEXT = "text"
     const val KIND_IMAGE = "image"
+    const val KIND_FILE = "file"
 
     const val PLATFORM_WINDOWS = "windows"
     const val PLATFORM_ANDROID = "android"
@@ -33,6 +37,8 @@ object ProtocolConstants {
     const val MIME_IMAGE_PNG = "image/png"
     const val MIME_IMAGE_JPEG = "image/jpeg"
     const val MIME_IMAGE_WEBP = "image/webp"
+    const val MIME_OCTET_STREAM = "application/octet-stream"
 
-    fun isSupportedKind(kind: String?): Boolean = kind == KIND_TEXT || kind == KIND_IMAGE
+    fun isSupportedKind(kind: String?): Boolean =
+        kind == KIND_TEXT || kind == KIND_IMAGE || kind == KIND_FILE
 }

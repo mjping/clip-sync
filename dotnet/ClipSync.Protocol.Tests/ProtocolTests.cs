@@ -125,6 +125,40 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void FilePayload_EncryptChunkDecryptAndSanitizeFileName_Works()
+    {
+        var keys = SyncCrypto.DeriveKeys(SyncCrypto.GenerateSyncKey());
+        var fileBytes = RandomNumberGenerator.GetBytes(600 * 1024);
+        var payload = ClipboardPayload.CreateFile(
+            "evt-file-1",
+            "win-1",
+            "WorkPC",
+            1735100002000L,
+            @"..\..\evil\季度报告 2026.pdf",
+            "application/pdf",
+            fileBytes);
+
+        Assert.Equal("季度报告 2026.pdf", payload.FileName);
+        Assert.Equal(ProtocolConstants.KindFile, payload.Kind);
+
+        var envelope = SyncCrypto.EncryptPayload(keys, payload);
+        var frames = BinaryChunkCodec.SplitIntoFrames(envelope);
+        Assert.Equal(3, frames.Count);
+
+        var reassembler = new ChunkReassembler();
+        ReassembledTransfer? done = null;
+        foreach (var f in frames)
+            done = reassembler.AddFrame(f);
+
+        Assert.NotNull(done);
+        var decrypted = SyncCrypto.DecryptEnvelope(keys, done!.Envelope);
+        Assert.Equal(ProtocolConstants.KindFile, decrypted.Kind);
+        Assert.Equal("季度报告 2026.pdf", decrypted.FileName);
+        Assert.Equal("application/pdf", decrypted.Mime);
+        Assert.Equal(fileBytes, decrypted.Data);
+    }
+
+    [Fact]
     public void PairingUri_RoundTrip_PreservesFields()
     {
         var uri = PairingUri.Encode("myKey_123-abc", "wss://relay.example.com/ws", "tok+123", "192.168.1.10:19527");

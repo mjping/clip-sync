@@ -113,6 +113,41 @@ class ProtocolVectorsTest {
     }
 
     @Test
+    fun filePayloadEncryptChunkDecryptAndSanitizeWorks() {
+        val keys = SyncCrypto.deriveKeys(SyncCrypto.generateSyncKey())
+        val rawFile = ByteArray(600 * 1024).also { SecureRandom().nextBytes(it) }
+        val payload = ClipboardPayload.createFile(
+            eventId = "evt-file-1",
+            senderId = "and-1",
+            senderName = "Xiaomi 14",
+            ts = 1735100002000L,
+            fileName = "../../evil/季度报告 2026.pdf",
+            mime = "application/pdf",
+            fileBytes = rawFile
+        )
+        assertEquals("季度报告 2026.pdf", payload.fileName)
+        assertEquals(ProtocolConstants.KIND_FILE, payload.kind)
+
+        val env = SyncCrypto.encryptPayload(keys, payload)
+        val frames = BinaryChunkCodec.splitIntoFrames(env)
+        assertEquals(3, frames.size)
+
+        val reassembler = ChunkReassembler()
+        var completed = reassembler.addFrame(frames[0])
+        assertNull(completed)
+        completed = reassembler.addFrame(frames[1])
+        assertNull(completed)
+        completed = reassembler.addFrame(frames[2])
+        assertNotNull(completed)
+
+        val decrypted = SyncCrypto.decryptEnvelope(keys, completed!!.envelope)
+        assertEquals(ProtocolConstants.KIND_FILE, decrypted.kind)
+        assertEquals("季度报告 2026.pdf", decrypted.fileName)
+        assertEquals("application/pdf", decrypted.mime)
+        assertArrayEquals(rawFile, decrypted.data)
+    }
+
+    @Test
     fun pairingUriAndDiscoveryAndLoopGuardWork() {
         val uri = PairingUri.encode("abc_123-XYZ", "wss://clip.example.com/ws", "rt-1", "192.168.1.5:19527")
         val parsed = PairingUri.parse(uri).getOrThrow()

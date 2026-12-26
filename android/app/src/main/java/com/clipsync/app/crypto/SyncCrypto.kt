@@ -29,7 +29,8 @@ data class ClipboardPayload(
     val kind: String,
     val mime: String,
     val sha256Hex: String,
-    val data: ByteArray
+    val data: ByteArray,
+    val fileName: String? = null
 ) {
     fun getTextUtf8(): String = String(data, StandardCharsets.UTF_8)
 
@@ -79,6 +80,44 @@ data class ClipboardPayload(
                 data = imageBytes
             )
         }
+
+        fun createFile(
+            eventId: String,
+            senderId: String,
+            senderName: String,
+            ts: Long,
+            fileName: String,
+            mime: String,
+            fileBytes: ByteArray
+        ): ClipboardPayload {
+            require(fileBytes.isNotEmpty() && fileBytes.size <= ProtocolConstants.MAX_FILE_BYTES) {
+                "File size must be 1..${ProtocolConstants.MAX_FILE_BYTES} bytes."
+            }
+            return ClipboardPayload(
+                eventId = eventId,
+                senderId = senderId,
+                senderName = senderName,
+                ts = ts,
+                kind = ProtocolConstants.KIND_FILE,
+                mime = mime.trim().ifBlank { ProtocolConstants.MIME_OCTET_STREAM },
+                sha256Hex = SyncCrypto.sha256Hex(fileBytes),
+                data = fileBytes,
+                fileName = sanitizeFileName(fileName)
+            )
+        }
+
+        fun sanitizeFileName(rawName: String?): String {
+            val normalized = (rawName ?: "").replace('\\', '/').trim()
+            val base = normalized.substringAfterLast('/')
+            val cleaned = buildString {
+                for (ch in base) {
+                    if (ch.code < 32 || ch in "<>:\"/\\|?*") continue
+                    append(ch)
+                }
+            }.trim().trim('.')
+            if (cleaned.isBlank()) return "file.bin"
+            return if (cleaned.length > 180) cleaned.substring(0, 180) else cleaned
+        }
     }
 }
 
@@ -97,7 +136,8 @@ object SyncCrypto {
         val ts: Long,
         val kind: String,
         val mime: String,
-        val sha256: String
+        val sha256: String,
+        val fileName: String? = null
     )
 
     fun generateSyncKey(): String {
@@ -173,7 +213,8 @@ object SyncCrypto {
             ts = payload.ts,
             kind = payload.kind,
             mime = payload.mime,
-            sha256 = payload.sha256Hex
+            sha256 = payload.sha256Hex,
+            fileName = payload.fileName
         )
         val metaBytes = ProtocolJson.encode(meta).toByteArray(StandardCharsets.UTF_8)
         require(metaBytes.size <= 65535) { "Metadata JSON too long." }
@@ -248,7 +289,8 @@ object SyncCrypto {
             kind = meta.kind,
             mime = meta.mime,
             sha256Hex = actualSha,
-            data = data
+            data = data,
+            fileName = meta.fileName?.let { ClipboardPayload.sanitizeFileName(it) }
         )
     }
 
