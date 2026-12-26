@@ -31,6 +31,8 @@ class SyncForegroundService : Service() {
         const val ACTION_START = "com.clipsync.app.ACTION_START"
         const val ACTION_RECONNECT = "com.clipsync.app.ACTION_RECONNECT"
         const val ACTION_STOP = "com.clipsync.app.ACTION_STOP"
+        const val ACTION_CANCEL_FILE_TRANSFER = "com.clipsync.app.ACTION_CANCEL_FILE_TRANSFER"
+        const val EXTRA_TRANSFER_ID = "transfer_id"
 
         fun start(context: Context) {
             val intent = Intent(context, SyncForegroundService::class.java).apply { action = ACTION_START }
@@ -78,6 +80,12 @@ class SyncForegroundService : Service() {
             ACTION_RECONNECT -> {
                 app.syncEngine.triggerReconnectAndProbe()
                 app.shizukuBridge.refreshAndBind()
+            }
+            ACTION_CANCEL_FILE_TRANSFER -> {
+                val transferId = intent.getStringExtra(EXTRA_TRANSFER_ID)
+                if (!transferId.isNullOrBlank()) {
+                    app.syncEngine.cancelFileTransfer(transferId)
+                }
             }
             ACTION_STOP -> {
                 stopForeground(STOP_FOREGROUND_REMOVE)

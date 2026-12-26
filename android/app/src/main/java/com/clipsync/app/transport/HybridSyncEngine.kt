@@ -28,6 +28,7 @@ import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import com.clipsync.app.protocol.PullLatestMessage
+import com.clipsync.app.service.FileTransferNotifier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,8 +36,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -71,10 +75,16 @@ class HybridSyncEngine(
     private val dedup = DeduplicationCache(256)
     private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val lanClients = ConcurrentHashMap<String, ManagedWsClient>() // key = endpoint host:port
+    private val fileNotifier = FileTransferNotifier(context)
+
+    private val _userNotices = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val userNotices: SharedFlow<String> = _userNotices.asSharedFlow()
 
     private val fileStreamManager = FileStreamTransferManager(
         scope = scope,
         fileTransferStore = fileTransferStore,
+        notifier = fileNotifier,
+        onUserNotice = { msg -> _userNotices.tryEmit(msg) },
         dedup = dedup,
         getKeys = { keys },
         getLocalDeviceInfo = {
@@ -701,6 +711,15 @@ class HybridSyncEngine(
                         statusLabel = "已存至 Download/ClipSync"
                     )
                 )
+                fileNotifier.showFileReceived(
+                    transferId = payload.eventId,
+                    fileName = savedName,
+                    senderName = payload.senderName,
+                    totalBytes = payload.data.size.toLong(),
+                    mime = payload.mime,
+                    localUri = savedUri
+                )
+                _userNotices.tryEmit("已收到文件：$savedName (${FileTransferStore.formatSize(payload.data.size.toLong())})")
                 return
             }
 

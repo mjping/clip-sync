@@ -50,6 +50,11 @@ import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        const val EXTRA_OPEN_TAB = "open_tab"
+        const val TAB_FILES = "files"
+    }
+
     private enum class MainTab { CLIPBOARD, FILES, PAIRING, SETTINGS }
     private enum class HistoryFilter { ALL, TEXT, IMAGE }
 
@@ -103,10 +108,23 @@ class MainActivity : AppCompatActivity() {
         SyncForegroundService.start(this)
 
         setupBottomNav()
+        handleIntentTab(intent)
         setupLists()
         loadConfigIntoUi(app.configStore.current)
         setupButtons()
         observeState()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntentTab(intent)
+    }
+
+    private fun handleIntentTab(intent: Intent?) {
+        if (intent?.getStringExtra(EXTRA_OPEN_TAB) == TAB_FILES) {
+            selectTab(MainTab.FILES)
+        }
     }
 
     override fun onStart() {
@@ -537,6 +555,12 @@ class MainActivity : AppCompatActivity() {
             app.syncEngine.isScanningLan.collect { scanning ->
                 binding.btnScanLanDevices.isEnabled = !scanning
                 binding.btnScanLanDevices.text = if (scanning) "扫描中..." else "扫描"
+            }
+        }
+
+        lifecycleScope.launch {
+            app.syncEngine.userNotices.collect { msg ->
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }
         }
     }

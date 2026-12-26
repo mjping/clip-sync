@@ -21,6 +21,7 @@ import com.clipsync.app.protocol.FileStreamMeta
 import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
+import com.clipsync.app.service.FileTransferNotifier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +52,8 @@ data class StreamTransportChannel(
 class FileStreamTransferManager(
     private val scope: CoroutineScope,
     private val fileTransferStore: FileTransferStore,
+    private val notifier: FileTransferNotifier,
+    private val onUserNotice: (String) -> Unit,
     private val dedup: DeduplicationCache,
     private val getKeys: () -> DerivedKeys?,
     private val getLocalDeviceInfo: () -> Pair<String, String>,
@@ -464,6 +467,16 @@ class FileStreamTransferManager(
             return
         }
 
+        notifier.showReceivingProgress(
+            transferId = offer.transferId,
+            fileName = meta.fileName,
+            senderName = meta.senderName,
+            transferredBytes = 0L,
+            totalBytes = meta.totalBytes,
+            speedBytesPerSec = 0.0
+        )
+        onUserNotice("开始接收来自 ${meta.senderName} 的文件：${meta.fileName}")
+
         scope.launch(Dispatchers.IO + sessionJob) {
             runIncomingReceiveLoop(derived, localDeviceId, session)
         }
@@ -533,6 +546,7 @@ class FileStreamTransferManager(
         var bytesWritten = 0L
         var committed = false
         var lastUiMs = 0L
+        var lastNotifMs = 0L
         var lastSpeedMs = SystemClock.elapsedRealtime()
         var lastSpeedBytes = 0L
         var currentSpeed = 0.0
@@ -603,6 +617,18 @@ class FileStreamTransferManager(
                             )
                         }
 
+                        if (h.isFinal || nowElapsed - lastNotifMs >= 450L) {
+                            lastNotifMs = nowElapsed
+                            notifier.showReceivingProgress(
+                                transferId = session.offer.transferId,
+                                fileName = session.meta.fileName,
+                                senderName = session.meta.senderName,
+                                transferredBytes = bytesWritten,
+                                totalBytes = session.offer.totalBytes,
+                                speedBytesPerSec = currentSpeed
+                            )
+                        }
+
                         if ((h.chunkIndex + 1L) % ProtocolConstants.FILE_STREAM_ACK_STRIDE == 0L || h.isFinal) {
                             val ackJson = ProtocolJson.encode(
                                 FileAckMessage(
@@ -652,6 +678,15 @@ class FileStreamTransferManager(
                             session.replyChannel.transportLabel,
                             "已存至 Download/ClipSync"
                         )
+                        notifier.showFileReceived(
+                            transferId = session.offer.transferId,
+                            fileName = actualName,
+                            senderName = session.meta.senderName,
+                            totalBytes = session.offer.totalBytes,
+                            mime = session.meta.mime,
+                            localUri = actualUri
+                        )
+                        onUserNotice("已收到文件：$actualName (${FileTransferStore.formatSize(session.offer.totalBytes)})")
                         break
                     }
                 }
@@ -669,12 +704,15 @@ class FileStreamTransferManager(
             )
             session.replyChannel.sendText(cancelJson)
             fileTransferStore.markCancelled(session.offer.transferId, "已取消")
+            notifier.cancelProgress(session.offer.transferId)
         } catch (ex: TransferAbortedException) {
             if (!committed) session.sink.abort()
             if (ex.remoteCancelled) {
                 fileTransferStore.markCancelled(session.offer.transferId, ex.message ?: "发送方已取消")
+                notifier.showTransferEnded(session.offer.transferId, session.meta.fileName, isError = false, reason = ex.message ?: "发送方已取消")
             } else {
                 fileTransferStore.markFailed(session.offer.transferId, session.replyChannel.transportLabel, ex.message ?: "接收中断")
+                notifier.showTransferEnded(session.offer.transferId, session.meta.fileName, isError = true, reason = ex.message ?: "接收中断")
             }
         } catch (t: Throwable) {
             if (!committed) session.sink.abort()
@@ -689,6 +727,7 @@ class FileStreamTransferManager(
             )
             session.replyChannel.sendText(cancelJson)
             fileTransferStore.markFailed(session.offer.transferId, session.replyChannel.transportLabel, "接收失败: ${t.message}")
+            notifier.showTransferEnded(session.offer.transferId, session.meta.fileName, isError = true, reason = "接收失败: ${t.message}")
         } finally {
             if (!committed) session.sink.abort()
             incoming.remove(session.offer.transferId)
