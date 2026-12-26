@@ -27,7 +27,14 @@ class ShareReceiveActivity : Activity() {
 
         if (intent?.action == Intent.ACTION_SEND) {
             val type = intent.type.orEmpty().lowercase()
-            if (type.startsWith("text/")) {
+            val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+
+            if (streamUri == null && type.startsWith("text/")) {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)
                 if (!text.isNullOrEmpty()) {
                     val bytes = text.toByteArray(Charsets.UTF_8)
@@ -39,23 +46,28 @@ class ShareReceiveActivity : Activity() {
                         Toast.makeText(this, "已通过 ClipSync 发送文本", Toast.LENGTH_SHORT).show()
                     }
                 }
-            } else if (type.startsWith("image/")) {
-                val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                }
-                val captured = uri?.let { app.clipboardController.readImageUri(it) }
+            } else if (streamUri != null && type.startsWith("image/")) {
+                val captured = app.clipboardController.readImageUri(streamUri)
                 if (captured != null) {
                     app.syncEngine.publishLocalCapture(captured)
-                    Toast.makeText(this, "已通过 ClipSync 发送图片", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "已通过 ClipSync 发送图片到剪贴板", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "图片读取失败或超过 10MB 限制", Toast.LENGTH_SHORT).show()
+                    sendAsFile(app, streamUri)
                 }
+            } else if (streamUri != null) {
+                sendAsFile(app, streamUri)
             }
         }
 
         finish()
+    }
+
+    private fun sendAsFile(app: ClipSyncApplication, uri: Uri) {
+        app.fileTransferStore.readFileFromUri(uri).onSuccess { selected ->
+            app.syncEngine.sendLocalFile(selected)
+            Toast.makeText(this, "正在通过 ClipSync 发送文件：${selected.fileName}", Toast.LENGTH_SHORT).show()
+        }.onFailure { err ->
+            Toast.makeText(this, err.message ?: "文件读取失败或超过 50MB 限制", Toast.LENGTH_LONG).show()
+        }
     }
 }

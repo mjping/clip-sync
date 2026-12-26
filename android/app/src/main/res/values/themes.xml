@@ -8,6 +8,7 @@
         <item name="colorSecondary">@color/accent_emerald</item>
         <item name="colorSurface">@color/surface_card</item>
         <item name="colorSurfaceVariant">@color/surface_subtle</item>
+        <item name="elevationOverlayEnabled">false</item>
         <item name="colorOutline">@color/border_subtle</item>
         <item name="android:colorBackground">@color/canvas_bg</item>
         <item name="android:windowBackground">@color/canvas_bg</item>

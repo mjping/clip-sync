@@ -12,7 +12,10 @@ import com.clipsync.app.crypto.DerivedKeys
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppConfig
 import com.clipsync.app.data.AppConfigStore
+import com.clipsync.app.data.FileTransferItem
+import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.HistoryStore
+import com.clipsync.app.data.LocalSelectedFile
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.protocol.AckMessage
 import com.clipsync.app.protocol.AuthOkMessage
@@ -57,6 +60,7 @@ class HybridSyncEngine(
     private val context: Context,
     private val configStore: AppConfigStore,
     private val historyStore: HistoryStore,
+    private val fileTransferStore: FileTransferStore,
     private val clipboardController: AndroidClipboardController
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -171,6 +175,150 @@ class HybridSyncEngine(
         scope.launch { publishLocalCaptureSuspend(captured) }
     }
 
+    fun sendLocalFile(file: LocalSelectedFile, onResult: ((String?) -> Unit)? = null) {
+        scope.launch {
+            val err = sendLocalFileSuspend(file)
+            onResult?.invoke(err)
+        }
+    }
+
+    private data class DeliveryResult(
+        val lanTargetCount: Int,
+        val ackedLanCount: Int,
+        val sentToRelay: Boolean,
+        val relayPeerCount: Int
+    )
+
+    private suspend fun deliverEnvelope(envelope: EncryptedBlobEnvelope, kind: String): DeliveryResult {
+        val eventId = envelope.eventId
+        val readyLan = lanClients.values.filter { it.isReady }
+        val lanPeerIds = linkedSetOf<String>()
+        val ackWaiters = linkedMapOf<String, CompletableDeferred<Boolean>>()
+
+        for (client in readyLan) {
+            val targetIds = client.peers.map { it.deviceId }.ifEmpty { listOf("lan-host") }
+            for (pid in targetIds) {
+                lanPeerIds.add(pid)
+                val deferred = CompletableDeferred<Boolean>()
+                pendingAcks["$eventId|$pid"] = deferred
+                ackWaiters[pid] = deferred
+            }
+            val ok = client.sendEnvelope(envelope, excludeDeviceIds = null, isBackfill = false)
+            if (!ok) {
+                for (pid in targetIds) {
+                    pendingAcks.remove("$eventId|$pid")?.complete(false)
+                }
+            }
+        }
+
+        val relay = relayClient
+        val relayReady = relay?.isReady == true
+        val relayPeerIds = relay?.peers?.map { it.deviceId }?.toSet() ?: emptySet()
+        val hasNonLanPeers = relayPeerIds.any { it !in lanPeerIds }
+        var sentToRelay = false
+
+        val shouldSendRelayNow = if (kind == ProtocolConstants.KIND_FILE) {
+            relayReady && hasNonLanPeers
+        } else {
+            relayReady && (lanPeerIds.isEmpty() || hasNonLanPeers)
+        }
+
+        if (shouldSendRelayNow) {
+            sentToRelay = relay!!.sendEnvelope(
+                envelope,
+                excludeDeviceIds = lanPeerIds.toList().takeIf { it.isNotEmpty() },
+                isBackfill = false
+            )
+        }
+
+        val ackedLanPeers = linkedSetOf<String>()
+        if (ackWaiters.isNotEmpty()) {
+            val timeoutMs = when (kind) {
+                ProtocolConstants.KIND_FILE -> ProtocolConstants.LAN_ACK_FALLBACK_FILE_TIMEOUT_MS
+                ProtocolConstants.KIND_IMAGE -> ProtocolConstants.LAN_ACK_FALLBACK_IMAGE_TIMEOUT_MS
+                else -> ProtocolConstants.LAN_ACK_FALLBACK_TEXT_TIMEOUT_MS
+            }
+            withTimeoutOrNull(timeoutMs) {
+                for ((_, waiter) in ackWaiters) {
+                    waiter.await()
+                }
+            }
+            for ((pid, waiter) in ackWaiters) {
+                pendingAcks.remove("$eventId|$pid")
+                if (waiter.isCompleted && runCatching { waiter.getCompleted() }.getOrDefault(false)) {
+                    ackedLanPeers.add(pid)
+                }
+            }
+
+            val failedLan = lanPeerIds.filter { it !in ackedLanPeers }
+            if (failedLan.isNotEmpty() && relay?.isReady == true) {
+                val fallbackOk = relay.sendEnvelope(
+                    envelope,
+                    excludeDeviceIds = ackedLanPeers.toList().takeIf { it.isNotEmpty() },
+                    isBackfill = false
+                )
+                sentToRelay = sentToRelay || fallbackOk
+            }
+        }
+
+        return DeliveryResult(readyLan.size, ackedLanPeers.size, sentToRelay, relayPeerIds.size)
+    }
+
+    private suspend fun sendLocalFileSuspend(file: LocalSelectedFile): String? {
+        val config = configStore.current
+        val derived = keys ?: return "尚未配对，请先扫码连接电脑"
+
+        val nowMs = System.currentTimeMillis()
+        val eventId = EventIdGenerator.next(nowMs)
+        val payload = runCatching {
+            ClipboardPayload.createFile(eventId, config.deviceId, config.deviceName, nowMs, file.fileName, file.mime, file.bytes)
+        }.getOrElse { return it.message ?: "文件校验失败" }
+
+        dedup.tryMarkSeen(eventId)
+        val envelope = SyncCrypto.encryptPayload(derived, payload)
+
+        fileTransferStore.add(
+            FileTransferItem(
+                eventId = eventId,
+                timeMillis = nowMs,
+                isIncoming = false,
+                fileName = payload.fileName ?: file.fileName,
+                mime = payload.mime,
+                senderName = config.deviceName,
+                localUri = file.localUri,
+                byteSize = file.bytes.size.toLong(),
+                transportLabel = "发送中",
+                statusLabel = "传输中..."
+            )
+        )
+
+        val delivery = deliverEnvelope(envelope, ProtocolConstants.KIND_FILE)
+        return when {
+            delivery.ackedLanCount > 0 && delivery.sentToRelay -> {
+                fileTransferStore.updateStatus(eventId, "局域网+中转", "已送达")
+                null
+            }
+            delivery.ackedLanCount > 0 -> {
+                fileTransferStore.updateStatus(eventId, "局域网", "已直连送达")
+                null
+            }
+            delivery.sentToRelay -> {
+                val okPeer = delivery.relayPeerCount > 0
+                fileTransferStore.updateStatus(
+                    eventId,
+                    "中转",
+                    if (okPeer) "已通过中转发送" else "中转在线但无对端",
+                    isError = !okPeer
+                )
+                if (okPeer) null else "中转已连接但未检测到在线电脑"
+            }
+            else -> {
+                fileTransferStore.updateStatus(eventId, "离线", "无在线设备，发送失败", isError = true)
+                "当前无在线电脑，未能发送 ${file.fileName}"
+            }
+        }
+    }
+
     private suspend fun publishLocalCaptureSuspend(captured: LocalCapturedClip) {
         val config = configStore.current
         val derived = keys ?: return
@@ -215,80 +363,14 @@ class HybridSyncEngine(
             )
         )
 
-        // 1. Send over all Ready LAN links
-        val readyLan = lanClients.values.filter { it.isReady }
-        val lanPeerIds = linkedSetOf<String>()
-        val ackWaiters = linkedMapOf<String, CompletableDeferred<Boolean>>()
-
-        for (client in readyLan) {
-            val targetIds = client.peers.map { it.deviceId }.ifEmpty { listOf("lan-host") }
-            for (pid in targetIds) {
-                lanPeerIds.add(pid)
-                val deferred = CompletableDeferred<Boolean>()
-                pendingAcks["$eventId|$pid"] = deferred
-                ackWaiters[pid] = deferred
-            }
-            val ok = client.sendEnvelope(envelope, excludeDeviceIds = null, isBackfill = false)
-            if (!ok) {
-                for (pid in targetIds) {
-                    pendingAcks.remove("$eventId|$pid")?.complete(false)
-                }
-            }
-        }
-
-        // 2. Check if Relay send is needed immediately (no LAN peers, or extra non-LAN peers exist on Relay)
-        val relay = relayClient
-        val relayReady = relay?.isReady == true
-        val relayPeerIds = relay?.peers?.map { it.deviceId }?.toSet() ?: emptySet()
-        val hasNonLanPeers = relayPeerIds.any { it !in lanPeerIds }
-        var sentToRelay = false
-
-        if (relayReady && (lanPeerIds.isEmpty() || hasNonLanPeers)) {
-            sentToRelay = relay!!.sendEnvelope(
-                envelope,
-                excludeDeviceIds = lanPeerIds.toList().takeIf { it.isNotEmpty() },
-                isBackfill = false
-            )
-        }
-
-        // 3. Await LAN ACKs; if any LAN peer silently dropped, immediately fail over to Relay!
-        val ackedLanPeers = linkedSetOf<String>()
-        if (ackWaiters.isNotEmpty()) {
-            val timeoutMs = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
-                ProtocolConstants.LAN_ACK_FALLBACK_IMAGE_TIMEOUT_MS
-            } else {
-                ProtocolConstants.LAN_ACK_FALLBACK_TEXT_TIMEOUT_MS
-            }
-            withTimeoutOrNull(timeoutMs) {
-                for ((_, waiter) in ackWaiters) {
-                    waiter.await()
-                }
-            }
-            for ((pid, waiter) in ackWaiters) {
-                pendingAcks.remove("$eventId|$pid")
-                if (waiter.isCompleted && runCatching { waiter.getCompleted() }.getOrDefault(false)) {
-                    ackedLanPeers.add(pid)
-                }
-            }
-
-            val failedLan = lanPeerIds.filter { it !in ackedLanPeers }
-            if (failedLan.isNotEmpty() && relay?.isReady == true) {
-                val fallbackOk = relay.sendEnvelope(
-                    envelope,
-                    excludeDeviceIds = ackedLanPeers.toList().takeIf { it.isNotEmpty() },
-                    isBackfill = false
-                )
-                sentToRelay = sentToRelay || fallbackOk
-            }
-        }
-
+        val delivery = deliverEnvelope(envelope, payload.kind)
         when {
-            ackedLanPeers.isNotEmpty() && sentToRelay ->
+            delivery.ackedLanCount > 0 && delivery.sentToRelay ->
                 historyStore.updateStatus(eventId, "局域网+中转", "已同步")
-            ackedLanPeers.isNotEmpty() ->
+            delivery.ackedLanCount > 0 ->
                 historyStore.updateStatus(eventId, "局域网", "已直连送达")
-            sentToRelay ->
-                historyStore.updateStatus(eventId, "中转", if (relayPeerIds.isNotEmpty()) "已中转发送" else "已缓存(待重连补发)")
+            delivery.sentToRelay ->
+                historyStore.updateStatus(eventId, "中转", if (delivery.relayPeerCount > 0) "已中转发送" else "已缓存(待重连补发)")
             else ->
                 historyStore.updateStatus(eventId, "离线", "当前离线(重连后补发)", isError = true)
         }
@@ -380,13 +462,13 @@ class HybridSyncEngine(
     ) {
         val config = configStore.current
         val derived = keys ?: return
-        if (!config.syncEnabled) return
+        val isFile = envelope.kind == ProtocolConstants.KIND_FILE
+        if (!isFile && !config.syncEnabled) return
         if (envelope.senderId == config.deviceId) return
         if (!dedup.tryMarkSeen(envelope.eventId)) return
 
         try {
             val payload = SyncCrypto.decryptEnvelope(derived, envelope)
-            updateLatestEnvelope(envelope)
 
             sendAckJson(
                 ProtocolJson.encode(
@@ -394,6 +476,26 @@ class HybridSyncEngine(
                 )
             )
 
+            if (payload.kind == ProtocolConstants.KIND_FILE) {
+                val (savedName, savedUri) = fileTransferStore.saveIncomingFile(payload.fileName, payload.mime, payload.data)
+                fileTransferStore.add(
+                    FileTransferItem(
+                        eventId = payload.eventId,
+                        timeMillis = System.currentTimeMillis(),
+                        isIncoming = true,
+                        fileName = savedName,
+                        mime = payload.mime,
+                        senderName = payload.senderName,
+                        localUri = savedUri,
+                        byteSize = payload.data.size.toLong(),
+                        transportLabel = transportLabel,
+                        statusLabel = "已存至 Download/ClipSync"
+                    )
+                )
+                return
+            }
+
+            updateLatestEnvelope(envelope)
             val savedFile = clipboardController.applyRemotePayload(payload)
             val preview = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
                 "[图片 ${payload.data.size / 1024} KB]"
@@ -418,6 +520,25 @@ class HybridSyncEngine(
                 )
             )
         } catch (t: Throwable) {
+            if (isFile) {
+                fileTransferStore.add(
+                    FileTransferItem(
+                        eventId = envelope.eventId,
+                        timeMillis = System.currentTimeMillis(),
+                        isIncoming = true,
+                        fileName = "接收文件失败",
+                        mime = "",
+                        senderName = envelope.senderId,
+                        localUri = "",
+                        byteSize = envelope.ciphertextAndTag.size.toLong(),
+                        transportLabel = transportLabel,
+                        statusLabel = "失败: ${t.message}",
+                        isError = true
+                    )
+                )
+                return
+            }
+
             historyStore.add(
                 SyncHistoryItem(
                     eventId = envelope.eventId,

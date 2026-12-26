@@ -12,6 +12,9 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -25,6 +28,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.R
 import com.clipsync.app.data.AppConfig
+import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
@@ -32,17 +36,30 @@ import com.clipsync.app.service.SyncForegroundService
 import com.clipsync.app.transport.StatusLevel
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
+    private enum class MainTab { CLIPBOARD, FILES, PAIRING, SETTINGS }
+
     private lateinit var binding: ActivityMainBinding
     private lateinit var app: ClipSyncApplication
-    private lateinit var adapter: HistoryAdapter
+    private lateinit var historyAdapter: HistoryAdapter
+    private lateinit var fileAdapter: FileTransferAdapter
+    private var currentTab: MainTab = MainTab.CLIPBOARD
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* optional notification permission */ }
+
+    private val filePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        sendSelectedUris(uris)
+    }
 
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@registerForActivityResult
@@ -72,8 +89,8 @@ class MainActivity : AppCompatActivity() {
         requestNotificationPermissionIfNeeded()
         SyncForegroundService.start(this)
 
-        setupSegmentedTabs()
-        setupHistoryList()
+        setupBottomNav()
+        setupLists()
         loadConfigIntoUi(app.configStore.current)
         setupButtons()
         observeState()
@@ -91,46 +108,75 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyEdgeToEdgeInsets() {
-        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { view, insets ->
+        val headerBaseTop = binding.topHeaderBar.paddingTop
+        val headerBaseLeft = binding.topHeaderBar.paddingLeft
+        val headerBaseRight = binding.topHeaderBar.paddingRight
+        val headerBaseBottom = binding.topHeaderBar.paddingBottom
+
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            binding.topHeaderBar.setPadding(
+                headerBaseLeft + bars.left,
+                headerBaseTop + bars.top,
+                headerBaseRight + bars.right,
+                headerBaseBottom
+            )
+            binding.bottomNavContainer.setPadding(bars.left, 0, bars.right, bars.bottom)
             insets
         }
     }
 
-    private fun setupSegmentedTabs() {
-        selectTab(showHistory = true)
-        binding.tabHistory.setOnClickListener { selectTab(showHistory = true) }
-        binding.tabSettings.setOnClickListener { selectTab(showHistory = false) }
+    private fun setupBottomNav() {
+        selectTab(MainTab.CLIPBOARD)
+        binding.navTabClipboard.setOnClickListener { selectTab(MainTab.CLIPBOARD) }
+        binding.navTabFiles.setOnClickListener { selectTab(MainTab.FILES) }
+        binding.navTabPairing.setOnClickListener { selectTab(MainTab.PAIRING) }
+        binding.navTabSettings.setOnClickListener { selectTab(MainTab.SETTINGS) }
+        binding.statusPill.setOnClickListener { selectTab(MainTab.PAIRING) }
     }
 
-    private fun selectTab(showHistory: Boolean) {
-        val activeBg = ContextCompat.getDrawable(this, R.drawable.bg_segmented_active)
-        val activeTextColor = ContextCompat.getColor(this, R.color.text_primary)
-        val inactiveTextColor = ContextCompat.getColor(this, R.color.text_secondary)
-        val activeElevation = resources.displayMetrics.density * 2f
+    private fun selectTab(tab: MainTab) {
+        currentTab = tab
+        binding.panelHistory.visibility = if (tab == MainTab.CLIPBOARD) View.VISIBLE else View.GONE
+        binding.panelFiles.visibility = if (tab == MainTab.FILES) View.VISIBLE else View.GONE
+        binding.panelPairing.visibility = if (tab == MainTab.PAIRING) View.VISIBLE else View.GONE
+        binding.panelSettings.visibility = if (tab == MainTab.SETTINGS) View.VISIBLE else View.GONE
 
-        binding.tabHistory.background = if (showHistory) activeBg else null
-        binding.tabHistory.elevation = if (showHistory) activeElevation else 0f
-        binding.tvTabHistory.setTextColor(if (showHistory) activeTextColor else inactiveTextColor)
-        binding.tvTabHistory.setTypeface(null, if (showHistory) Typeface.BOLD else Typeface.NORMAL)
+        binding.tvTopPageTitle.text = when (tab) {
+            MainTab.CLIPBOARD -> "剪贴板"
+            MainTab.FILES -> "传文件"
+            MainTab.PAIRING -> "设备配对"
+            MainTab.SETTINGS -> "系统设置"
+        }
 
-        binding.tabSettings.background = if (!showHistory) activeBg else null
-        binding.tabSettings.elevation = if (!showHistory) activeElevation else 0f
-        binding.tvTabSettings.setTextColor(if (!showHistory) activeTextColor else inactiveTextColor)
-        binding.tvTabSettings.setTypeface(null, if (!showHistory) Typeface.BOLD else Typeface.NORMAL)
-
-        binding.panelHistory.visibility = if (showHistory) View.VISIBLE else View.GONE
-        binding.panelSettings.visibility = if (showHistory) View.GONE else View.VISIBLE
+        applyNavItemStyle(binding.navPillClipboard, binding.navIconClipboard, binding.navLabelClipboard, tab == MainTab.CLIPBOARD)
+        applyNavItemStyle(binding.navPillFiles, binding.navIconFiles, binding.navLabelFiles, tab == MainTab.FILES)
+        applyNavItemStyle(binding.navPillPairing, binding.navIconPairing, binding.navLabelPairing, tab == MainTab.PAIRING)
+        applyNavItemStyle(binding.navPillSettings, binding.navIconSettings, binding.navLabelSettings, tab == MainTab.SETTINGS)
     }
 
-    private fun setupHistoryList() {
-        adapter = HistoryAdapter { item ->
+    private fun applyNavItemStyle(pill: FrameLayout, icon: ImageView, label: TextView, active: Boolean) {
+        val pillBg = if (active) ContextCompat.getColor(this, R.color.accent_emerald_soft) else Color.TRANSPARENT
+        val iconColor = ContextCompat.getColor(this, if (active) R.color.accent_emerald else R.color.text_muted)
+        val labelColor = ContextCompat.getColor(this, if (active) R.color.accent_emerald_text else R.color.text_muted)
+
+        pill.backgroundTintList = ColorStateList.valueOf(pillBg)
+        icon.imageTintList = ColorStateList.valueOf(iconColor)
+        label.setTextColor(labelColor)
+        label.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+    }
+
+    private fun setupLists() {
+        historyAdapter = HistoryAdapter { item ->
             app.clipboardController.copyFromHistoryLocally(item.kind, item.mime, item.fullText, item.imageFilePath)
             Toast.makeText(this, "已重新复制到本机剪贴板", Toast.LENGTH_SHORT).show()
         }
         binding.rvHistory.layoutManager = LinearLayoutManager(this)
-        binding.rvHistory.adapter = adapter
+        binding.rvHistory.adapter = historyAdapter
+
+        fileAdapter = FileTransferAdapter { item -> openTransferredFile(item) }
+        binding.rvFiles.layoutManager = LinearLayoutManager(this)
+        binding.rvFiles.adapter = fileAdapter
     }
 
     private fun setupButtons() {
@@ -142,8 +188,8 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnPushNow.setOnClickListener {
             if (app.configStore.current.syncKey.isBlank()) {
-                selectTab(showHistory = false)
-                Toast.makeText(this, "请先在“配对与设置”扫描二维码配对", Toast.LENGTH_SHORT).show()
+                selectTab(MainTab.PAIRING)
+                Toast.makeText(this, "请先在“配对”页扫描二维码配对", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             val captured = app.clipboardController.readForegroundClipboard()
@@ -155,9 +201,25 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnShizukuAuth.setOnClickListener {
+        binding.btnPickFiles.setOnClickListener {
+            if (app.configStore.current.syncKey.isBlank()) {
+                selectTab(MainTab.PAIRING)
+                Toast.makeText(this, "请先在“配对”页扫描二维码连接电脑", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            filePickerLauncher.launch(arrayOf("*/*"))
+        }
+
+        binding.btnClearFiles.setOnClickListener {
+            app.fileTransferStore.clear()
+            Toast.makeText(this, "已清空文件传输记录", Toast.LENGTH_SHORT).show()
+        }
+
+        val shizukuClick = View.OnClickListener {
             app.shizukuBridge.requestPermissionIfNeeded()
         }
+        binding.btnShizukuAuth.setOnClickListener(shizukuClick)
+        binding.btnPairingShizuku.setOnClickListener(shizukuClick)
 
         binding.btnClearHistory.setOnClickListener {
             app.historyStore.clear()
@@ -183,6 +245,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun sendSelectedUris(uris: List<Uri>) {
+        Toast.makeText(
+            this,
+            if (uris.size == 1) "正在读取并加密发送文件..." else "正在读取并发送 ${uris.size} 个文件...",
+            Toast.LENGTH_SHORT
+        ).show()
+
+        lifecycleScope.launch {
+            for (uri in uris) {
+                val readResult = withContext(Dispatchers.IO) {
+                    app.fileTransferStore.readFileFromUri(uri)
+                }
+                readResult.onSuccess { selected ->
+                    app.syncEngine.sendLocalFile(selected) { err ->
+                        if (err != null) {
+                            runOnUiThread { Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show() }
+                        }
+                    }
+                }.onFailure { err ->
+                    Toast.makeText(this@MainActivity, err.message ?: "读取文件失败", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun openTransferredFile(item: FileTransferItem) {
+        if (item.localUri.isBlank()) {
+            Toast.makeText(this, "文件路径无效", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val uri = Uri.parse(item.localUri)
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, item.mime.ifBlank { "*/*" })
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(viewIntent, "打开 ${item.fileName}"))
+        }.onFailure {
+            Toast.makeText(this, "未找到可打开该文件的应用，文件位于 Download/ClipSync", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun observeState() {
         lifecycleScope.launch {
             app.syncEngine.status.collect { snap ->
@@ -204,14 +308,19 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             app.shizukuBridge.status.collect { sh ->
                 binding.tvShizukuStatus.text = sh.message
-                binding.btnShizukuAuth.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
-                binding.btnShizukuAuth.text = when {
+                binding.tvPairingShizukuDetail.text = sh.message
+
+                val actionText = when {
                     !sh.binderAlive -> "重试检测"
                     !sh.permissionGranted -> "授权 Shizuku"
                     else -> "重新绑定"
                 }
+                binding.btnShizukuAuth.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
+                binding.btnShizukuAuth.text = actionText
+                binding.btnPairingShizuku.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
+                binding.btnPairingShizuku.text = actionText
 
-                val bannerBg = if (sh.monitorActive) 0xFFE6F8F3.toInt() else 0xFFF4F6FA.toInt()
+                val bannerBg = if (sh.monitorActive) 0xFFE6F8F3.toInt() else 0xFFFFFFFF.toInt()
                 val accentTint = if (sh.monitorActive) 0xFF047857.toInt() else 0xFF4B5563.toInt()
                 binding.shizukuBanner.backgroundTintList = ColorStateList.valueOf(bannerBg)
                 binding.ivShizukuIcon.imageTintList = ColorStateList.valueOf(accentTint)
@@ -221,11 +330,19 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             app.historyStore.items.collect { list ->
-                adapter.submitList(list)
-                binding.tvHistoryCount.text = list.size.toString()
+                historyAdapter.submitList(list)
                 val hasItems = list.isNotEmpty()
                 binding.rvHistory.visibility = if (hasItems) View.VISIBLE else View.GONE
                 binding.emptyStateCard.visibility = if (hasItems) View.GONE else View.VISIBLE
+            }
+        }
+
+        lifecycleScope.launch {
+            app.fileTransferStore.items.collect { list ->
+                fileAdapter.submitList(list)
+                val hasItems = list.isNotEmpty()
+                binding.rvFiles.visibility = if (hasItems) View.VISIBLE else View.GONE
+                binding.emptyFilesCard.visibility = if (hasItems) View.GONE else View.VISIBLE
             }
         }
     }

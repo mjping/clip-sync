@@ -7,6 +7,7 @@ import com.clipsync.app.clipboard.LocalCapturedClip
 import com.clipsync.app.clipboard.ShizukuClipboardBridge
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppConfigStore
+import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.HistoryStore
 import com.clipsync.app.protocol.LoopGuard
 import com.clipsync.app.protocol.ProtocolConstants
@@ -17,6 +18,8 @@ class ClipSyncApplication : Application() {
     lateinit var configStore: AppConfigStore
         private set
     lateinit var historyStore: HistoryStore
+        private set
+    lateinit var fileTransferStore: FileTransferStore
         private set
     lateinit var loopGuard: LoopGuard
         private set
@@ -35,9 +38,10 @@ class ClipSyncApplication : Application() {
 
         configStore = AppConfigStore(this)
         historyStore = HistoryStore(this)
+        fileTransferStore = FileTransferStore(this)
         loopGuard = LoopGuard(windowMs = 6_000L)
         clipboardController = AndroidClipboardController(this, loopGuard, historyStore)
-        syncEngine = HybridSyncEngine(this, configStore, historyStore, clipboardController)
+        syncEngine = HybridSyncEngine(this, configStore, historyStore, fileTransferStore, clipboardController)
 
         shizukuBridge = ShizukuClipboardBridge(
             context = this,
