@@ -38,6 +38,7 @@ import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.RelayUrlNormalizer
+import com.clipsync.app.service.AutoStartState
 import com.clipsync.app.service.KeepAliveNavigator
 import com.clipsync.app.service.SyncForegroundService
 import com.clipsync.app.transport.RelayStatusLevel
@@ -946,19 +947,33 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshKeepAliveUi() {
         val batteryIgnored = KeepAliveNavigator.isIgnoringBatteryOptimizations(this)
-        val autoStartConfirmed = app.configStore.isAutoStartConfirmed()
-        val pendingCount = (if (batteryIgnored) 0 else 1) + (if (autoStartConfirmed) 0 else 1)
+        val detectedAutoStart = KeepAliveNavigator.checkAutoStartState(this)
+        val autoStartDetectable = detectedAutoStart != AutoStartState.UNKNOWN
+        val autoStartEnabled = when (detectedAutoStart) {
+            AutoStartState.ENABLED -> {
+                if (!app.configStore.isAutoStartConfirmed()) app.configStore.setAutoStartConfirmed(true)
+                true
+            }
+            AutoStartState.DISABLED -> {
+                if (app.configStore.isAutoStartConfirmed()) app.configStore.setAutoStartConfirmed(false)
+                false
+            }
+            AutoStartState.UNKNOWN -> app.configStore.isAutoStartConfirmed()
+        }
+        val pendingCount = (if (batteryIgnored) 0 else 1) + (if (autoStartEnabled) 0 else 1)
 
-        // Home screen prominent onboarding card (auto-hides once both are configured)
+        // Home screen prominent onboarding card (auto-hides once both are enabled; reappears immediately if turned off)
         binding.cardKeepAliveGuide.visibility = if (pendingCount > 0) View.VISIBLE else View.GONE
         if (pendingCount > 0) {
             binding.tvKeepAlivePendingCount.text = "待设 $pendingCount 项"
             binding.tvGuideBatteryDone.visibility = if (batteryIgnored) View.VISIBLE else View.GONE
             binding.btnGuideBattery.visibility = if (batteryIgnored) View.GONE else View.VISIBLE
 
-            binding.tvGuideAutoStartDone.visibility = if (autoStartConfirmed) View.VISIBLE else View.GONE
-            binding.btnGuideAutoStart.visibility = if (autoStartConfirmed) View.GONE else View.VISIBLE
-            binding.btnGuideAutoStartConfirm.visibility = if (autoStartConfirmed) View.GONE else View.VISIBLE
+            binding.tvGuideAutoStartDone.visibility = if (autoStartEnabled) View.VISIBLE else View.GONE
+            binding.btnGuideAutoStart.visibility = if (autoStartEnabled) View.GONE else View.VISIBLE
+            // Only show manual "已开" button on ROMs where system auto-start state cannot be queried automatically
+            binding.btnGuideAutoStartConfirm.visibility =
+                if (!autoStartEnabled && !autoStartDetectable) View.VISIBLE else View.GONE
         }
 
         // Permanent Settings keep-alive indicators
@@ -972,12 +987,16 @@ class MainActivity : AppCompatActivity() {
             binding.btnSettingsBattery.text = "去开启"
         }
 
-        if (autoStartConfirmed) {
-            binding.tvSettingsAutoStartStatus.text = "已确认开启 · 如仍被杀可在多任务中锁定卡片"
+        if (autoStartEnabled) {
+            binding.tvSettingsAutoStartStatus.text = if (autoStartDetectable) {
+                "已开启 · 多任务划掉后同步服务可保活"
+            } else {
+                "已确认开启 · 如仍被杀可在多任务中锁定卡片"
+            }
             binding.tvSettingsAutoStartStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald_text))
             binding.btnSettingsAutoStart.text = "去检查"
         } else {
-            binding.tvSettingsAutoStartStatus.text = "待开启 · 防止多任务划掉后同步服务被强杀"
+            binding.tvSettingsAutoStartStatus.text = "未开启 · 防止多任务划掉后同步服务被强杀"
             binding.tvSettingsAutoStartStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_text))
             binding.btnSettingsAutoStart.text = "去开启"
         }
@@ -1001,11 +1020,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openAutoStartSettingsPage() {
+        val detectable = KeepAliveNavigator.checkAutoStartState(this) != AutoStartState.UNKNOWN
         val openedVendorPage = KeepAliveNavigator.openAutoStartSettings(this)
         Toast.makeText(
             this,
-            if (openedVendorPage) "请找到 ClipSync 并打开「自启动」开关，返回后点「已开」"
-            else "请在应用信息页打开「自启动」或「允许后台运行」权限",
+            when {
+                openedVendorPage && detectable -> "请找到 ClipSync 打开「自启动」开关，返回后将自动检测"
+                openedVendorPage -> "请找到 ClipSync 打开「自启动」开关，返回后点「已开」"
+                else -> "请在应用信息页打开「自启动」或「允许后台运行」权限"
+            },
             Toast.LENGTH_LONG
         ).show()
     }
