@@ -1429,25 +1429,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            using var bmp = new Bitmap(64, 64);
-            using (var g = Graphics.FromImage(bmp))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(System.Drawing.Color.Transparent);
-
-                using var path = CreateRoundedRectPath(new RectangleF(4, 4, 56, 56), 16);
-                using var bgBrush = new SolidBrush(System.Drawing.Color.FromArgb(0, 179, 134));
-                g.FillPath(bgBrush, path);
-
-                using var boardPath = CreateRoundedRectPath(new RectangleF(19, 19, 26, 30), 6);
-                using var pen = new System.Drawing.Pen(System.Drawing.Color.White, 4f);
-                g.DrawPath(pen, boardPath);
-
-                using var clipPath = CreateRoundedRectPath(new RectangleF(25, 13, 14, 9), 3.5f);
-                using var clipBrush = new SolidBrush(System.Drawing.Color.White);
-                g.FillPath(clipBrush, clipPath);
-            }
-
+            using var bmp = ClipSyncIcon.Render(64);
             using var ms = new MemoryStream();
             bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
             ms.Position = 0;

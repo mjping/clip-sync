@@ -49,14 +49,8 @@
 
                 <!-- Brand Identity -->
                 <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,12,0">
-                    <Border Width="28" Height="28" CornerRadius="8.5" Background="{StaticResource AccentBrush}" Margin="0,0,10,0">
-                        <TextBlock Text="&#xE77F;"
-                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                   FontSize="14"
-                                   Foreground="#FFFFFF"
-                                   HorizontalAlignment="Center"
-                                   VerticalAlignment="Center"/>
-                    </Border>
+                    <Image Width="28" Height="28" Margin="0,0,10,0"
+                           Source="{Binding Icon, RelativeSource={RelativeSource AncestorType=Window}}"/>
                     <TextBlock Text="ClipSync"
                                FontSize="15"
                                FontWeight="SemiBold"

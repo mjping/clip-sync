@@ -1,5 +1,4 @@
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using ClipSync.Windows.Network;
 using Forms = System.Windows.Forms;
 
@@ -9,7 +8,7 @@ public sealed class TrayIconHost : IDisposable
 {
     private readonly Forms.NotifyIcon _notifyIcon;
     private readonly TrayMenuWindow _menuWindow;
-    private readonly Dictionary<TrayStatusLevel, Icon> _iconCache = new();
+    private readonly Dictionary<(TrayStatusLevel, int), Icon> _iconCache = new();
 
     public event Action? OpenRequested;
     public event Action? TogglePauseRequested;
@@ -67,39 +66,22 @@ public sealed class TrayIconHost : IDisposable
 
     private Icon GetOrCreateIcon(TrayStatusLevel level)
     {
-        if (_iconCache.TryGetValue(level, out var cached))
+        var size = Forms.SystemInformation.SmallIconSize.Width;
+        if (_iconCache.TryGetValue((level, size), out var cached))
             return cached;
 
-        var color = level switch
+        using var bitmap = ClipSyncIcon.Render(size, level);
+        var handle = bitmap.GetHicon();
+        try
         {
-            TrayStatusLevel.LanDirect => Color.FromArgb(16, 185, 129),   // Emerald green
-            TrayStatusLevel.RelayOnline => Color.FromArgb(37, 99, 235),  // Blue
-            TrayStatusLevel.Connecting => Color.FromArgb(245, 158, 11),  // Amber
-            TrayStatusLevel.Error => Color.FromArgb(239, 68, 68),        // Red
-            TrayStatusLevel.Paused => Color.FromArgb(148, 163, 184),     // Slate gray
-            _ => Color.FromArgb(100, 116, 139)                           // Muted slate
-        };
-
-        using var bmp = new Bitmap(32, 32);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-
-            using var bgBrush = new SolidBrush(color);
-            g.FillEllipse(bgBrush, 2, 2, 28, 28);
-
-            using var pen = new Pen(Color.White, 2.4f);
-            g.DrawRectangle(pen, 10, 9, 12, 15);
-            using var clipBrush = new SolidBrush(Color.White);
-            g.FillRectangle(clipBrush, 13, 6, 6, 4);
+            var icon = (Icon)Icon.FromHandle(handle).Clone();
+            _iconCache[(level, size)] = icon;
+            return icon;
         }
-
-        var hIcon = bmp.GetHicon();
-        var icon = (Icon)Icon.FromHandle(hIcon).Clone();
-        DestroyIcon(hIcon);
-        _iconCache[level] = icon;
-        return icon;
+        finally
+        {
+            DestroyIcon(handle);
+        }
     }
 
     public void Dispose()
