@@ -780,11 +780,13 @@
                                             <StackPanel x:Name="CompletedActionsPanel" Orientation="Horizontal" Visibility="Collapsed">
                                                 <Button Content="打开"
                                                         Style="{StaticResource SubtleActionButton}"
+                                                        ToolTip="使用默认程序打开此文件"
                                                         Margin="0,0,6,0"
                                                         Tag="{Binding}"
                                                         Click="OnOpenFileClick"/>
-                                                <Button Content="定位"
+                                                <Button Content="打开目录"
                                                         Style="{StaticResource PillButton}"
+                                                        ToolTip="在文件资源管理器中打开所在目录并选中该文件"
                                                         Height="28"
                                                         FontSize="11.5"
                                                         Padding="10,0"

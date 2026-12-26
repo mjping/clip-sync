@@ -513,7 +513,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ShowNotice($"无法定位文件: {ex.Message}");
+            ShowNotice($"无法打开文件所在目录: {ex.Message}");
         }
     }
 
