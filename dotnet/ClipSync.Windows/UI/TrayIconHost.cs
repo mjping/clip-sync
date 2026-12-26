@@ -8,8 +8,7 @@ namespace ClipSync.Windows.UI;
 public sealed class TrayIconHost : IDisposable
 {
     private readonly Forms.NotifyIcon _notifyIcon;
-    private readonly Forms.ToolStripMenuItem _pauseMenuItem;
-    private readonly Forms.ToolStripMenuItem _autoStartMenuItem;
+    private readonly TrayMenuWindow _menuWindow;
     private readonly Dictionary<TrayStatusLevel, Icon> _iconCache = new();
 
     public event Action? OpenRequested;
@@ -20,48 +19,30 @@ public sealed class TrayIconHost : IDisposable
 
     public TrayIconHost(bool autoStartEnabled)
     {
-        var menu = new Forms.ContextMenuStrip();
-
-        var openItem = new Forms.ToolStripMenuItem("打开 ClipSync");
-        openItem.Click += (_, _) => OpenRequested?.Invoke();
-        openItem.Font = new Font(openItem.Font, FontStyle.Bold);
-
-        _pauseMenuItem = new Forms.ToolStripMenuItem("暂停同步");
-        _pauseMenuItem.Click += (_, _) => TogglePauseRequested?.Invoke();
-
-        var reconnectItem = new Forms.ToolStripMenuItem("立即重连");
-        reconnectItem.Click += (_, _) => ReconnectRequested?.Invoke();
-
-        _autoStartMenuItem = new Forms.ToolStripMenuItem("开机自启")
-        {
-            CheckOnClick = true,
-            Checked = autoStartEnabled
-        };
-        _autoStartMenuItem.Click += (_, _) => AutoStartToggled?.Invoke(_autoStartMenuItem.Checked);
-
-        var exitItem = new Forms.ToolStripMenuItem("退出");
-        exitItem.Click += (_, _) => ExitRequested?.Invoke();
-
-        menu.Items.Add(openItem);
-        menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add(_pauseMenuItem);
-        menu.Items.Add(reconnectItem);
-        menu.Items.Add(_autoStartMenuItem);
-        menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add(exitItem);
+        _menuWindow = new TrayMenuWindow(autoStartEnabled);
+        _menuWindow.OpenRequested += () => OpenRequested?.Invoke();
+        _menuWindow.TogglePauseRequested += () => TogglePauseRequested?.Invoke();
+        _menuWindow.ReconnectRequested += () => ReconnectRequested?.Invoke();
+        _menuWindow.AutoStartToggled += enabled => AutoStartToggled?.Invoke(enabled);
+        _menuWindow.ExitRequested += () => ExitRequested?.Invoke();
 
         _notifyIcon = new Forms.NotifyIcon
         {
             Text = "ClipSync - 初始化中",
             Icon = GetOrCreateIcon(TrayStatusLevel.Idle),
-            ContextMenuStrip = menu,
             Visible = true
         };
 
-        _notifyIcon.MouseClick += (_, e) =>
+        _notifyIcon.MouseUp += (_, e) =>
         {
             if (e.Button == Forms.MouseButtons.Left)
+            {
                 OpenRequested?.Invoke();
+            }
+            else if (e.Button == Forms.MouseButtons.Right)
+            {
+                System.Windows.Application.Current?.Dispatcher.Invoke(() => _menuWindow.ShowAtCursor());
+            }
         };
     }
 
@@ -70,8 +51,7 @@ public sealed class TrayIconHost : IDisposable
         _notifyIcon.Icon = GetOrCreateIcon(snapshot.Level);
         var tip = $"ClipSync - {snapshot.SummaryText}";
         _notifyIcon.Text = tip.Length > 63 ? tip[..63] : tip;
-        _pauseMenuItem.Text = syncEnabled ? "暂停同步" : "恢复同步";
-        _autoStartMenuItem.Checked = autoStart;
+        _menuWindow.UpdateStatus(snapshot, syncEnabled, autoStart);
     }
 
     private Icon GetOrCreateIcon(TrayStatusLevel level)
@@ -115,6 +95,7 @@ public sealed class TrayIconHost : IDisposable
     {
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
+        _menuWindow.ForceCloseForShutdown();
         foreach (var icon in _iconCache.Values)
             icon.Dispose();
         _iconCache.Clear();
