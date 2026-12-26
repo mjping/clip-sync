@@ -12,6 +12,7 @@ import com.clipsync.app.crypto.DerivedKeys
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppConfig
 import com.clipsync.app.data.AppConfigStore
+import com.clipsync.app.data.AppLogger
 import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.HistoryStore
@@ -22,6 +23,8 @@ import com.clipsync.app.protocol.AuthOkMessage
 import com.clipsync.app.protocol.DeduplicationCache
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
 import com.clipsync.app.protocol.EventIdGenerator
+import com.clipsync.app.protocol.PairSecretsPayload
+import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import com.clipsync.app.protocol.PullLatestMessage
@@ -95,9 +98,17 @@ class HybridSyncEngine(
     private var networkCallbackRegistered = false
 
     private val _status = MutableStateFlow(
-        SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫描 Windows 端二维码或手动填写同步密钥", "")
+        SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫描局域网设备手动选择连接，或扫码配对", "")
     )
     val status: StateFlow<SyncStatusSnapshot> = _status.asStateFlow()
+
+    private val _discoveredLanDevices = MutableStateFlow<List<ScannedLanDevice>>(emptyList())
+    val discoveredLanDevices: StateFlow<List<ScannedLanDevice>> = _discoveredLanDevices.asStateFlow()
+
+    private val _isScanningLan = MutableStateFlow(false)
+    val isScanningLan: StateFlow<Boolean> = _isScanningLan.asStateFlow()
+
+    private val rawScannedDevices = ConcurrentHashMap<String, ScannedLanDevice>()
 
     private val connectivityManager: ConnectivityManager
         get() = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -154,15 +165,13 @@ class HybridSyncEngine(
             client.start()
         }
 
-        // Immediately try known LAN hint / last LAN endpoint if on Wi-Fi
-        val hintEndpoints = linkedSetOf<String>()
-        if (config.lanHint.isNotBlank()) hintEndpoints.add(config.lanHint.trim())
-        configStore.getLastLanEndpoint()?.let { hintEndpoints.add(it) }
-        for (ep in hintEndpoints) {
-            ensureLanClient(ep, derived, config)
+        // Immediately try user's selected LAN endpoint if configured
+        val preferredEndpoint = config.lanHint.trim().ifBlank { configStore.getLastLanEndpoint().orEmpty() }
+        if (preferredEndpoint.isNotBlank()) {
+            ensureLanClient(preferredEndpoint, derived, config)
         }
 
-        // Periodic lightweight LAN probe loop when on Wi-Fi and no LAN client is currently ready
+        // Periodic lightweight LAN scan (populates device list without blindly connecting to unselected PCs)
         discoveryJob = scope.launch {
             while (isActive) {
                 if (isOnWifi() && !hasReadyLanClient()) {
@@ -173,6 +182,123 @@ class HybridSyncEngine(
         }
 
         emitStatus()
+        emitDiscoveredDevices()
+    }
+
+    fun scanLanDevices() {
+        scope.launch {
+            if (_isScanningLan.value) return@launch
+            _isScanningLan.value = true
+            try {
+                val config = configStore.current
+                val localGroupId = keys?.groupId ?: ""
+                val scanned = lanDiscovery.scanOpenLanDevices(
+                    deviceId = config.deviceId,
+                    deviceName = config.deviceName,
+                    localGroupId = localGroupId,
+                    udpPort = config.lanUdpPort
+                )
+                rawScannedDevices.clear()
+                for (d in scanned) {
+                    rawScannedDevices[d.deviceId] = d
+                }
+                emitDiscoveredDevices()
+            } finally {
+                _isScanningLan.value = false
+            }
+        }
+    }
+
+    fun connectToLanDevice(device: ScannedLanDevice): String? {
+        val derived = keys ?: return "当前未配对，请先点击配对或扫码导入密钥"
+        if (device.wsPort <= 0) return "目标设备不支持作为局域网服务端接入"
+        val endpoint = device.endpoint
+        val config = configStore.current
+
+        // Switch cleanly to user's explicitly chosen LAN target
+        for ((ep, client) in lanClients.entries.toList()) {
+            if (ep != endpoint) {
+                lanClients.remove(ep)
+                client.stop()
+            }
+        }
+
+        val updated = config.copy(lanHint = endpoint)
+        configStore.save(updated)
+        configStore.saveLastLanEndpoint(endpoint)
+
+        val existing = lanClients[endpoint]
+        if (existing != null) {
+            existing.triggerImmediateReconnect()
+        } else {
+            ensureLanClient(endpoint, derived, updated)
+        }
+
+        emitStatus()
+        emitDiscoveredDevices()
+        return null
+    }
+
+    fun disconnectLanDevice(device: ScannedLanDevice) {
+        val targets = lanClients.entries.filter { (ep, client) ->
+            ep == device.endpoint || client.peers.any { it.deviceId == device.deviceId }
+        }
+        for ((ep, client) in targets) {
+            lanClients.remove(ep)
+            client.stop()
+        }
+
+        val cur = configStore.current
+        if (cur.lanHint == device.endpoint) {
+            configStore.save(cur.copy(lanHint = ""))
+        }
+        if (configStore.getLastLanEndpoint() == device.endpoint) {
+            configStore.clearLastLanEndpoint()
+        }
+
+        emitStatus()
+        emitDiscoveredDevices()
+    }
+
+    suspend fun pairWithLanDevice(
+        device: ScannedLanDevice,
+        onSasCodeReady: (sasCode: String, serverName: String) -> Unit
+    ): Result<PairSecretsPayload> {
+        if (device.wsPort <= 0) {
+            return Result.failure(IllegalArgumentException("该设备不支持配对接入"))
+        }
+        val config = configStore.current
+        return runCatching {
+            val secrets = LanPairingClient.pairWithHost(
+                host = device.host,
+                wsPort = device.wsPort,
+                localDeviceId = config.deviceId,
+                localDeviceName = config.deviceName,
+                onSasCodeReady = onSasCodeReady
+            )
+            val updated = config.copy(
+                syncKey = secrets.syncKey.trim(),
+                relayUrl = secrets.relayUrl.trim().ifBlank { config.relayUrl },
+                relayToken = secrets.relayToken.trim().ifBlank { config.relayToken },
+                lanHint = device.endpoint
+            )
+            configStore.save(updated)
+            configStore.saveLastLanEndpoint(device.endpoint)
+            applyConfigAndRestart(updated)
+            secrets
+        }
+    }
+
+    fun startForegroundDiscoveryResponder() {
+        val cfg = configStore.current
+        lanDiscovery.startForegroundResponder(scope, cfg.lanUdpPort) {
+            val cur = configStore.current
+            Triple(cur.deviceId, cur.deviceName, keys?.groupId ?: "")
+        }
+    }
+
+    fun stopForegroundDiscoveryResponder() {
+        lanDiscovery.stopForegroundResponder()
     }
 
     fun triggerReconnectAndProbe() {
@@ -352,17 +478,67 @@ class HybridSyncEngine(
     }
 
     private suspend fun probeLanPeersNow() {
-        val derived = keys ?: return
         val config = configStore.current
-        if (!config.syncEnabled || !isOnWifi()) return
+        if (!isOnWifi()) return
 
-        val peers = lanDiscovery.probeOnce(derived, config.deviceId, config.deviceName, config.lanUdpPort)
-        for (peer in peers) {
-            val ep = "${peer.host}:${peer.wsPort}"
-            configStore.saveLastLanEndpoint(ep)
-            ensureLanClient(ep, derived, config)
+        val localGroupId = keys?.groupId ?: ""
+        val scanned = lanDiscovery.scanOpenLanDevices(
+            deviceId = config.deviceId,
+            deviceName = config.deviceName,
+            localGroupId = localGroupId,
+            udpPort = config.lanUdpPort,
+            timeoutMs = 1_800L
+        )
+        for (d in scanned) {
+            rawScannedDevices[d.deviceId] = d
         }
+        emitDiscoveredDevices()
         emitStatus()
+    }
+
+    private fun emitDiscoveredDevices() {
+        val localGroupId = keys?.groupId ?: ""
+        val connectedByDeviceId = HashMap<String, Pair<String, PeerInfo>>()
+        for ((ep, client) in lanClients) {
+            if (!client.isReady) continue
+            for (p in client.peers) {
+                connectedByDeviceId[p.deviceId] = Pair(ep, p)
+            }
+        }
+
+        val merged = LinkedHashMap<String, ScannedLanDevice>()
+        for ((id, dev) in rawScannedDevices) {
+            val isConnected = connectedByDeviceId.containsKey(id) ||
+                lanClients[dev.endpoint]?.isReady == true
+            val sameGroup = localGroupId.isNotBlank() && dev.groupId.equals(localGroupId, ignoreCase = true)
+            merged[id] = dev.copy(isSameGroup = sameGroup || isConnected, isConnected = isConnected)
+        }
+
+        for ((id, pair) in connectedByDeviceId) {
+            val (ep, info) = pair
+            if (!merged.containsKey(id)) {
+                val hostPart = ep.substringBefore(':')
+                val portPart = ep.substringAfter(':', "19527").toIntOrNull() ?: ProtocolConstants.DEFAULT_LAN_WS_PORT
+                merged[id] = ScannedLanDevice(
+                    deviceId = id,
+                    deviceName = info.deviceName.ifBlank { id },
+                    platform = info.platform,
+                    host = hostPart,
+                    wsPort = portPart,
+                    groupId = localGroupId,
+                    isSameGroup = true,
+                    isConnected = true
+                )
+            }
+        }
+
+        _discoveredLanDevices.value = merged.values
+            .filter { it.wsPort > 0 || it.isConnected }
+            .sortedWith(
+                compareByDescending<ScannedLanDevice> { it.isConnected }
+                    .thenByDescending { it.isSameGroup }
+                    .thenBy { it.deviceName.lowercase() }
+            )
     }
 
     private fun ensureLanClient(hostPort: String, derived: DerivedKeys, config: AppConfig) {
@@ -395,10 +571,14 @@ class HybridSyncEngine(
             getLatestLocalMeta = {
                 synchronized(latestGate) { Pair(latestEnvelope?.eventId, latestEnvelope?.ts ?: 0L) }
             },
-            onStateChanged = { _, _ -> emitStatus() },
+            onStateChanged = { _, _ ->
+                emitStatus()
+                emitDiscoveredDevices()
+            },
             onPeersChanged = { peers ->
                 if (!isLanDirect) fileStreamManager.onRelayPeersUpdated(peers)
                 emitStatus()
+                emitDiscoveredDevices()
             },
             onAuthenticated = { authOk -> handleAuthenticated(client, authOk, config) },
             onEnvelopeReceived = { env ->
@@ -549,6 +729,7 @@ class HybridSyncEngine(
                 )
             )
         } catch (t: Throwable) {
+            AppLogger.error("SyncEngine", "Incoming envelope failed (event=${envelope.eventId}, kind=${envelope.kind}, transport=$transportLabel)", t)
             if (isFile) {
                 fileTransferStore.add(
                     FileTransferItem(
@@ -692,6 +873,7 @@ class HybridSyncEngine(
     }
 
     fun stop() {
+        stopForegroundDiscoveryResponder()
         if (networkCallbackRegistered) {
             runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
             networkCallbackRegistered = false

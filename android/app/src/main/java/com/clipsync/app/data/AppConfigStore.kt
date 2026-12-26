@@ -80,6 +80,10 @@ class AppConfigStore(context: Context) {
         prefs.edit().putString("last_lan_endpoint", endpoint).apply()
     }
 
+    fun clearLastLanEndpoint() {
+        prefs.edit().remove("last_lan_endpoint").apply()
+    }
+
     fun getLastLanEndpoint(): String? =
         prefs.getString("last_lan_endpoint", null)?.takeIf { it.isNotBlank() }
 }

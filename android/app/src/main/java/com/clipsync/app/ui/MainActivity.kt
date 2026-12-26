@@ -19,8 +19,10 @@ import android.widget.Toast
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.doAfterTextChanged
@@ -29,15 +31,18 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.R
 import com.clipsync.app.data.AppConfig
+import com.clipsync.app.data.AppLogger
 import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.service.SyncForegroundService
+import com.clipsync.app.transport.ScannedLanDevice
 import com.clipsync.app.transport.StatusLevel
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -52,7 +57,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var app: ClipSyncApplication
     private lateinit var historyAdapter: HistoryAdapter
     private lateinit var fileAdapter: FileTransferAdapter
+    private lateinit var lanDeviceAdapter: LanDeviceAdapter
     private var currentTab: MainTab = MainTab.CLIPBOARD
+    private var activePairJob: Job? = null
     private val historySearchQuery = MutableStateFlow("")
     private val historyFilter = MutableStateFlow(HistoryFilter.ALL)
 
@@ -100,6 +107,16 @@ class MainActivity : AppCompatActivity() {
         loadConfigIntoUi(app.configStore.current)
         setupButtons()
         observeState()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        app.syncEngine.startForegroundDiscoveryResponder()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        app.syncEngine.stopForegroundDiscoveryResponder()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -159,6 +176,10 @@ class MainActivity : AppCompatActivity() {
         applyNavItemStyle(binding.navPillFiles, binding.navIconFiles, binding.navLabelFiles, tab == MainTab.FILES)
         applyNavItemStyle(binding.navPillPairing, binding.navIconPairing, binding.navLabelPairing, tab == MainTab.PAIRING)
         applyNavItemStyle(binding.navPillSettings, binding.navIconSettings, binding.navLabelSettings, tab == MainTab.SETTINGS)
+
+        if (tab == MainTab.PAIRING) {
+            app.syncEngine.scanLanDevices()
+        }
     }
 
     private fun applyNavItemStyle(pill: FrameLayout, icon: ImageView, label: TextView, active: Boolean) {
@@ -189,6 +210,10 @@ class MainActivity : AppCompatActivity() {
         )
         binding.rvFiles.layoutManager = LinearLayoutManager(this)
         binding.rvFiles.adapter = fileAdapter
+
+        lanDeviceAdapter = LanDeviceAdapter { device -> onLanDeviceActionClicked(device) }
+        binding.rvLanDevices.layoutManager = LinearLayoutManager(this)
+        binding.rvLanDevices.adapter = lanDeviceAdapter
     }
 
     private fun setupButtons() {
@@ -250,6 +275,10 @@ class MainActivity : AppCompatActivity() {
         binding.chipFilterImage.setOnClickListener { selectHistoryFilter(HistoryFilter.IMAGE) }
         selectHistoryFilter(HistoryFilter.ALL)
 
+        binding.btnScanLanDevices.setOnClickListener {
+            app.syncEngine.scanLanDevices()
+        }
+
         binding.btnScanQr.setOnClickListener {
             val opts = ScanOptions().apply {
                 setCaptureActivity(PortraitCaptureActivity::class.java)
@@ -267,6 +296,30 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnBatteryWhitelist.setOnClickListener {
             requestBatteryOptimizationWhitelist()
+        }
+
+        binding.btnShareTodayLog.setOnClickListener {
+            shareTodayLogFile()
+        }
+    }
+
+    private fun shareTodayLogFile() {
+        val logFile = AppLogger.getTodayLogFile()
+        if (logFile == null || !logFile.exists()) {
+            Toast.makeText(this, "今日暂无日志文件", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", logFile)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, logFile.name)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, "导出或查看 ${logFile.name}"))
+        }.onFailure {
+            Toast.makeText(this, "无法导出日志：${it.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -291,6 +344,62 @@ class MainActivity : AppCompatActivity() {
             if (sources.isNotEmpty()) {
                 app.syncEngine.sendLocalFiles(sources) { err ->
                     runOnUiThread { Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show() }
+                }
+            }
+        }
+    }
+
+    private fun onLanDeviceActionClicked(device: ScannedLanDevice) {
+        when {
+            device.isConnected -> {
+                app.syncEngine.disconnectLanDevice(device)
+                Toast.makeText(this, "已断开 ${device.deviceName}", Toast.LENGTH_SHORT).show()
+            }
+            device.isSameGroup -> {
+                val err = app.syncEngine.connectToLanDevice(device)
+                if (err != null) {
+                    Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                } else {
+                    loadConfigIntoUi(app.configStore.current)
+                    Toast.makeText(this, "正在直连 ${device.deviceName} (${device.endpoint})...", Toast.LENGTH_SHORT).show()
+                }
+            }
+            else -> {
+                startInteractiveLanPairing(device)
+            }
+        }
+    }
+
+    private fun startInteractiveLanPairing(device: ScannedLanDevice) {
+        activePairJob?.cancel()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("正在请求配对 ${device.deviceName}")
+            .setMessage("正在与 ${device.endpoint} 建立安全密钥交换通道...")
+            .setCancelable(false)
+            .setNegativeButton("取消") { d, _ ->
+                activePairJob?.cancel()
+                d.dismiss()
+            }
+            .create()
+        dialog.show()
+
+        activePairJob = lifecycleScope.launch {
+            val res = app.syncEngine.pairWithLanDevice(device) { sasCode, serverName ->
+                val formatted = if (sasCode.length == 6) "${sasCode.substring(0, 3)} ${sasCode.substring(3)}" else sasCode
+                runOnUiThread {
+                    if (dialog.isShowing) {
+                        dialog.setTitle("请在电脑端确认配对")
+                        dialog.setMessage("目标设备：$serverName (${device.endpoint})\n\n安全核对码：$formatted\n\n请在电脑弹窗核对数字无误后点击「允许配对」。")
+                    }
+                }
+            }
+            if (dialog.isShowing) dialog.dismiss()
+            res.onSuccess {
+                loadConfigIntoUi(app.configStore.current)
+                Toast.makeText(this@MainActivity, "已与 ${device.deviceName} 配对成功并开始连接", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    Toast.makeText(this@MainActivity, "配对失败：${err.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -412,6 +521,22 @@ class MainActivity : AppCompatActivity() {
                 val hasItems = list.isNotEmpty()
                 binding.rvFiles.visibility = if (hasItems) View.VISIBLE else View.GONE
                 binding.emptyFilesCard.visibility = if (hasItems) View.GONE else View.VISIBLE
+            }
+        }
+
+        lifecycleScope.launch {
+            app.syncEngine.discoveredLanDevices.collect { devices ->
+                lanDeviceAdapter.submitList(devices)
+                val hasDevices = devices.isNotEmpty()
+                binding.rvLanDevices.visibility = if (hasDevices) View.VISIBLE else View.GONE
+                binding.tvEmptyLanDevices.visibility = if (hasDevices) View.GONE else View.VISIBLE
+            }
+        }
+
+        lifecycleScope.launch {
+            app.syncEngine.isScanningLan.collect { scanning ->
+                binding.btnScanLanDevices.isEnabled = !scanning
+                binding.btnScanLanDevices.text = if (scanning) "扫描中..." else "扫描"
             }
         }
     }
