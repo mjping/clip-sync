@@ -477,64 +477,65 @@ public partial class QuickClipboardWindow : Window
     private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
         var mods = Keyboard.Modifiers;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
 
-        if (e.Key == Key.Escape)
+        if (key == Key.Escape)
         {
             e.Handled = true;
             HidePopupInternal(restoreFocus: true);
             return;
         }
 
-        if (e.Key == Key.Home && mods == ModifierKeys.None)
+        if (key == Key.Tab && (mods == ModifierKeys.None || mods == ModifierKeys.Shift))
+        {
+            CycleKindFilter(mods == ModifierKeys.Shift ? -1 : 1);
+            e.Handled = true;
+            return;
+        }
+
+        if (mods == ModifierKeys.Alt && (key == Key.Left || key == Key.Right))
+        {
+            CycleKindFilter(key == Key.Left ? -1 : 1);
+            e.Handled = true;
+            return;
+        }
+
+        if (mods == ModifierKeys.Control && (key == Key.Home || key == Key.Up))
         {
             JumpToTop();
             e.Handled = true;
             return;
         }
 
-        if (e.Key == Key.Left && mods == ModifierKeys.None)
-        {
-            CycleKindFilter(-1);
-            e.Handled = true;
-            return;
-        }
-
-        if (e.Key == Key.Right && mods == ModifierKeys.None)
-        {
-            CycleKindFilter(1);
-            e.Handled = true;
-            return;
-        }
-
-        if (e.Key == Key.Down)
+        if (key == Key.Down && mods == ModifierKeys.None)
         {
             MoveSelection(1);
             e.Handled = true;
             return;
         }
 
-        if (e.Key == Key.Up)
+        if (key == Key.Up && mods == ModifierKeys.None)
         {
             MoveSelection(-1);
             e.Handled = true;
             return;
         }
 
-        if (e.Key == Key.PageDown)
+        if (key == Key.PageDown)
         {
             MoveSelection(5);
             e.Handled = true;
             return;
         }
 
-        if (e.Key == Key.PageUp)
+        if (key == Key.PageUp)
         {
             MoveSelection(-5);
             e.Handled = true;
             return;
         }
 
-        if (e.Key == Key.Enter)
+        if (key == Key.Enter)
         {
             var selected = QuickList.SelectedItem as SyncHistoryItem;
             if (selected is null && _results.Count > 0)
@@ -548,7 +549,7 @@ public partial class QuickClipboardWindow : Window
             return;
         }
 
-        if (e.Key == Key.P && (mods & ModifierKeys.Control) == ModifierKeys.Control)
+        if (key == Key.P && (mods & ModifierKeys.Control) == ModifierKeys.Control)
         {
             if (QuickList.SelectedItem is SyncHistoryItem { CanPin: true } item)
             {
