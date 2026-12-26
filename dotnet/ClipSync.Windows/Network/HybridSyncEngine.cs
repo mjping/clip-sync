@@ -29,6 +29,33 @@ public sealed record SyncStatusSnapshot(
     string GroupId,
     string? LanEndpoint);
 
+public sealed record DiscoveredLanDevice(
+    string DeviceId,
+    string DeviceName,
+    string Platform,
+    string Host,
+    int WsPort,
+    string GroupId,
+    bool IsSameGroup,
+    bool IsConnected,
+    DateTimeOffset LastSeenUtc)
+{
+    public string Endpoint => WsPort > 0 ? $"{Host}:{WsPort}" : Host;
+    public bool IsAndroid => string.Equals(Platform, ProtocolConstants.PlatformAndroid, StringComparison.OrdinalIgnoreCase);
+    public string PlatformLabel => IsAndroid ? "Android" : "Windows";
+    public string PlatformGlyph => IsAndroid ? "\uE8EA" : "\uE7F8";
+
+    public string StatusBadgeText => IsConnected
+        ? "已连接"
+        : IsSameGroup
+            ? (WsPort > 0 ? "同组可连接" : "同组在线")
+            : "未配对";
+
+    public bool CanManualConnect => !IsConnected && WsPort > 0;
+    public bool ShowAndroidClientHint => !IsConnected && WsPort <= 0;
+    public string ConnectButtonText => IsSameGroup ? "连接" : "配对连接";
+}
+
 public sealed class HybridSyncEngine : IAsyncDisposable
 {
     private readonly AppSettings _settings;
@@ -36,7 +63,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private readonly DeduplicationCache _dedup = new(256);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingAcks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ManagedWsClient> _outboundLanPeers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DiscoveredLanDevice> _discoveredLanDevices = new(StringComparer.Ordinal);
     private readonly Lock _latestGate = new();
+    private readonly Func<PairApprovalRequest, CancellationToken, Task<bool>>? _pairApprovalHandler;
 
     private LanWsServer? _lanServer;
     private LanUdpDiscovery? _udpDiscovery;
@@ -54,10 +83,14 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<SyncHistoryItem>? HistoryAdded;
     public event Action<FileTransferItem>? FileTransferAdded;
     public event Action<FileTransferItem>? RemoteFileReceived;
+    public event Action<IReadOnlyList<DiscoveredLanDevice>>? DiscoveredDevicesChanged;
 
-    public HybridSyncEngine(AppSettings settings)
+    public HybridSyncEngine(
+        AppSettings settings,
+        Func<PairApprovalRequest, CancellationToken, Task<bool>>? pairApprovalHandler = null)
     {
         _settings = settings;
+        _pairApprovalHandler = pairApprovalHandler;
         _keys = SyncCrypto.DeriveKeys(settings.SyncKey);
         _syncEnabled = settings.SyncEnabled;
     }
@@ -80,9 +113,19 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _settings.DeviceId,
             _settings.DeviceName,
             _keys,
-            GetLatestEnvelope);
-        _lanServer.PeersChanged += EmitStatus;
-        _lanServer.PeerDisconnected += peerId => _fileTransferManager?.OnChannelDisconnected($"lan-in:{peerId}");
+            GetLatestEnvelope,
+            () => new PairSecretsPayload(_settings.SyncKey, _settings.RelayUrl, _settings.RelayToken),
+            _pairApprovalHandler);
+        _lanServer.PeersChanged += () =>
+        {
+            EmitStatus();
+            EmitDiscoveredDevices();
+        };
+        _lanServer.PeerDisconnected += peerId =>
+        {
+            _fileTransferManager?.OnChannelDisconnected($"lan-in:{peerId}");
+            EmitDiscoveredDevices();
+        };
         _lanServer.AckReceived += HandleAck;
         _lanServer.EnvelopeReceived += (env, peerId, replyAck) =>
             _ = HandleIncomingEnvelopeAsync(env, "局域网", replyAck);
@@ -110,6 +153,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _settings.DeviceName,
             _keys);
         _udpDiscovery.PeerDiscovered += OnLanPeerDiscovered;
+        _udpDiscovery.OpenPeerDiscovered += OnLanPeerDiscovered;
         _udpDiscovery.Start();
 
         if (!string.IsNullOrWhiteSpace(_settings.RelayUrl) &&
@@ -461,6 +505,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            AppLogger.Error("SyncEngine", $"Incoming envelope failed (event={envelope.EventId}, kind={envelope.Kind}, transport={transportLabel})", ex);
             if (isFile)
             {
                 FileTransferAdded?.Invoke(new FileTransferItem(
@@ -520,14 +565,73 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
     }
 
-    private void OnLanPeerDiscovered(IPAddress ip, LanDiscoveryPacket packet)
+    public async Task ScanLanDevicesAsync(CancellationToken ct = default)
     {
-        // Only connect outbound to another LAN server (Windows) using lexicographical tie-breaking to avoid dual connections
-        if (packet.Platform != ProtocolConstants.PlatformWindows || packet.WsPort <= 0) return;
-        if (string.CompareOrdinal(_settings.DeviceId, packet.DeviceId) >= 0) return;
-        if (_outboundLanPeers.ContainsKey(packet.DeviceId)) return;
+        if (_disposed || _udpDiscovery is null) return;
+        PruneStaleDiscoveredDevices();
+        EmitDiscoveredDevices();
+        await _udpDiscovery.ScanLanNowAsync(ct).ConfigureAwait(false);
+        try { await Task.Delay(700, ct).ConfigureAwait(false); } catch (OperationCanceledException) { }
+        PruneStaleDiscoveredDevices();
+        EmitDiscoveredDevices();
+    }
 
-        var uri = new Uri($"ws://{ip}:{packet.WsPort}/ws");
+    public IReadOnlyList<DiscoveredLanDevice> GetDiscoveredDevicesSnapshot()
+    {
+        var connectedInbound = _lanServer?.GetConnectedPeers() ?? [];
+        var connectedIds = GetConnectedLanPeerIds();
+        var merged = new Dictionary<string, DiscoveredLanDevice>(StringComparer.Ordinal);
+
+        foreach (var kv in _discoveredLanDevices)
+        {
+            var dev = kv.Value;
+            merged[kv.Key] = dev with
+            {
+                IsSameGroup = string.Equals(dev.GroupId, _keys.GroupId, StringComparison.OrdinalIgnoreCase),
+                IsConnected = connectedIds.Contains(dev.DeviceId)
+            };
+        }
+
+        foreach (var peer in connectedInbound)
+        {
+            if (merged.TryGetValue(peer.DeviceId, out var existing))
+            {
+                merged[peer.DeviceId] = existing with { IsConnected = true, IsSameGroup = true };
+            }
+            else
+            {
+                merged[peer.DeviceId] = new DiscoveredLanDevice(
+                    peer.DeviceId,
+                    peer.DeviceName,
+                    peer.Platform,
+                    peer.RemoteIp,
+                    0,
+                    _keys.GroupId,
+                    IsSameGroup: true,
+                    IsConnected: true,
+                    DateTimeOffset.UtcNow);
+            }
+        }
+
+        return merged.Values
+            .OrderByDescending(d => d.IsConnected)
+            .ThenByDescending(d => d.IsSameGroup)
+            .ThenByDescending(d => d.WsPort > 0)
+            .ThenBy(d => d.DeviceName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public void ConnectOutboundLanPeer(string deviceId, string host, int wsPort)
+    {
+        if (_disposed || wsPort <= 0 || string.IsNullOrWhiteSpace(host)) return;
+
+        if (_outboundLanPeers.TryGetValue(deviceId, out var existing))
+        {
+            existing.TriggerImmediateReconnect();
+            return;
+        }
+
+        var uri = new Uri($"ws://{host}:{wsPort}/ws");
         var client = new ManagedWsClient(
             uri,
             _keys,
@@ -537,15 +641,23 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             relayToken: null,
             GetLatestMetaTuple);
 
-        if (!_outboundLanPeers.TryAdd(packet.DeviceId, client))
+        if (!_outboundLanPeers.TryAdd(deviceId, client))
         {
             _ = client.DisposeAsync();
             return;
         }
 
-        var channelId = $"lan-out:{packet.DeviceId}";
-        client.StateChanged += (_, _) => EmitStatus();
-        client.SessionDisconnected += () => _fileTransferManager?.OnChannelDisconnected(channelId);
+        var channelId = $"lan-out:{deviceId}";
+        client.StateChanged += (_, _) =>
+        {
+            EmitStatus();
+            EmitDiscoveredDevices();
+        };
+        client.SessionDisconnected += () =>
+        {
+            _fileTransferManager?.OnChannelDisconnected(channelId);
+            EmitDiscoveredDevices();
+        };
         client.AckReceived += HandleAck;
         client.Authenticated += authOk => _ = HandleAuthenticatedAsync(client, authOk);
         client.EnvelopeReceived += env =>
@@ -556,7 +668,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 channelId,
                 "局域网",
                 IsLan: true,
-                [packet.DeviceId],
+                [deviceId],
                 client.SendTextRawAsync,
                 client.SendBinaryFrameAsync);
             _fileTransferManager?.HandleIncomingOffer(offer, ch);
@@ -566,7 +678,62 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         client.FileAckReceived += ack => _fileTransferManager?.HandleIncomingAck(ack, channelId);
         client.FileCancelReceived += cancel => _fileTransferManager?.HandleIncomingCancel(cancel);
         client.Start();
+        EmitStatus();
+        EmitDiscoveredDevices();
     }
+
+    public async Task DisconnectLanDeviceAsync(string deviceId)
+    {
+        if (_outboundLanPeers.TryRemove(deviceId, out var outbound))
+        {
+            await outbound.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (_lanServer is not null)
+        {
+            await _lanServer.DisconnectPeerAsync(deviceId).ConfigureAwait(false);
+        }
+
+        EmitStatus();
+        EmitDiscoveredDevices();
+    }
+
+    private void OnLanPeerDiscovered(IPAddress ip, LanDiscoveryPacket packet)
+    {
+        if (string.Equals(packet.DeviceId, _settings.DeviceId, StringComparison.Ordinal)) return;
+
+        var host = ip.ToString();
+        var isSameGroup = !string.IsNullOrWhiteSpace(packet.GroupId) &&
+                          string.Equals(packet.GroupId, _keys.GroupId, StringComparison.OrdinalIgnoreCase);
+        var isConnected = GetConnectedLanPeerIds().Contains(packet.DeviceId);
+
+        _discoveredLanDevices[packet.DeviceId] = new DiscoveredLanDevice(
+            packet.DeviceId,
+            string.IsNullOrWhiteSpace(packet.DeviceName) ? packet.DeviceId : packet.DeviceName.Trim(),
+            string.IsNullOrWhiteSpace(packet.Platform) ? ProtocolConstants.PlatformWindows : packet.Platform.Trim().ToLowerInvariant(),
+            host,
+            packet.WsPort,
+            packet.GroupId ?? string.Empty,
+            isSameGroup,
+            isConnected,
+            DateTimeOffset.UtcNow);
+
+        EmitDiscoveredDevices();
+    }
+
+    private void PruneStaleDiscoveredDevices()
+    {
+        var connected = GetConnectedLanPeerIds();
+        var cutoff = DateTimeOffset.UtcNow.AddSeconds(-60);
+        foreach (var kv in _discoveredLanDevices)
+        {
+            if (!connected.Contains(kv.Key) && kv.Value.LastSeenUtc < cutoff)
+                _discoveredLanDevices.TryRemove(kv.Key, out _);
+        }
+    }
+
+    private void EmitDiscoveredDevices() =>
+        DiscoveredDevicesChanged?.Invoke(GetDiscoveredDevicesSnapshot());
 
     private void HandleAck(AckMessage ack)
     {

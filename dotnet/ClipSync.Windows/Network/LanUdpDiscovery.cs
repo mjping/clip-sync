@@ -24,6 +24,7 @@ public sealed class LanUdpDiscovery : IAsyncDisposable
     private Task? _announceTask;
 
     public event Action<IPAddress, LanDiscoveryPacket>? PeerDiscovered;
+    public event Action<IPAddress, LanDiscoveryPacket>? OpenPeerDiscovered;
 
     public LanUdpDiscovery(int udpPort, int wsPort, string deviceId, string deviceName, DerivedKeys keys)
     {
@@ -58,14 +59,50 @@ public sealed class LanUdpDiscovery : IAsyncDisposable
     public async Task BroadcastAnnounceNowAsync(CancellationToken ct = default)
     {
         if (_udp is null) return;
-        var payload = LanDiscoveryPacket.EncodeSigned(
+        var signedPayload = LanDiscoveryPacket.EncodeSigned(
             _keys,
             LanDiscoveryPacket.TypeAnnounce,
             _deviceId,
             _deviceName,
             ProtocolConstants.PlatformWindows,
             _wsPort);
+        var openPayload = LanDiscoveryPacket.EncodeOpenDiscovery(
+            LanDiscoveryPacket.TypeDiscoverAnnounce,
+            _keys.GroupId,
+            _deviceId,
+            _deviceName,
+            ProtocolConstants.PlatformWindows,
+            _wsPort);
 
+        await BroadcastPayloadAsync(signedPayload, ct).ConfigureAwait(false);
+        await BroadcastPayloadAsync(openPayload, ct).ConfigureAwait(false);
+    }
+
+    public async Task ScanLanNowAsync(CancellationToken ct = default)
+    {
+        if (_udp is null) return;
+        var openProbe = LanDiscoveryPacket.EncodeOpenDiscovery(
+            LanDiscoveryPacket.TypeDiscoverProbe,
+            _keys.GroupId,
+            _deviceId,
+            _deviceName,
+            ProtocolConstants.PlatformWindows,
+            _wsPort);
+
+        for (var i = 0; i < 2; i++)
+        {
+            await BroadcastPayloadAsync(openProbe, ct).ConfigureAwait(false);
+            if (i == 0)
+            {
+                try { await Task.Delay(550, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        }
+    }
+
+    private async Task BroadcastPayloadAsync(byte[] payload, CancellationToken ct)
+    {
+        if (_udp is null) return;
         var targets = new HashSet<IPAddress> { IPAddress.Broadcast };
         foreach (var (_, broadcast) in GetActiveLanSubnets())
             targets.Add(broadcast);
@@ -97,6 +134,28 @@ public sealed class LanUdpDiscovery : IAsyncDisposable
             try
             {
                 var result = await _udp.ReceiveAsync(ct).ConfigureAwait(false);
+
+                if (LanDiscoveryPacket.TryDecodeOpenDiscovery(result.Buffer, out var openPkt) && openPkt is not null)
+                {
+                    if (string.Equals(openPkt.DeviceId, _deviceId, StringComparison.Ordinal))
+                        continue;
+
+                    OpenPeerDiscovered?.Invoke(result.RemoteEndPoint.Address, openPkt);
+
+                    if (openPkt.T == LanDiscoveryPacket.TypeDiscoverProbe)
+                    {
+                        var openReply = LanDiscoveryPacket.EncodeOpenDiscovery(
+                            LanDiscoveryPacket.TypeDiscoverAnnounce,
+                            _keys.GroupId,
+                            _deviceId,
+                            _deviceName,
+                            ProtocolConstants.PlatformWindows,
+                            _wsPort);
+                        await _udp.SendAsync(openReply, result.RemoteEndPoint, ct).ConfigureAwait(false);
+                    }
+                    continue;
+                }
+
                 if (!LanDiscoveryPacket.TryDecodeAndVerify(result.Buffer, _keys, out var packet) || packet is null)
                     continue;
                 if (string.Equals(packet.DeviceId, _deviceId, StringComparison.Ordinal))

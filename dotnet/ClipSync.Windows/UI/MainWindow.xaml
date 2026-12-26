@@ -829,6 +829,210 @@
                               HorizontalScrollBarVisibility="Disabled"
                               Margin="22,2,14,12">
                     <StackPanel Margin="0,0,8,10">
+                        <!-- LAN Device Scanner & Manual Connect Card -->
+                        <Border Background="{StaticResource SurfaceBrush}"
+                                BorderBrush="{StaticResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="14"
+                                Padding="18,16"
+                                Margin="0,0,0,14"
+                                Effect="{StaticResource CardShadow}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="局域网设备"
+                                                       FontSize="15"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                                            <Border Background="#EEF2F8" CornerRadius="8" Padding="7,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                <TextBlock x:Name="LanDevicesCountText" Text="0 台" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock Text="自动扫描同局域网内全部 ClipSync 设备，由你手动选择连接或一键加密配对"
+                                                   FontSize="11.5"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   Margin="0,3,0,0"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+
+                                    <Button x:Name="ScanLanButton"
+                                            Grid.Column="1"
+                                            Style="{StaticResource PillButton}"
+                                            Height="32"
+                                            Padding="12,0"
+                                            Click="OnScanLanDevicesClick">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,5,0" Foreground="#00B386"/>
+                                            <TextBlock x:Name="ScanLanButtonLabel" Text="刷新扫描" FontSize="12" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+
+                                <!-- Outbound Pairing SAS Code Banner -->
+                                <Border x:Name="OutboundPairBanner"
+                                        Visibility="Collapsed"
+                                        Background="#E6F8F3"
+                                        BorderBrush="#A7F3D0"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="12,9"
+                                        Margin="0,0,0,10">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="OutboundPairBannerText"
+                                                   Grid.Column="0"
+                                                   Text="正在等待对端确认配对..."
+                                                   FontSize="12"
+                                                   FontWeight="Medium"
+                                                   Foreground="#047857"
+                                                   VerticalAlignment="Center"
+                                                   TextWrapping="Wrap"/>
+                                        <Button Grid.Column="1"
+                                                Content="取消"
+                                                Style="{StaticResource DangerGhostButton}"
+                                                Margin="10,0,0,0"
+                                                Click="OnCancelOutboundPairClick"/>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Empty LAN Devices State -->
+                                <Border x:Name="EmptyLanDevicesState"
+                                        Background="#F8FAFC"
+                                        BorderBrush="#E8EDF5"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="16,14">
+                                    <TextBlock Text="暂未扫描到局域网内的其他 ClipSync 设备，请确认对方已打开软件并处于同一 Wi-Fi / 局域网，点击右上角「刷新扫描」重试。"
+                                               FontSize="12"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               TextWrapping="Wrap"
+                                               TextAlignment="Center"/>
+                                </Border>
+
+                                <!-- Discovered LAN Devices List -->
+                                <ItemsControl x:Name="LanDevicesList" Visibility="Collapsed">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border x:Name="DevCard"
+                                                    Background="#F8FAFC"
+                                                    BorderBrush="#E5EAF2"
+                                                    BorderThickness="1"
+                                                    CornerRadius="11"
+                                                    Padding="12,10"
+                                                    Margin="0,0,0,8">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+
+                                                    <Border x:Name="PlatformBadge"
+                                                            Grid.Column="0"
+                                                            Width="36"
+                                                            Height="36"
+                                                            CornerRadius="10"
+                                                            Background="#EBF5FF"
+                                                            Margin="0,0,11,0"
+                                                            VerticalAlignment="Center">
+                                                        <TextBlock x:Name="PlatformGlyphText"
+                                                                   Text="{Binding PlatformGlyph}"
+                                                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                                   FontSize="15"
+                                                                   Foreground="#2563EB"
+                                                                   HorizontalAlignment="Center"
+                                                                   VerticalAlignment="Center"/>
+                                                    </Border>
+
+                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding DeviceName}"
+                                                                       FontSize="13.5"
+                                                                       FontWeight="SemiBold"
+                                                                       Foreground="#111827"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       MaxWidth="210"/>
+                                                            <Border x:Name="DevStatusPill"
+                                                                    CornerRadius="5"
+                                                                    Padding="6,1.5"
+                                                                    Margin="8,0,0,0"
+                                                                    Background="#EEF2F8"
+                                                                    VerticalAlignment="Center">
+                                                                <TextBlock x:Name="DevStatusText"
+                                                                           Text="{Binding StatusBadgeText}"
+                                                                           FontSize="10.5"
+                                                                           FontWeight="SemiBold"
+                                                                           Foreground="#475569"/>
+                                                            </Border>
+                                                        </StackPanel>
+                                                        <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
+                                                            <TextBlock Text="{Binding PlatformLabel}" FontSize="11.5" Foreground="#64748B"/>
+                                                            <TextBlock Text=" · " FontSize="11.5" Foreground="#CBD5E1"/>
+                                                            <TextBlock Text="{Binding Endpoint}" FontSize="11.5" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="#64748B"/>
+                                                        </StackPanel>
+                                                    </StackPanel>
+
+                                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Button x:Name="ConnectDevBtn"
+                                                                Content="{Binding ConnectButtonText}"
+                                                                Style="{StaticResource PrimaryButton}"
+                                                                Height="30"
+                                                                FontSize="12"
+                                                                Padding="12,0"
+                                                                Visibility="Collapsed"
+                                                                Tag="{Binding}"
+                                                                Click="OnConnectLanDeviceClick"/>
+                                                        <Button x:Name="DisconnectDevBtn"
+                                                                Content="断开"
+                                                                Style="{StaticResource DangerGhostButton}"
+                                                                Height="30"
+                                                                FontSize="12"
+                                                                Padding="11,0"
+                                                                Visibility="Collapsed"
+                                                                Tag="{Binding}"
+                                                                Click="OnDisconnectLanDeviceClick"/>
+                                                        <TextBlock x:Name="AndroidHintText"
+                                                                   Text="请在手机端点击连接"
+                                                                   FontSize="11"
+                                                                   Foreground="#94A3B8"
+                                                                   VerticalAlignment="Center"
+                                                                   Visibility="Collapsed"/>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+
+                                            <DataTemplate.Triggers>
+                                                <DataTrigger Binding="{Binding IsConnected}" Value="True">
+                                                    <Setter TargetName="DevCard" Property="Background" Value="#FFFFFF"/>
+                                                    <Setter TargetName="DevCard" Property="BorderBrush" Value="#A7F3D0"/>
+                                                    <Setter TargetName="PlatformBadge" Property="Background" Value="#E6F8F3"/>
+                                                    <Setter TargetName="PlatformGlyphText" Property="Foreground" Value="#00B386"/>
+                                                    <Setter TargetName="DevStatusPill" Property="Background" Value="#E6F8F3"/>
+                                                    <Setter TargetName="DevStatusText" Property="Foreground" Value="#047857"/>
+                                                    <Setter TargetName="DisconnectDevBtn" Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding CanManualConnect}" Value="True">
+                                                    <Setter TargetName="ConnectDevBtn" Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding ShowAndroidClientHint}" Value="True">
+                                                    <Setter TargetName="AndroidHintText" Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </DataTemplate.Triggers>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
                         <!-- QR Hero Card -->
                         <Border Background="{StaticResource SurfaceBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}"
@@ -1144,6 +1348,40 @@
                                         </StackPanel>
                                     </Grid>
                                 </StackPanel>
+                            </Border>
+
+                            <!-- Category 5: Diagnostics & Daily Logs -->
+                            <Border Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="14"
+                                    Padding="18,15"
+                                    Margin="0,12,0,0"
+                                    Effect="{StaticResource CardShadow}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                        <TextBlock Text="运行日志"
+                                                   FontSize="14"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"/>
+                                        <TextBlock Text="按天记录连接、传输与异常堆栈（不记录密钥与剪贴板明文），每日自动清理旧日志。"
+                                                   FontSize="11.5"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,4,0,0"/>
+                                    </StackPanel>
+                                    <Button Grid.Column="1"
+                                            Content="打开日志目录"
+                                            Style="{StaticResource PillButton}"
+                                            Height="34"
+                                            Padding="12,0"
+                                            VerticalAlignment="Center"
+                                            Click="OnOpenLogDirClick"/>
+                                </Grid>
                             </Border>
                         </StackPanel>
                     </ScrollViewer>

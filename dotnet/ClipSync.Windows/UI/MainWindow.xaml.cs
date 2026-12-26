@@ -33,6 +33,7 @@ public partial class MainWindow : Window
 
     private readonly ObservableCollection<SyncHistoryItem> _history = [];
     private readonly ObservableCollection<FileTransferItem> _files = [];
+    private readonly ObservableCollection<DiscoveredLanDevice> _lanDevices = [];
     private readonly ICollectionView _historyView;
     private string _historySearchQuery = string.Empty;
     private string _historyKindFilter = "all"; // "all" | "text" | "image"
@@ -47,6 +48,10 @@ public partial class MainWindow : Window
     public event Action<SyncHistoryItem>? HistoryRecopyRequested;
     public event Action<IReadOnlyList<string>>? FilesSendRequested;
     public event Action<string>? FileCancelRequested;
+    public event Action? ScanLanDevicesRequested;
+    public event Action<DiscoveredLanDevice>? ConnectLanDeviceRequested;
+    public event Action<string>? DisconnectLanDeviceRequested;
+    public event Action? CancelOutboundPairRequested;
 
     public MainWindow(AppSettings initialSettings)
     {
@@ -61,6 +66,7 @@ public partial class MainWindow : Window
         _files.CollectionChanged += (_, _) => UpdateFilesEmptyState();
         HistoryList.ItemsSource = _historyView;
         FileList.ItemsSource = _files;
+        LanDevicesList.ItemsSource = _lanDevices;
 
         AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
         LoadSettingsIntoForm(initialSettings);
@@ -143,6 +149,46 @@ public partial class MainWindow : Window
     public void ShowNotice(string text)
     {
         Dispatcher.Invoke(() => FooterNoticeText.Text = $"{DateTime.Now:HH:mm:ss} · {text}");
+    }
+
+    public void UpdateLanDevices(IReadOnlyList<DiscoveredLanDevice> devices)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _lanDevices.Clear();
+            foreach (var d in devices)
+                _lanDevices.Add(d);
+
+            LanDevicesCountText.Text = $"{_lanDevices.Count} 台";
+            var hasDevices = _lanDevices.Count > 0;
+            LanDevicesList.Visibility = hasDevices ? Visibility.Visible : Visibility.Collapsed;
+            EmptyLanDevicesState.Visibility = hasDevices ? Visibility.Collapsed : Visibility.Visible;
+        });
+    }
+
+    public void SetLanScanningState(bool scanning)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            ScanLanButton.IsEnabled = !scanning;
+            ScanLanButtonLabel.Text = scanning ? "扫描中..." : "刷新扫描";
+        });
+    }
+
+    public void ShowOutboundPairBanner(string? text)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                OutboundPairBanner.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                OutboundPairBannerText.Text = text;
+                OutboundPairBanner.Visibility = Visibility.Visible;
+            }
+        });
     }
 
     public void LoadSettingsIntoForm(AppSettings settings)
@@ -298,8 +344,33 @@ public partial class MainWindow : Window
             : NavFiles.IsChecked == true
                 ? ("文件传输", "支持拖拽或多选流式发送，无文件大小上限")
                 : NavPairing.IsChecked == true
-                    ? ("设备配对", "扫码快速建立端到端加密信任组")
+                    ? ("设备配对", "扫描局域网设备手动选择连接，或扫码快速配对")
                     : ("系统设置", "常规、接收路径、安全密钥与中转配置");
+
+        if (NavPairing.IsChecked == true)
+            ScanLanDevicesRequested?.Invoke();
+    }
+
+    private void OnScanLanDevicesClick(object sender, RoutedEventArgs e)
+    {
+        ScanLanDevicesRequested?.Invoke();
+    }
+
+    private void OnConnectLanDeviceClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: DiscoveredLanDevice device })
+            ConnectLanDeviceRequested?.Invoke(device);
+    }
+
+    private void OnDisconnectLanDeviceClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: DiscoveredLanDevice device })
+            DisconnectLanDeviceRequested?.Invoke(device.DeviceId);
+    }
+
+    private void OnCancelOutboundPairClick(object sender, RoutedEventArgs e)
+    {
+        CancelOutboundPairRequested?.Invoke();
     }
 
     private void OnGoToSettingsClick(object sender, RoutedEventArgs e)
@@ -475,6 +546,19 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
         {
             FileDownloadDirBox.Text = dlg.FolderName;
+        }
+    }
+
+    private void OnOpenLogDirClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Directory.CreateDirectory(AppLogger.LogDirectory);
+            Process.Start(new ProcessStartInfo(AppLogger.LogDirectory) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowNotice($"无法打开日志目录: {ex.Message}");
         }
     }
 

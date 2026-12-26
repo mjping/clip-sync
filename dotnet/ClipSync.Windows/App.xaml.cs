@@ -17,15 +17,32 @@ public partial class App : System.Windows.Application
     private HybridSyncEngine? _syncEngine;
     private MainWindow? _mainWindow;
     private TrayIconHost? _trayIcon;
+    private CancellationTokenSource? _outboundPairCts;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
+        AppLogger.Initialize();
+        DispatcherUnhandledException += (_, args) =>
+        {
+            AppLogger.Error("Crash", "Unhandled WPF dispatcher exception", args.Exception);
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            AppLogger.Error("Crash", $"Unhandled AppDomain exception (terminating={args.IsTerminating})", args.ExceptionObject as Exception);
+        };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            AppLogger.Error("Crash", "Unobserved task exception", args.Exception);
+        };
+
         _singleInstanceMutex = new Mutex(true, @"Local\ClipSync_Windows_SingleInstance", out var createdNew);
         if (!createdNew)
         {
+            AppLogger.Info("App", "Second instance detected; exiting.");
             System.Windows.MessageBox.Show("ClipSync 已在系统托盘运行中。", "ClipSync", MessageBoxButton.OK, MessageBoxImage.Information);
+            AppLogger.Shutdown();
             Shutdown();
             return;
         }
@@ -41,6 +58,10 @@ public partial class App : System.Windows.Application
         _mainWindow.HistoryRecopyRequested += OnHistoryRecopyRequested;
         _mainWindow.FilesSendRequested += paths => _ = SendFilesAsync(paths);
         _mainWindow.FileCancelRequested += transferId => _syncEngine?.CancelFileTransfer(transferId);
+        _mainWindow.ScanLanDevicesRequested += () => _ = ScanLanDevicesAsync();
+        _mainWindow.ConnectLanDeviceRequested += device => _ = ConnectOrPairLanDeviceAsync(device);
+        _mainWindow.DisconnectLanDeviceRequested += deviceId => _ = DisconnectLanDeviceAsync(deviceId);
+        _mainWindow.CancelOutboundPairRequested += () => _outboundPairCts?.Cancel();
 
         _trayIcon = new TrayIconHost(_settings.AutoStart);
         _trayIcon.OpenRequested += ShowMainWindow;
@@ -73,7 +94,7 @@ public partial class App : System.Windows.Application
 
     private void StartSyncEngine(AppSettings settings)
     {
-        var engine = new HybridSyncEngine(settings);
+        var engine = new HybridSyncEngine(settings, HandlePairApprovalAsync);
         engine.StatusChanged += snapshot =>
         {
             Dispatcher.Invoke(() =>
@@ -82,6 +103,7 @@ public partial class App : System.Windows.Application
                 _trayIcon?.UpdateStatus(snapshot, engine.SyncEnabled, _settings.AutoStart);
             });
         };
+        engine.DiscoveredDevicesChanged += devices => _mainWindow?.UpdateLanDevices(devices);
         engine.HistoryAdded += item => _mainWindow?.AddHistoryItem(item);
         engine.FileTransferAdded += item => _mainWindow?.AddFileTransferItem(item);
         engine.RemoteFileReceived += item =>
@@ -95,10 +117,137 @@ public partial class App : System.Windows.Application
 
         _syncEngine = engine;
         engine.Start();
+        _mainWindow?.UpdateLanDevices(engine.GetDiscoveredDevicesSnapshot());
+    }
+
+    private async Task<bool> HandlePairApprovalAsync(PairApprovalRequest request, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        PairApprovalWindow? dialog = null;
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            dialog = new PairApprovalWindow(request);
+            dialog.Closed += (_, _) => tcs.TrySetResult(dialog.Approved);
+            dialog.Show();
+            dialog.Activate();
+        });
+
+        using var reg = ct.Register(() =>
+        {
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (dialog is { IsVisible: true })
+                    dialog.Close();
+            });
+            tcs.TrySetCanceled(ct);
+        });
+
+        return await tcs.Task.ConfigureAwait(false);
+    }
+
+    private async Task ScanLanDevicesAsync()
+    {
+        if (_syncEngine is null) return;
+        _mainWindow?.SetLanScanningState(true);
+        try
+        {
+            await _syncEngine.ScanLanDevicesAsync().ConfigureAwait(true);
+        }
+        finally
+        {
+            _mainWindow?.SetLanScanningState(false);
+        }
+    }
+
+    private async Task ConnectOrPairLanDeviceAsync(DiscoveredLanDevice device)
+    {
+        if (_syncEngine is null) return;
+        if (device.WsPort <= 0)
+        {
+            _mainWindow?.ShowNotice($"请在 {device.DeviceName} 手机端选择本电脑进行连接");
+            return;
+        }
+
+        if (device.IsSameGroup)
+        {
+            _syncEngine.ConnectOutboundLanPeer(device.DeviceId, device.Host, device.WsPort);
+            _mainWindow?.ShowNotice($"正在直连 {device.DeviceName} ({device.Endpoint})...");
+            return;
+        }
+
+        _outboundPairCts?.Cancel();
+        _outboundPairCts?.Dispose();
+        _outboundPairCts = new CancellationTokenSource();
+        var ct = _outboundPairCts.Token;
+
+        _mainWindow?.ShowOutboundPairBanner($"正在向 {device.DeviceName} ({device.Endpoint}) 发起安全配对请求...");
+        try
+        {
+            var secrets = await LanPairingClient.PairWithHostAsync(
+                device.Host,
+                device.WsPort,
+                _settings.DeviceId,
+                _settings.DeviceName,
+                (sasCode, serverName) =>
+                {
+                    var formatted = sasCode.Length == 6 ? $"{sasCode[..3]} {sasCode[3..]}" : sasCode;
+                    _mainWindow?.ShowOutboundPairBanner($"等待「{serverName}」确认配对 · 核对码 {formatted}");
+                },
+                ct).ConfigureAwait(true);
+
+            _mainWindow?.ShowOutboundPairBanner(null);
+
+            var updated = new AppSettings
+            {
+                DeviceId = _settings.DeviceId,
+                DeviceName = _settings.DeviceName,
+                SyncKey = secrets.SyncKey,
+                RelayUrl = string.IsNullOrWhiteSpace(secrets.RelayUrl) ? _settings.RelayUrl : secrets.RelayUrl,
+                RelayToken = string.IsNullOrWhiteSpace(secrets.RelayToken) ? _settings.RelayToken : secrets.RelayToken,
+                LanWsPort = _settings.LanWsPort,
+                LanUdpPort = _settings.LanUdpPort,
+                FileDownloadDir = _settings.FileDownloadDir,
+                AutoStart = _settings.AutoStart,
+                SyncEnabled = _settings.SyncEnabled
+            };
+
+            _settings = updated;
+            AppSettingsStore.Save(_settings);
+            _mainWindow?.LoadSettingsIntoForm(_settings);
+
+            if (_syncEngine is not null)
+            {
+                await _syncEngine.DisposeAsync().ConfigureAwait(true);
+                _syncEngine = null;
+            }
+
+            StartSyncEngine(_settings);
+            _syncEngine?.ConnectOutboundLanPeer(device.DeviceId, device.Host, device.WsPort);
+            _mainWindow?.ShowNotice($"已与 {device.DeviceName} 配对成功并建立连接");
+        }
+        catch (OperationCanceledException)
+        {
+            _mainWindow?.ShowOutboundPairBanner(null);
+            _mainWindow?.ShowNotice("已取消配对请求");
+        }
+        catch (Exception ex)
+        {
+            _mainWindow?.ShowOutboundPairBanner(null);
+            _mainWindow?.ShowNotice($"配对失败: {ex.Message}");
+        }
+    }
+
+    private async Task DisconnectLanDeviceAsync(string deviceId)
+    {
+        if (_syncEngine is null) return;
+        await _syncEngine.DisconnectLanDeviceAsync(deviceId).ConfigureAwait(true);
+        _mainWindow?.ShowNotice("已断开该局域网设备连接");
     }
 
     private async void OnSettingsSaved(AppSettings updated)
     {
+        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayConfigured={!string.IsNullOrWhiteSpace(updated.RelayUrl)}");
         _settings = updated;
         AutoStartHelper.SetEnabled(_settings.AutoStart);
         AppSettingsStore.Save(_settings);
@@ -157,6 +306,7 @@ public partial class App : System.Windows.Application
         _mainWindow?.AllowRealClose();
         _mainWindow?.Close();
         _singleInstanceMutex?.Dispose();
+        AppLogger.Shutdown();
         Shutdown();
     }
 }

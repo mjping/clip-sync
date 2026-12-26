@@ -8,22 +8,32 @@ using System.Text;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Transport;
 using ClipSync.Protocol.Wire;
+using ClipSync.Windows.Storage;
 
 namespace ClipSync.Windows.Network;
+
+public sealed record PairApprovalRequest(
+    string DeviceId,
+    string DeviceName,
+    string Platform,
+    string RemoteIp,
+    string SasCode);
 
 public sealed class LanPeerConnection
 {
     public string DeviceId { get; }
     public string DeviceName { get; }
     public string Platform { get; }
+    public string RemoteIp { get; }
     public WebSocketConnection Connection { get; }
     public ChunkReassembler Reassembler { get; } = new();
 
-    public LanPeerConnection(string deviceId, string deviceName, string platform, WebSocketConnection connection)
+    public LanPeerConnection(string deviceId, string deviceName, string platform, string remoteIp, WebSocketConnection connection)
     {
         DeviceId = deviceId;
         DeviceName = deviceName;
         Platform = platform;
+        RemoteIp = remoteIp;
         Connection = connection;
     }
 
@@ -42,6 +52,8 @@ public sealed class LanWsServer : IAsyncDisposable
     private readonly string _localDeviceName;
     private readonly DerivedKeys _keys;
     private readonly Func<EncryptedBlobEnvelope?> _getLatestEnvelope;
+    private readonly Func<PairSecretsPayload>? _getPairingSecrets;
+    private readonly Func<PairApprovalRequest, CancellationToken, Task<bool>>? _pairApprovalHandler;
     private readonly ConcurrentDictionary<string, LanPeerConnection> _peers = new(StringComparer.Ordinal);
 
     private TcpListener? _listener;
@@ -63,17 +75,31 @@ public sealed class LanWsServer : IAsyncDisposable
         string localDeviceId,
         string localDeviceName,
         DerivedKeys keys,
-        Func<EncryptedBlobEnvelope?> getLatestEnvelope)
+        Func<EncryptedBlobEnvelope?> getLatestEnvelope,
+        Func<PairSecretsPayload>? getPairingSecrets = null,
+        Func<PairApprovalRequest, CancellationToken, Task<bool>>? pairApprovalHandler = null)
     {
         _port = port;
         _localDeviceId = localDeviceId;
         _localDeviceName = localDeviceName;
         _keys = keys;
         _getLatestEnvelope = getLatestEnvelope;
+        _getPairingSecrets = getPairingSecrets;
+        _pairApprovalHandler = pairApprovalHandler;
     }
 
     public IReadOnlyList<LanPeerConnection> GetConnectedPeers() =>
         _peers.Values.Where(p => p.Connection.IsOpen).ToList();
+
+    public async Task DisconnectPeerAsync(string deviceId)
+    {
+        if (_peers.TryRemove(deviceId, out var peer))
+        {
+            await peer.Connection.TryCloseAsync(WebSocketCloseStatus.NormalClosure, "disconnected_by_user").ConfigureAwait(false);
+            PeersChanged?.Invoke();
+            PeerDisconnected?.Invoke(deviceId);
+        }
+    }
 
     public void Start()
     {
@@ -81,6 +107,7 @@ public sealed class LanWsServer : IAsyncDisposable
         _listener = new TcpListener(IPAddress.Any, _port);
         _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
         _listener.Start();
+        AppLogger.Info("LanServer", $"LAN WebSocket server listening on port {_port}");
         _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
 
@@ -142,6 +169,7 @@ public sealed class LanWsServer : IAsyncDisposable
                 });
                 await using var conn = new WebSocketConnection(ws);
 
+                var remoteIp = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "未知 IP";
                 var nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
                 await conn.SendControlAsync(
                     ChallengeMessage.Create(nonce, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), _localDeviceId),
@@ -152,7 +180,14 @@ public sealed class LanWsServer : IAsyncDisposable
                     return;
 
                 var authJson = authRaw.Value.AsUtf8Text();
-                if (ControlMessageParser.PeekType(authJson) != "auth")
+                var firstType = ControlMessageParser.PeekType(authJson);
+                if (firstType == "pair_req")
+                {
+                    await HandlePairingHandshakeAsync(conn, authJson, nonce, remoteIp, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (firstType != "auth")
                     return;
 
                 var auth = ControlMessageParser.Deserialize<AuthMessage>(authJson);
@@ -175,12 +210,14 @@ public sealed class LanWsServer : IAsyncDisposable
                     auth.DeviceId.Trim(),
                     string.IsNullOrWhiteSpace(auth.DeviceName) ? auth.DeviceId : auth.DeviceName.Trim(),
                     auth.Platform.Trim().ToLowerInvariant(),
+                    remoteIp,
                     conn);
 
                 if (_peers.TryGetValue(peer.DeviceId, out var oldPeer))
                     await oldPeer.Connection.TryCloseAsync(WebSocketCloseStatus.NormalClosure, "replaced").ConfigureAwait(false);
 
                 _peers[peer.DeviceId] = peer;
+                AppLogger.Info("LanServer", $"LAN peer authenticated: device={peer.DeviceId}, platform={peer.Platform}, name={peer.DeviceName}");
                 PeersChanged?.Invoke();
 
                 var serverSig = SyncCrypto.ComputeServerAuthSignature(_keys.AuthKey, nonce, _keys.GroupId, _localDeviceId);
@@ -279,19 +316,114 @@ public sealed class LanWsServer : IAsyncDisposable
                 }
             }
         }
-        catch
+        catch (OperationCanceledException)
         {
-            // Peer disconnected or invalid handshake.
+            // Normal server shutdown.
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("LanServer", $"LAN peer session ended ({peer?.DeviceId ?? "unauthenticated"}): {ex.Message}", ex);
         }
         finally
         {
             if (peer is not null && _peers.TryGetValue(peer.DeviceId, out var current) && ReferenceEquals(current, peer))
             {
                 _peers.TryRemove(peer.DeviceId, out _);
+                AppLogger.Info("LanServer", $"LAN peer disconnected: device={peer.DeviceId}");
                 PeersChanged?.Invoke();
                 PeerDisconnected?.Invoke(peer.DeviceId);
             }
         }
+    }
+
+    private async Task HandlePairingHandshakeAsync(
+        WebSocketConnection conn,
+        string pairReqJson,
+        string challengeNonce,
+        string remoteIp,
+        CancellationToken ct)
+    {
+        if (_pairApprovalHandler is null || _getPairingSecrets is null)
+        {
+            await conn.SendControlAsync(PairErrorMessage.Create("UNSUPPORTED", "当前电脑未开启局域网配对确认"), ct).ConfigureAwait(false);
+            return;
+        }
+
+        PairRequestMessage req;
+        byte[] clientPubSpki;
+        try
+        {
+            req = ControlMessageParser.Deserialize<PairRequestMessage>(pairReqJson);
+            if (req.V != ProtocolConstants.ProtocolVersion || string.IsNullOrWhiteSpace(req.DeviceId) || string.IsNullOrWhiteSpace(req.PubKey))
+                throw new InvalidDataException("配对请求参数无效");
+            clientPubSpki = Convert.FromBase64String(req.PubKey);
+        }
+        catch (Exception ex)
+        {
+            await conn.SendControlAsync(PairErrorMessage.Create("INVALID_REQUEST", ex.Message), ct).ConfigureAwait(false);
+            return;
+        }
+
+        using var serverKp = SyncCrypto.CreatePairingKeyPair();
+        byte[] serverPubSpki;
+        byte[] sharedSecret;
+        string sasCode;
+        try
+        {
+            serverPubSpki = SyncCrypto.ExportPairingPublicKey(serverKp);
+            sharedSecret = SyncCrypto.DerivePairingSharedSecret(serverKp, clientPubSpki);
+            sasCode = SyncCrypto.ComputePairingSasCode(sharedSecret, challengeNonce, clientPubSpki, serverPubSpki);
+        }
+        catch (Exception ex)
+        {
+            await conn.SendControlAsync(PairErrorMessage.Create("CRYPTO_ERROR", $"密钥交换失败: {ex.Message}"), ct).ConfigureAwait(false);
+            return;
+        }
+
+        await conn.SendControlAsync(
+            PairVerifyMessage.Create(_localDeviceId, _localDeviceName, Convert.ToBase64String(serverPubSpki)),
+            ct).ConfigureAwait(false);
+
+        var approvalReq = new PairApprovalRequest(
+            req.DeviceId.Trim(),
+            string.IsNullOrWhiteSpace(req.DeviceName) ? req.DeviceId.Trim() : req.DeviceName.Trim(),
+            string.IsNullOrWhiteSpace(req.Platform) ? "unknown" : req.Platform.Trim().ToLowerInvariant(),
+            remoteIp,
+            sasCode);
+
+        using var approvalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        approvalCts.CancelAfter(TimeSpan.FromSeconds(60));
+
+        bool approved;
+        try
+        {
+            approved = await _pairApprovalHandler(approvalReq, approvalCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await conn.SendControlAsync(PairErrorMessage.Create("TIMEOUT", "电脑端确认超时"), CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        if (!approved)
+        {
+            await conn.SendControlAsync(PairErrorMessage.Create("REJECTED", "电脑端已拒绝此次配对请求"), ct).ConfigureAwait(false);
+            return;
+        }
+
+        var secrets = _getPairingSecrets();
+        var (pairNonce, cipher) = SyncCrypto.EncryptPairSecrets(
+            sharedSecret,
+            challengeNonce,
+            clientPubSpki,
+            serverPubSpki,
+            approvalReq.DeviceId,
+            _localDeviceId,
+            secrets);
+
+        await conn.SendControlAsync(
+            PairOkMessage.Create(Convert.ToBase64String(pairNonce), Convert.ToBase64String(cipher)),
+            ct).ConfigureAwait(false);
     }
 
     private static async Task<string?> ReadWebSocketUpgradeKeyAsync(NetworkStream stream, CancellationToken ct)
