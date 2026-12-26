@@ -176,7 +176,7 @@ class ManagedWsClient(
                 continue
             }
 
-            setState(WsClientState.Connecting, "")
+            setState(WsClientState.Connecting, if (attempt == 0) "" else lastError)
             val sessionDone = CompletableDeferred<String>()
             var heartbeatJob: Job? = null
             var expectedNonce: String? = null

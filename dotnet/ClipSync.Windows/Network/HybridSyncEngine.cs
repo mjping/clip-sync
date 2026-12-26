@@ -22,12 +22,23 @@ public enum TrayStatusLevel
     Error
 }
 
+public enum RelayStatusLevel
+{
+    Disabled,
+    Connecting,
+    Connected,
+    Error
+}
+
 public sealed record SyncStatusSnapshot(
     TrayStatusLevel Level,
     string SummaryText,
     string DetailText,
     string GroupId,
-    string? LanEndpoint);
+    string? LanEndpoint,
+    RelayStatusLevel RelayLevel = RelayStatusLevel.Disabled,
+    string RelayBadgeText = "未开启",
+    string RelayDetailText = "未开启跨网中转（仅局域网直连）");
 
 public sealed record DiscoveredLanDevice(
     string DeviceId,
@@ -224,23 +235,29 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var lanIp = LanUdpDiscovery.GetPrimaryLanIp();
         var lanEndpoint = lanIp is not null ? $"{lanIp}:{_settings.LanWsPort}" : null;
 
-        if (!_syncEnabled)
-            return new SyncStatusSnapshot(TrayStatusLevel.Paused, "同步已暂停", "点击恢复即可重新监听剪贴板", _keys.GroupId, lanEndpoint);
-
         var lanPeers = GetConnectedLanPeerIds();
         var relayState = _relayClient?.State;
         var relayPeers = _relayClient?.Peers ?? [];
+        var (relayLevel, relayBadge, relayDetail) = ComputeRelayStatus(relayState, relayPeers, _relayClient?.LastError);
+
+        if (!_syncEnabled)
+            return new SyncStatusSnapshot(TrayStatusLevel.Paused, "同步已暂停", "点击恢复即可重新监听剪贴板", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail);
 
         if (relayState == WsClientState.AuthFailed)
-            return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", _relayClient?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint);
+            return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", _relayClient?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail);
 
         if (lanPeers.Count > 0)
         {
             var extraRelay = relayPeers.Count(p => !lanPeers.Contains(p.DeviceId));
-            var detail = extraRelay > 0
-                ? $"局域网直连 {lanPeers.Count} 台 + 中转在线 {extraRelay} 台"
-                : $"局域网直连 {lanPeers.Count} 台（零外网流量）";
-            return new SyncStatusSnapshot(TrayStatusLevel.LanDirect, $"局域网直连 ({lanPeers.Count}台)", detail, _keys.GroupId, lanEndpoint);
+            var detail = relayLevel switch
+            {
+                RelayStatusLevel.Connected when extraRelay > 0 => $"局域网直连 {lanPeers.Count} 台 · 中转另连 {extraRelay} 台",
+                RelayStatusLevel.Connected => $"局域网直连中 · 中转已连接",
+                RelayStatusLevel.Connecting => $"局域网直连中 · 中转连接中...",
+                RelayStatusLevel.Error => $"局域网直连中 · 中转连接失败",
+                _ => $"局域网直连 {lanPeers.Count} 台（零外网流量）"
+            };
+            return new SyncStatusSnapshot(TrayStatusLevel.LanDirect, $"局域网直连 ({lanPeers.Count}台)", detail, _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail);
         }
 
         if (_relayClient is not null)
@@ -252,15 +269,21 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                     $"中转在线 ({relayPeers.Count}台)",
                     relayPeers.Count > 0 ? $"已连接中转，同组在线 {relayPeers.Count} 台设备" : "已连接中转，等待手机或其他设备上线",
                     _keys.GroupId,
-                    lanEndpoint);
+                    lanEndpoint,
+                    relayLevel,
+                    relayBadge,
+                    relayDetail);
             }
 
             return new SyncStatusSnapshot(
-                TrayStatusLevel.Connecting,
-                "中转重连中...",
+                relayLevel == RelayStatusLevel.Error ? TrayStatusLevel.Error : TrayStatusLevel.Connecting,
+                relayLevel == RelayStatusLevel.Error ? "中转连接失败" : "中转连接中...",
                 string.IsNullOrWhiteSpace(_relayClient.LastError) ? "正在连接中转服务" : _relayClient.LastError,
                 _keys.GroupId,
-                lanEndpoint);
+                lanEndpoint,
+                relayLevel,
+                relayBadge,
+                relayDetail);
         }
 
         return new SyncStatusSnapshot(
@@ -268,7 +291,48 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             "局域网待机",
             lanEndpoint is not null ? $"监听 {lanEndpoint}，等待设备配对或接入" : "未开启中转，等待局域网设备接入",
             _keys.GroupId,
-            lanEndpoint);
+            lanEndpoint,
+            relayLevel,
+            relayBadge,
+            relayDetail);
+    }
+
+    private (RelayStatusLevel Level, string Badge, string Detail) ComputeRelayStatus(
+        WsClientState? relayState,
+        IReadOnlyList<PeerInfo> relayPeers,
+        string? lastError)
+    {
+        if (_relayClient is null)
+            return (RelayStatusLevel.Disabled, "未开启", "未开启跨网中转（仅局域网直连）");
+
+        var err = lastError?.Trim() ?? string.Empty;
+        return relayState switch
+        {
+            WsClientState.Ready => (
+                RelayStatusLevel.Connected,
+                relayPeers.Count > 0 ? $"已连接 · {relayPeers.Count}台" : "已连接",
+                relayPeers.Count > 0
+                    ? $"已连上中转服务（同组在线 {relayPeers.Count} 台设备）"
+                    : "已连上中转服务（当前无其他同组设备经中转在线）"),
+            WsClientState.AuthFailed => (
+                RelayStatusLevel.Error,
+                "认证失败",
+                string.IsNullOrEmpty(err) ? "中转认证失败，请检查访问令牌或允许组配置" : $"中转认证失败：{err}"),
+            WsClientState.Authenticating => (
+                RelayStatusLevel.Connecting,
+                "认证中...",
+                "已连通中转端口，正在验证身份..."),
+            WsClientState.Connecting when string.IsNullOrEmpty(err) => (
+                RelayStatusLevel.Connecting,
+                "连接中...",
+                $"正在连接 {_settings.EffectiveRelayUrl} ..."),
+            _ => (
+                RelayStatusLevel.Error,
+                "连接失败",
+                string.IsNullOrEmpty(err)
+                    ? "中转连接断开，正在自动重连..."
+                    : $"连接失败：{err}（自动重连中）")
+        };
     }
 
     public async Task PublishLocalCaptureAsync(LocalClipboardCaptured captured)

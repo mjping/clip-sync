@@ -47,6 +47,7 @@ public partial class MainWindow : Window
     private AppSettings _settings;
     private string _currentGroupId = string.Empty;
     private string _currentPairingUri = string.Empty;
+    private RelayStatusLevel _lastRelayLevel = RelayStatusLevel.Disabled;
     private bool _allowClose;
     private bool _loadingSettingsForm;
 
@@ -126,7 +127,8 @@ public partial class MainWindow : Window
             PauseButtonLabel.Text = syncEnabled ? "暂停" : "恢复";
             PauseButtonIcon.Text = syncEnabled ? "\uE769" : "\uE768";
 
-            var showReconnect = snapshot.Level is TrayStatusLevel.Connecting or TrayStatusLevel.Error or TrayStatusLevel.Idle;
+            var showReconnect = snapshot.Level is TrayStatusLevel.Connecting or TrayStatusLevel.Error or TrayStatusLevel.Idle
+                || snapshot.RelayLevel == RelayStatusLevel.Error;
             ReconnectButton.Visibility = showReconnect ? Visibility.Visible : Visibility.Collapsed;
             ReconnectCol.Width = showReconnect ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
             ActionGapCol.Width = showReconnect ? new GridLength(6) : new GridLength(0);
@@ -143,11 +145,100 @@ public partial class MainWindow : Window
             StatusDot.Fill = new SolidColorBrush(dotColor);
             StatusHalo.Fill = new SolidColorBrush(haloColor);
 
+            UpdateRelayStatusIndicators(snapshot);
+
             _currentGroupId = snapshot.GroupId;
             GroupIdText.Text = string.IsNullOrWhiteSpace(snapshot.GroupId) ? "-" : snapshot.GroupId;
             LanEndpointText.Text = snapshot.LanEndpoint ?? "未检测到局域网 IP";
             RefreshQrCode(snapshot.LanEndpoint);
         });
+    }
+
+    private void UpdateRelayStatusIndicators(SyncStatusSnapshot snapshot)
+    {
+        var (bg, border, dot, fg) = snapshot.RelayLevel switch
+        {
+            RelayStatusLevel.Connected => (
+                MediaColor.FromRgb(230, 248, 243),
+                MediaColor.FromRgb(167, 232, 212),
+                MediaColor.FromRgb(0, 179, 134),
+                MediaColor.FromRgb(4, 120, 87)),
+            RelayStatusLevel.Connecting => (
+                MediaColor.FromRgb(254, 243, 199),
+                MediaColor.FromRgb(253, 230, 138),
+                MediaColor.FromRgb(245, 158, 11),
+                MediaColor.FromRgb(180, 83, 9)),
+            RelayStatusLevel.Error => (
+                MediaColor.FromRgb(254, 242, 242),
+                MediaColor.FromRgb(254, 202, 202),
+                MediaColor.FromRgb(239, 68, 68),
+                MediaColor.FromRgb(220, 38, 38)),
+            _ => (
+                MediaColor.FromRgb(241, 245, 249),
+                MediaColor.FromRgb(226, 232, 240),
+                MediaColor.FromRgb(148, 163, 184),
+                MediaColor.FromRgb(100, 116, 139))
+        };
+
+        var bgBrush = new SolidColorBrush(bg);
+        var borderBrush = new SolidColorBrush(border);
+        var dotBrush = new SolidColorBrush(dot);
+        var fgBrush = new SolidColorBrush(fg);
+
+        // 1. Sidebar dedicated relay pill (visible whenever relay is active)
+        var relayActive = snapshot.RelayLevel != RelayStatusLevel.Disabled;
+        SidebarRelayBadge.Visibility = relayActive ? Visibility.Visible : Visibility.Collapsed;
+        if (relayActive)
+        {
+            SidebarRelayBadge.Background = bgBrush;
+            SidebarRelayDot.Fill = dotBrush;
+            SidebarRelayText.Foreground = fgBrush;
+            SidebarRelayText.Text = $"中转：{snapshot.RelayBadgeText}";
+            SidebarRelayBadge.ToolTip = snapshot.RelayDetailText;
+        }
+
+        // 2. Settings "跨网中转" card header pill & detail banner
+        RelayCardStatusPill.Background = bgBrush;
+        RelayCardStatusDot.Fill = dotBrush;
+        RelayCardStatusText.Foreground = fgBrush;
+        RelayCardStatusText.Text = snapshot.RelayBadgeText;
+        RelayCardStatusPill.ToolTip = snapshot.RelayDetailText;
+
+        RelayLiveStatusBanner.Visibility = relayActive ? Visibility.Visible : Visibility.Collapsed;
+        if (relayActive)
+        {
+            RelayLiveStatusBanner.Background = bgBrush;
+            RelayLiveStatusBanner.BorderBrush = borderBrush;
+            RelayLiveStatusText.Foreground = fgBrush;
+            RelayLiveStatusText.Text = snapshot.RelayDetailText;
+        }
+
+        // 3. Pairing page relay tile shows live status alongside URL
+        if (string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl))
+        {
+            PairingRelaySummaryText.Text = "未开启（仅局域网直连）";
+        }
+        else
+        {
+            PairingRelaySummaryText.Text = $"{snapshot.RelayBadgeText} · {_settings.EffectiveRelayUrl}";
+            PairingRelaySummaryText.ToolTip = snapshot.RelayDetailText;
+        }
+
+        // 4. Footer toast feedback when relay connects or fails after saving/reconnecting
+        if (snapshot.RelayLevel != _lastRelayLevel)
+        {
+            if (snapshot.RelayLevel == RelayStatusLevel.Connected &&
+                _lastRelayLevel is RelayStatusLevel.Connecting or RelayStatusLevel.Error)
+            {
+                FooterNoticeText.Text = $"{DateTime.Now:HH:mm:ss} · {snapshot.RelayDetailText}";
+            }
+            else if (snapshot.RelayLevel == RelayStatusLevel.Error &&
+                     _lastRelayLevel is RelayStatusLevel.Connecting or RelayStatusLevel.Connected)
+            {
+                FooterNoticeText.Text = $"{DateTime.Now:HH:mm:ss} · {snapshot.RelayDetailText}";
+            }
+            _lastRelayLevel = snapshot.RelayLevel;
+        }
     }
 
     public void AddHistoryItem(SyncHistoryItem item)

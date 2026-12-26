@@ -166,7 +166,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 continue;
             }
 
-            SetState(WsClientState.Connecting, string.Empty);
+            SetState(WsClientState.Connecting, attempt == 0 ? string.Empty : _lastError);
 
             using var ws = new ClientWebSocket();
             ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
@@ -266,8 +266,9 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 var delaySec = BackoffSeconds[Math.Min(attempt, BackoffSeconds.Length - 1)];
                 attempt++;
                 var jitterMs = Random.Shared.Next(50, 450);
-                AppLogger.Warn("WsClient", $"Connection ({(_isLanDirect ? "LAN" : "Relay")}) to {_endpoint.Host}:{_endpoint.Port} lost; retrying in {delaySec}s: {ex.Message}");
-                SetState(WsClientState.Reconnecting, ex.Message);
+                var errSummary = FormatExceptionMessage(ex);
+                AppLogger.Warn("WsClient", $"Connection ({(_isLanDirect ? "LAN" : "Relay")}) to {_endpoint.Host}:{_endpoint.Port} lost; retrying in {delaySec}s: {errSummary}");
+                SetState(WsClientState.Reconnecting, errSummary);
                 await WaitReconnectSignalAsync(TimeSpan.FromSeconds(delaySec) + TimeSpan.FromMilliseconds(jitterMs), ct).ConfigureAwait(false);
             }
         }
@@ -409,6 +410,17 @@ public sealed class ManagedWsClient : IAsyncDisposable
             if (_pendingPongs.TryRemove(kv.Key, out var tcs))
                 tcs.TrySetCanceled();
         }
+    }
+
+    private static string FormatExceptionMessage(Exception ex)
+    {
+        var root = ex;
+        while (root.InnerException is not null)
+            root = root.InnerException;
+        if (ReferenceEquals(root, ex) || string.IsNullOrWhiteSpace(root.Message) ||
+            ex.Message.Contains(root.Message, StringComparison.Ordinal))
+            return ex.Message;
+        return $"{ex.Message} ({root.Message})";
     }
 
     private void SetState(WsClientState state, string error)

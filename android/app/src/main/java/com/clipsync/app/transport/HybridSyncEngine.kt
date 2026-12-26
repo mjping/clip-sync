@@ -57,11 +57,21 @@ enum class StatusLevel {
     Error
 }
 
+enum class RelayStatusLevel {
+    Disabled,
+    Connecting,
+    Connected,
+    Error
+}
+
 data class SyncStatusSnapshot(
     val level: StatusLevel,
     val summaryText: String,
     val detailText: String,
-    val groupId: String
+    val groupId: String,
+    val relayLevel: RelayStatusLevel = RelayStatusLevel.Disabled,
+    val relayBadgeText: String = "未开启",
+    val relayDetailText: String = "未开启跨网中转（仅局域网直连）"
 )
 
 class HybridSyncEngine(
@@ -836,6 +846,45 @@ class HybridSyncEngine(
         )
     }
 
+    private fun computeRelayStatus(
+        relay: ManagedWsClient?,
+        effectiveRelayUrl: String
+    ): Triple<RelayStatusLevel, String, String> {
+        if (relay == null) {
+            return Triple(RelayStatusLevel.Disabled, "未开启", "未开启跨网中转（仅局域网直连）")
+        }
+        val err = relay.lastError.trim()
+        val peerCount = relay.peers.size
+        return when (relay.state) {
+            WsClientState.Ready -> Triple(
+                RelayStatusLevel.Connected,
+                if (peerCount > 0) "已连接 · ${peerCount}台" else "已连接",
+                if (peerCount > 0) "已连上中转服务（同组在线 $peerCount 台设备）"
+                else "已连上中转服务（当前无其他同组设备经中转在线）"
+            )
+            WsClientState.AuthFailed -> Triple(
+                RelayStatusLevel.Error,
+                "认证失败",
+                if (err.isBlank()) "中转认证失败，请检查访问令牌或允许组配置" else "中转认证失败：$err"
+            )
+            WsClientState.Authenticating -> Triple(
+                RelayStatusLevel.Connecting,
+                "认证中...",
+                "已连通中转端口，正在验证身份..."
+            )
+            WsClientState.Connecting -> if (err.isBlank()) {
+                Triple(RelayStatusLevel.Connecting, "连接中...", "正在连接 $effectiveRelayUrl ...")
+            } else {
+                Triple(RelayStatusLevel.Error, "连接失败", "连接失败：$err（自动重连中）")
+            }
+            else -> Triple(
+                RelayStatusLevel.Error,
+                "连接失败",
+                if (err.isBlank()) "中转连接断开，正在自动重连..." else "连接失败：$err（自动重连中）"
+            )
+        }
+    }
+
     private fun emitStatus() {
         val config = configStore.current
         val derived = keys
@@ -843,26 +892,43 @@ class HybridSyncEngine(
             _status.value = SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫描电脑端二维码完成配对", "")
             return
         }
-        if (!config.syncEnabled) {
-            _status.value = SyncStatusSnapshot(StatusLevel.Paused, "同步已暂停", "点击恢复即可继续同步", derived.groupId)
-            return
-        }
 
         val readyLan = lanClients.values.filter { it.isReady }
         val relay = relayClient
+        val (relayLevel, relayBadge, relayDetail) = computeRelayStatus(relay, config.effectiveRelayUrl)
+
+        if (!config.syncEnabled) {
+            _status.value = SyncStatusSnapshot(
+                StatusLevel.Paused, "同步已暂停", "点击恢复即可继续同步", derived.groupId,
+                relayLevel, relayBadge, relayDetail
+            )
+            return
+        }
 
         if (relay?.state == WsClientState.AuthFailed) {
-            _status.value = SyncStatusSnapshot(StatusLevel.Error, "中转认证失败", relay.lastError, derived.groupId)
+            _status.value = SyncStatusSnapshot(
+                StatusLevel.Error, "中转认证失败", relay.lastError, derived.groupId,
+                relayLevel, relayBadge, relayDetail
+            )
             return
         }
 
         if (readyLan.isNotEmpty()) {
             val lanCount = readyLan.sumOf { it.peers.size.coerceAtLeast(1) }
+            val detail = when (relayLevel) {
+                RelayStatusLevel.Connected -> "局域网直连中 · 中转已连接"
+                RelayStatusLevel.Connecting -> "局域网直连中 · 中转连接中..."
+                RelayStatusLevel.Error -> "局域网直连中 · 中转连接失败"
+                RelayStatusLevel.Disabled -> "同局域网零外网流量直连中"
+            }
             _status.value = SyncStatusSnapshot(
                 StatusLevel.LanDirect,
                 "局域网直连 (${lanCount}台)",
-                "同局域网零外网流量直连中",
-                derived.groupId
+                detail,
+                derived.groupId,
+                relayLevel,
+                relayBadge,
+                relayDetail
             )
             return
         }
@@ -874,14 +940,20 @@ class HybridSyncEngine(
                     StatusLevel.RelayOnline,
                     "中转在线 (${count}台)",
                     if (count > 0) "已通过中转站连接同组 $count 台设备" else "已连接中转站，等待电脑端上线",
-                    derived.groupId
+                    derived.groupId,
+                    relayLevel,
+                    relayBadge,
+                    relayDetail
                 )
             } else {
                 _status.value = SyncStatusSnapshot(
-                    StatusLevel.Connecting,
-                    "重连中...",
+                    if (relayLevel == RelayStatusLevel.Error) StatusLevel.Error else StatusLevel.Connecting,
+                    if (relayLevel == RelayStatusLevel.Error) "中转连接失败" else "中转连接中...",
                     relay.lastError.ifBlank { "正在连接中转服务..." },
-                    derived.groupId
+                    derived.groupId,
+                    relayLevel,
+                    relayBadge,
+                    relayDetail
                 )
             }
             return

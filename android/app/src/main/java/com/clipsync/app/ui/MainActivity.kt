@@ -40,6 +40,7 @@ import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.RelayUrlNormalizer
 import com.clipsync.app.service.SyncForegroundService
+import com.clipsync.app.transport.RelayStatusLevel
 import com.clipsync.app.transport.ScannedLanDevice
 import com.clipsync.app.transport.StatusLevel
 import com.journeyapps.barcodescanner.ScanContract
@@ -540,8 +541,29 @@ class MainActivity : AppCompatActivity() {
                 binding.tvGroupId.text = if (snap.groupId.isBlank()) "组 ID: 未配置" else "组 ID: ${snap.groupId}"
 
                 val showReconnect = snap.level == StatusLevel.Connecting ||
-                    snap.level == StatusLevel.Error
+                    snap.level == StatusLevel.Error ||
+                    snap.relayLevel == RelayStatusLevel.Error
                 binding.btnReconnect.visibility = if (showReconnect) View.VISIBLE else View.GONE
+
+                val (relayBgRes, relayFgRes) = when (snap.relayLevel) {
+                    RelayStatusLevel.Connected -> R.color.accent_emerald_soft to R.color.accent_emerald_text
+                    RelayStatusLevel.Connecting -> R.color.amber_soft to R.color.amber_text
+                    RelayStatusLevel.Error -> R.color.rose_soft to R.color.rose_text
+                    RelayStatusLevel.Disabled -> R.color.slate_soft to R.color.slate_text
+                }
+                val relayBg = ContextCompat.getColor(this@MainActivity, relayBgRes)
+                val relayFg = ContextCompat.getColor(this@MainActivity, relayFgRes)
+                binding.tvRelayStatusBadge.text = snap.relayBadgeText
+                binding.tvRelayStatusBadge.backgroundTintList = ColorStateList.valueOf(relayBg)
+                binding.tvRelayStatusBadge.setTextColor(relayFg)
+
+                val showRelayBanner = snap.relayLevel != RelayStatusLevel.Disabled
+                binding.tvRelayLiveStatus.visibility = if (showRelayBanner) View.VISIBLE else View.GONE
+                if (showRelayBanner) {
+                    binding.tvRelayLiveStatus.text = snap.relayDetailText
+                    binding.tvRelayLiveStatus.backgroundTintList = ColorStateList.valueOf(relayBg)
+                    binding.tvRelayLiveStatus.setTextColor(relayFg)
+                }
                 val pillLp = binding.statusPill.layoutParams as? android.view.ViewGroup.MarginLayoutParams
                 if (pillLp != null) {
                     val endMarginPx = if (showReconnect) (8 * resources.displayMetrics.density).toInt() else 0
