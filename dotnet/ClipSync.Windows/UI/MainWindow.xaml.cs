@@ -1,8 +1,13 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using ClipSync.Protocol.Crypto;
@@ -10,12 +15,16 @@ using ClipSync.Protocol.Wire;
 using ClipSync.Windows.Network;
 using ClipSync.Windows.Storage;
 using QRCoder;
+using MediaColor = System.Windows.Media.Color;
 
 namespace ClipSync.Windows.UI;
 
 public partial class MainWindow : Window
 {
     private const int MaxHistoryItems = 50;
+    private const int DwmwaWindowCornerPreference = 33;
+    private const int DwmwaBorderColor = 34;
+    private const int DwmwcpRound = 2;
 
     private readonly ObservableCollection<SyncHistoryItem> _history = [];
     private AppSettings _settings;
@@ -31,9 +40,26 @@ public partial class MainWindow : Window
     public MainWindow(AppSettings initialSettings)
     {
         InitializeComponent();
+        Icon = CreateAppWindowIcon();
         _settings = initialSettings;
+        _history.CollectionChanged += OnHistoryCollectionChanged;
         HistoryList.ItemsSource = _history;
         LoadSettingsIntoForm(initialSettings);
+        UpdateHistoryEmptyState();
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        ApplyWindows11ChromePolish();
+    }
+
+    protected override void OnStateChanged(EventArgs e)
+    {
+        base.OnStateChanged(e);
+        RootGrid.Margin = WindowState == WindowState.Maximized
+            ? new Thickness(7)
+            : new Thickness(0);
     }
 
     public void AllowRealClose() => _allowClose = true;
@@ -43,17 +69,24 @@ public partial class MainWindow : Window
         Dispatcher.Invoke(() =>
         {
             StatusTitleText.Text = snapshot.SummaryText;
-            StatusDetailText.Text = snapshot.DetailText;
-            PauseButton.Content = syncEnabled ? "暂停" : "恢复";
-            StatusDot.Fill = new SolidColorBrush(snapshot.Level switch
+            StatusDetailText.Text = string.IsNullOrWhiteSpace(snapshot.DetailText)
+                ? "等待设备连接或剪贴板变化"
+                : snapshot.DetailText;
+
+            PauseButtonLabel.Text = syncEnabled ? "暂停" : "恢复";
+            PauseButtonIcon.Text = syncEnabled ? "\uE769" : "\uE768";
+
+            var (dotColor, haloColor) = snapshot.Level switch
             {
-                TrayStatusLevel.LanDirect => System.Windows.Media.Color.FromRgb(16, 185, 129),
-                TrayStatusLevel.RelayOnline => System.Windows.Media.Color.FromRgb(37, 99, 235),
-                TrayStatusLevel.Connecting => System.Windows.Media.Color.FromRgb(245, 158, 11),
-                TrayStatusLevel.Error => System.Windows.Media.Color.FromRgb(239, 68, 68),
-                TrayStatusLevel.Paused => System.Windows.Media.Color.FromRgb(148, 163, 184),
-                _ => System.Windows.Media.Color.FromRgb(100, 116, 139)
-            });
+                TrayStatusLevel.LanDirect => (MediaColor.FromRgb(0, 179, 134), MediaColor.FromRgb(204, 243, 232)),
+                TrayStatusLevel.RelayOnline => (MediaColor.FromRgb(37, 99, 235), MediaColor.FromRgb(219, 234, 254)),
+                TrayStatusLevel.Connecting => (MediaColor.FromRgb(245, 158, 11), MediaColor.FromRgb(254, 243, 199)),
+                TrayStatusLevel.Error => (MediaColor.FromRgb(239, 68, 68), MediaColor.FromRgb(254, 226, 226)),
+                TrayStatusLevel.Paused => (MediaColor.FromRgb(148, 163, 184), MediaColor.FromRgb(226, 232, 240)),
+                _ => (MediaColor.FromRgb(100, 116, 139), MediaColor.FromRgb(226, 232, 240))
+            };
+            StatusDot.Fill = new SolidColorBrush(dotColor);
+            StatusHalo.Fill = new SolidColorBrush(haloColor);
 
             _currentGroupId = snapshot.GroupId;
             GroupIdText.Text = $"组 ID: {snapshot.GroupId}";
@@ -91,6 +124,37 @@ public partial class MainWindow : Window
             AutoStartCheck.IsChecked = settings.AutoStart;
             RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
         });
+    }
+
+    private void OnHistoryCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        UpdateHistoryEmptyState();
+    }
+
+    private void UpdateHistoryEmptyState()
+    {
+        var hasItems = _history.Count > 0;
+        HistoryCountText.Text = _history.Count.ToString();
+        HistoryList.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
+        EmptyHistoryState.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OnNavTabChanged(object sender, RoutedEventArgs e)
+    {
+        if (HistoryView is null || SettingsView is null) return;
+        var showHistory = HistoryTabButton.IsChecked == true;
+        HistoryView.Visibility = showHistory ? Visibility.Visible : Visibility.Collapsed;
+        SettingsView.Visibility = showHistory ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OnMinimizeClick(object sender, RoutedEventArgs e)
+    {
+        WindowState = WindowState.Minimized;
+    }
+
+    private void OnHideToTrayClick(object sender, RoutedEventArgs e)
+    {
+        Hide();
     }
 
     private void RefreshQrCode(string? lanEndpoint)
@@ -214,4 +278,96 @@ public partial class MainWindow : Window
         SettingsSaved?.Invoke(updated);
         ShowNotice("设置已保存并重新连接");
     }
+
+    private void ApplyWindows11ChromePolish()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+
+            var cornerPreference = DwmwcpRound;
+            _ = DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref cornerPreference, sizeof(int));
+
+            // Subtle cool-gray border (#DCE3EE in COLORREF 0x00BBGGRR)
+            var borderColor = 0x00EEE3DC;
+            _ = DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderColor, sizeof(int));
+
+            // Restore native DWM soft drop shadow around custom chrome window
+            var margins = new DwmMargins { Left = 0, Top = 0, Right = 0, Bottom = 1 };
+            _ = DwmExtendFrameIntoClientArea(hwnd, ref margins);
+        }
+        catch
+        {
+            // Gracefully ignore on unsupported Windows versions.
+        }
+    }
+
+    private static ImageSource? CreateAppWindowIcon()
+    {
+        try
+        {
+            using var bmp = new Bitmap(64, 64);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(System.Drawing.Color.Transparent);
+
+                using var path = CreateRoundedRectPath(new RectangleF(4, 4, 56, 56), 16);
+                using var bgBrush = new SolidBrush(System.Drawing.Color.FromArgb(0, 179, 134));
+                g.FillPath(bgBrush, path);
+
+                using var boardPath = CreateRoundedRectPath(new RectangleF(19, 19, 26, 30), 6);
+                using var pen = new System.Drawing.Pen(System.Drawing.Color.White, 4f);
+                g.DrawPath(pen, boardPath);
+
+                using var clipPath = CreateRoundedRectPath(new RectangleF(25, 13, 14, 9), 3.5f);
+                using var clipBrush = new SolidBrush(System.Drawing.Color.White);
+                g.FillPath(clipBrush, clipPath);
+            }
+
+            using var ms = new MemoryStream();
+            bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+            ms.Position = 0;
+
+            var img = new BitmapImage();
+            img.BeginInit();
+            img.CacheOption = BitmapCacheOption.OnLoad;
+            img.StreamSource = ms;
+            img.EndInit();
+            img.Freeze();
+            return img;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static GraphicsPath CreateRoundedRectPath(RectangleF rect, float radius)
+    {
+        var path = new GraphicsPath();
+        var d = radius * 2;
+        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DwmMargins
+    {
+        public int Left;
+        public int Right;
+        public int Top;
+        public int Bottom;
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref DwmMargins margins);
 }
