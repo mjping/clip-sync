@@ -2,6 +2,7 @@ package com.clipsync.app.ui
 
 import android.content.res.ColorStateList
 import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
@@ -16,7 +17,8 @@ import java.util.Date
 import java.util.Locale
 
 class FileTransferAdapter(
-    private val onClick: (FileTransferItem) -> Unit
+    private val onClick: (FileTransferItem) -> Unit,
+    private val onCancel: (FileTransferItem) -> Unit
 ) : ListAdapter<FileTransferItem, FileTransferAdapter.VH>(Diff) {
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -41,7 +43,12 @@ class FileTransferAdapter(
             tvFileDirection.setTextColor(tileFg)
 
             tvFileName.text = item.fileName
-            tvFileMeta.text = "${FileTransferStore.formatSize(item.byteSize)} · ${item.senderName} · ${timeFmt.format(Date(item.timeMillis))}"
+            tvFileMeta.text = if (item.isInProgress) {
+                val base = "${FileTransferStore.formatSize(item.transferredBytes)} / ${FileTransferStore.formatSize(item.byteSize)}"
+                if (item.speedLabel.isNotBlank()) "$base · ${item.speedLabel}" else "$base (${item.progressPercent}%)"
+            } else {
+                "${FileTransferStore.formatSize(item.byteSize)} · ${item.senderName} · ${timeFmt.format(Date(item.timeMillis))}"
+            }
 
             val statusBg = ContextCompat.getColor(ctx, if (item.isError) R.color.rose_soft else R.color.canvas_bg)
             val statusFg = ContextCompat.getColor(ctx, if (item.isError) R.color.rose_text else R.color.slate_text)
@@ -49,7 +56,22 @@ class FileTransferAdapter(
             tvFileTransportStatus.backgroundTintList = ColorStateList.valueOf(statusBg)
             tvFileTransportStatus.setTextColor(statusFg)
 
-            root.setOnClickListener { onClick(item) }
+            if (item.isInProgress) {
+                pbFileProgress.visibility = View.VISIBLE
+                pbFileProgress.progress = item.progressPercent
+                val barColor = ContextCompat.getColor(ctx, if (item.isIncoming) R.color.blue_text else R.color.accent_emerald)
+                pbFileProgress.progressTintList = ColorStateList.valueOf(barColor)
+                btnCancelTransfer.visibility = View.VISIBLE
+                btnCancelTransfer.setOnClickListener { onCancel(item) }
+            } else {
+                pbFileProgress.visibility = View.GONE
+                btnCancelTransfer.visibility = View.GONE
+                btnCancelTransfer.setOnClickListener(null)
+            }
+
+            root.setOnClickListener {
+                if (item.canOpenFile) onClick(item)
+            }
         }
     }
 

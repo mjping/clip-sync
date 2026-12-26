@@ -1,0 +1,968 @@
+package com.clipsync.app.transport
+
+import android.os.SystemClock
+import com.clipsync.app.crypto.DerivedKeys
+import com.clipsync.app.crypto.SyncCrypto
+import com.clipsync.app.data.FileTransferItem
+import com.clipsync.app.data.FileTransferStore
+import com.clipsync.app.data.IncomingFileSink
+import com.clipsync.app.data.LocalFileSource
+import com.clipsync.app.protocol.DecodedFileChunkFrame
+import com.clipsync.app.protocol.DeduplicationCache
+import com.clipsync.app.protocol.EventIdGenerator
+import com.clipsync.app.protocol.FileAckMessage
+import com.clipsync.app.protocol.FileCancelMessage
+import com.clipsync.app.protocol.FileChunkHeader
+import com.clipsync.app.protocol.FileDoneMessage
+import com.clipsync.app.protocol.FileOfferMessage
+import com.clipsync.app.protocol.FileStreamCodec
+import com.clipsync.app.protocol.FileStreamFinal
+import com.clipsync.app.protocol.FileStreamMeta
+import com.clipsync.app.protocol.PeerInfo
+import com.clipsync.app.protocol.ProtocolConstants
+import com.clipsync.app.protocol.ProtocolJson
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+import java.io.InputStream
+import java.security.GeneralSecurityException
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+
+data class StreamTransportChannel(
+    val channelId: String,
+    val transportLabel: String,
+    val isLan: Boolean,
+    val peerIds: List<String>,
+    val sendText: (String) -> Boolean,
+    val sendBinary: suspend (ByteArray) -> Boolean
+)
+
+class FileStreamTransferManager(
+    private val scope: CoroutineScope,
+    private val fileTransferStore: FileTransferStore,
+    private val dedup: DeduplicationCache,
+    private val getKeys: () -> DerivedKeys?,
+    private val getLocalDeviceInfo: () -> Pair<String, String>,
+    private val getLanChannels: () -> List<StreamTransportChannel>,
+    private val getRelayChannel: () -> StreamTransportChannel?
+) {
+    private val outgoing = ConcurrentHashMap<String, OutgoingSession>()
+    private val incoming = ConcurrentHashMap<String, IncomingSession>()
+
+    suspend fun sendFile(source: LocalFileSource): String? {
+        val derived = getKeys() ?: run {
+            source.closeQuietly()
+            return "尚未配对，请先扫码连接电脑"
+        }
+        val (localDeviceId, localDeviceName) = getLocalDeviceInfo()
+
+        if (source.byteSize <= 0L) {
+            source.closeQuietly()
+            return "无法发送空文件：${source.fileName}"
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val transferId = EventIdGenerator.next(nowMs)
+        val totalBytes = source.byteSize
+        val chunkSize = ProtocolConstants.FILE_STREAM_CHUNK_SIZE_BYTES
+        val totalChunks = (totalBytes + chunkSize - 1L) / chunkSize
+        val baseNonce = SyncCrypto.generateStreamBaseNonce()
+
+        val streamMeta = FileStreamMeta(
+            transferId = transferId,
+            senderId = localDeviceId,
+            senderName = localDeviceName,
+            ts = nowMs,
+            fileName = source.fileName,
+            mime = source.mime,
+            totalBytes = totalBytes,
+            chunkSize = chunkSize,
+            totalChunks = totalChunks
+        )
+        val encryptedMeta = SyncCrypto.encryptFileMeta(derived, baseNonce, streamMeta)
+        val baseNonceB64 = Base64.getEncoder().encodeToString(baseNonce)
+        val encryptedMetaB64 = Base64.getEncoder().encodeToString(encryptedMeta)
+
+        dedup.tryMarkSeen(transferId)
+
+        fileTransferStore.add(
+            FileTransferItem(
+                eventId = transferId,
+                timeMillis = nowMs,
+                isIncoming = false,
+                fileName = source.fileName,
+                mime = source.mime,
+                senderName = localDeviceName,
+                localUri = source.localUri,
+                byteSize = totalBytes,
+                transportLabel = "准备中",
+                statusLabel = "等待对端响应...",
+                isError = false,
+                isInProgress = true
+            )
+        )
+
+        val lanChannels = getLanChannels()
+        val relayChannel = getRelayChannel()
+        val lanPeerIds = lanChannels.flatMap { it.peerIds }.toSet()
+        val relayPeerIds = relayChannel?.peerIds?.toSet() ?: emptySet()
+
+        if (lanPeerIds.isEmpty() && relayPeerIds.isEmpty()) {
+            source.closeQuietly()
+            fileTransferStore.markFailed(transferId, "离线", "无在线设备，发送失败")
+            return "当前无在线电脑，未能发送 ${source.fileName}"
+        }
+
+        val transferJob = Job(currentCoroutineContext()[Job])
+        val session = OutgoingSession(transferId, totalChunks, transferJob)
+        outgoing[transferId] = session
+
+        var activeChannels: List<StreamTransportChannel> = emptyList()
+        var finalTransportLabel = "离线"
+        var sentCancelToRemote = false
+
+        try {
+            return withContext(Dispatchers.IO + transferJob) {
+                // Phase 1: Offer negotiation (LAN first, Relay for non-LAN or failover)
+                val offeredChannelIds = linkedSetOf<String>()
+                for (ch in lanChannels) {
+                    offeredChannelIds.add(ch.channelId)
+                    session.registerOfferedChannel(ch)
+                    val offerJson = ProtocolJson.encode(
+                        FileOfferMessage(
+                            transferId = transferId,
+                            senderId = localDeviceId,
+                            ts = nowMs,
+                            totalBytes = totalBytes,
+                            chunkSize = chunkSize,
+                            totalChunks = totalChunks,
+                            baseNonce = baseNonceB64,
+                            encryptedMeta = encryptedMetaB64,
+                            excludeDeviceIds = null
+                        )
+                    )
+                    ch.sendText(offerJson)
+                }
+
+                var offeredPeerCount = lanPeerIds.size
+                val hasNonLanRelayPeers = relayChannel != null && relayPeerIds.any { it !in lanPeerIds }
+                if (relayChannel != null && (lanChannels.isEmpty() || hasNonLanRelayPeers)) {
+                    offeredChannelIds.add(relayChannel.channelId)
+                    session.registerOfferedChannel(relayChannel)
+                    val excludes = lanPeerIds.toList().takeIf { it.isNotEmpty() }
+                    val offerJson = ProtocolJson.encode(
+                        FileOfferMessage(
+                            transferId = transferId,
+                            senderId = localDeviceId,
+                            ts = nowMs,
+                            totalBytes = totalBytes,
+                            chunkSize = chunkSize,
+                            totalChunks = totalChunks,
+                            baseNonce = baseNonceB64,
+                            encryptedMeta = encryptedMetaB64,
+                            excludeDeviceIds = excludes
+                        )
+                    )
+                    relayChannel.sendText(offerJson)
+                    offeredPeerCount = (lanPeerIds + relayPeerIds).size
+                }
+
+                val initialOfferTimeout = if (lanChannels.isNotEmpty()) {
+                    ProtocolConstants.FILE_OFFER_LAN_TIMEOUT_MS
+                } else {
+                    ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS
+                }
+                session.waitForOfferResponses(offeredPeerCount, initialOfferTimeout)
+
+                if (lanChannels.isNotEmpty() && relayChannel != null) {
+                    val responded = session.getRespondedPeerIds()
+                    val missingLanPeers = lanPeerIds.filter { it !in responded && it in relayPeerIds }
+                    if (missingLanPeers.isNotEmpty()) {
+                        if (offeredChannelIds.add(relayChannel.channelId)) {
+                            session.registerOfferedChannel(relayChannel)
+                        }
+                        val excludes = responded.toList().takeIf { it.isNotEmpty() }
+                        val fallbackOfferJson = ProtocolJson.encode(
+                            FileOfferMessage(
+                                transferId = transferId,
+                                senderId = localDeviceId,
+                                ts = nowMs,
+                                totalBytes = totalBytes,
+                                chunkSize = chunkSize,
+                                totalChunks = totalChunks,
+                                baseNonce = baseNonceB64,
+                                encryptedMeta = encryptedMetaB64,
+                                excludeDeviceIds = excludes
+                            )
+                        )
+                        relayChannel.sendText(fallbackOfferJson)
+                        val waitMs = if (session.acceptedReceiverCount > 0) 2_500L else ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS
+                        session.waitForAnyAccept(waitMs)
+                    }
+                }
+
+                activeChannels = session.getActiveAcceptedChannels()
+                if (activeChannels.isEmpty()) {
+                    val rejectReason = session.lastRejectReason
+                    val msg = if (rejectReason.isNullOrBlank()) "对端未响应，发送失败" else "对端拒绝接收: $rejectReason"
+                    fileTransferStore.markFailed(transferId, "离线", msg)
+                    return@withContext "$msg（${source.fileName}）"
+                }
+
+                val hasLan = activeChannels.any { it.isLan }
+                val hasRelay = activeChannels.any { !it.isLan }
+                finalTransportLabel = when {
+                    hasLan && hasRelay -> "局域网+中转"
+                    hasLan -> "局域网"
+                    else -> "中转"
+                }
+                fileTransferStore.updateProgress(transferId, 0L, 0.0, finalTransportLabel, "发送中 0%")
+
+                // Phase 2: Stream chunks from InputStream with constant memory + sliding window
+                val digest = MessageDigest.getInstance("SHA-256")
+                val readBuf = ByteArray(chunkSize)
+                var totalSent = 0L
+                var lastUiMs = 0L
+                var lastSpeedMs = SystemClock.elapsedRealtime()
+                var lastSpeedBytes = 0L
+                var currentSpeed = 0.0
+
+                fileTransferStore.openInputStream(source).use { input ->
+                    for (chunkIndex in 0L until totalChunks) {
+                        session.ensureActive()
+
+                        while (chunkIndex - session.getMinAckedChunk() >= ProtocolConstants.FILE_STREAM_WINDOW_CHUNKS) {
+                            val progressed = session.waitForWindowSpace(chunkIndex, ProtocolConstants.FILE_STREAM_ACK_TIMEOUT_MS)
+                            if (!progressed) {
+                                if (session.activeReceiverCount == 0) {
+                                    throw TransferAbortedException(session.abortReason ?: "连接中断", session.wasRemoteCancelled)
+                                }
+                                throw TransferAbortedException("接收确认超时", remoteCancelled = false)
+                            }
+                        }
+
+                        if (session.activeReceiverCount == 0) {
+                            throw TransferAbortedException(session.abortReason ?: "连接中断", session.wasRemoteCancelled)
+                        }
+
+                        val expectedLen = minOf(chunkSize.toLong(), totalBytes - totalSent).toInt()
+                        val bytesRead = readExactOrEof(input, readBuf, expectedLen)
+                        if (bytesRead != expectedLen) {
+                            throw TransferAbortedException("源文件在发送过程中发生变化", remoteCancelled = false)
+                        }
+
+                        digest.update(readBuf, 0, bytesRead)
+                        val isFinal = chunkIndex == totalChunks - 1L
+                        val cipherChunk = SyncCrypto.encryptFileChunk(
+                            keys = derived,
+                            baseNonce = baseNonce,
+                            transferId = transferId,
+                            senderId = localDeviceId,
+                            chunkIndex = chunkIndex,
+                            isFinal = isFinal,
+                            plaintext = readBuf,
+                            offset = 0,
+                            length = bytesRead
+                        )
+                        val frame = FileStreamCodec.encodeChunkFrame(
+                            FileChunkHeader(transferId, localDeviceId, chunkIndex, isFinal),
+                            cipherChunk
+                        )
+
+                        val channelsNow = session.getActiveAcceptedChannels()
+                        if (channelsNow.isEmpty()) {
+                            throw TransferAbortedException(session.abortReason ?: "连接中断", session.wasRemoteCancelled)
+                        }
+
+                        for (ch in channelsNow) {
+                            val ok = ch.sendBinary(frame)
+                            if (!ok) {
+                                session.removeChannel(ch.channelId, "连接中断")
+                            }
+                        }
+
+                        if (session.activeReceiverCount == 0) {
+                            throw TransferAbortedException(session.abortReason ?: "连接中断", session.wasRemoteCancelled)
+                        }
+
+                        totalSent += bytesRead
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        if (nowElapsed - lastSpeedMs >= 400L) {
+                            val dtSec = (nowElapsed - lastSpeedMs) / 1000.0
+                            if (dtSec > 0.0) {
+                                currentSpeed = (totalSent - lastSpeedBytes) / dtSec
+                            }
+                            lastSpeedMs = nowElapsed
+                            lastSpeedBytes = totalSent
+                        }
+
+                        if (isFinal || nowElapsed - lastUiMs >= 120L) {
+                            lastUiMs = nowElapsed
+                            val pct = ((totalSent * 100.0) / totalBytes).toInt().coerceIn(0, 100)
+                            fileTransferStore.updateProgress(transferId, totalSent, currentSpeed, finalTransportLabel, "发送中 $pct%")
+                        }
+                    }
+                }
+
+                // Phase 3: Send encrypted final SHA-256 and await receiver commit ACK
+                val sha256Hex = SyncCrypto.toHexLower(digest.digest())
+                val finalMeta = FileStreamFinal(transferId, totalBytes, totalChunks, sha256Hex)
+                val encryptedFinal = SyncCrypto.encryptFileFinal(derived, baseNonce, localDeviceId, finalMeta)
+                val doneJson = ProtocolJson.encode(
+                    FileDoneMessage(
+                        transferId = transferId,
+                        senderId = localDeviceId,
+                        totalBytes = totalBytes,
+                        totalChunks = totalChunks,
+                        encryptedFinal = Base64.getEncoder().encodeToString(encryptedFinal)
+                    )
+                )
+
+                fileTransferStore.updateProgress(transferId, totalBytes, currentSpeed, finalTransportLabel, "等待对端校验保存...")
+
+                for (ch in session.getActiveAcceptedChannels()) {
+                    if (!ch.sendText(doneJson)) {
+                        session.removeChannel(ch.channelId, "连接中断")
+                    }
+                }
+
+                val completed = session.waitForCompletion(ProtocolConstants.FILE_STREAM_ACK_TIMEOUT_MS)
+                if (!completed) {
+                    if (session.activeReceiverCount == 0) {
+                        throw TransferAbortedException(session.abortReason ?: "连接中断", session.wasRemoteCancelled)
+                    }
+                    throw TransferAbortedException("等待对端校验确认超时", remoteCancelled = false)
+                }
+
+                val doneStatus = if (hasLan && !hasRelay) "已直连送达" else "已送达"
+                fileTransferStore.markCompleted(transferId, source.fileName, source.localUri, finalTransportLabel, doneStatus)
+                null
+            }
+        } catch (ce: CancellationException) {
+            sentCancelToRemote = true
+            broadcastCancel(activeChannels, transferId, localDeviceId, "发送方已取消")
+            fileTransferStore.markCancelled(transferId, "已取消", if (finalTransportLabel == "离线") "取消" else finalTransportLabel)
+            if (session.locallyCancelled) return null
+            throw ce
+        } catch (ex: TransferAbortedException) {
+            if (ex.remoteCancelled) {
+                fileTransferStore.markCancelled(transferId, ex.message ?: "对端已取消", finalTransportLabel)
+                return null
+            }
+            if (!sentCancelToRemote) {
+                broadcastCancel(activeChannels, transferId, localDeviceId, ex.message ?: "发送中断")
+            }
+            fileTransferStore.markFailed(transferId, finalTransportLabel, ex.message ?: "发送失败")
+            return "${source.fileName}：${ex.message}"
+        } catch (t: Throwable) {
+            if (!sentCancelToRemote) {
+                broadcastCancel(activeChannels, transferId, localDeviceId, t.message ?: "发送失败")
+            }
+            fileTransferStore.markFailed(transferId, finalTransportLabel, "发送失败: ${t.message}")
+            return "发送失败（${source.fileName}）：${t.message}"
+        } finally {
+            source.closeQuietly()
+            outgoing.remove(transferId)
+            transferJob.cancel()
+        }
+    }
+
+    fun cancelTransfer(transferId: String) {
+        if (transferId.isBlank()) return
+        outgoing[transferId]?.cancelLocally()
+        incoming[transferId]?.cancelLocally("接收方已取消")
+    }
+
+    fun cancelAllAndCleanup() {
+        for (s in outgoing.values) s.cancelLocally()
+        for (s in incoming.values) s.abortFromDisconnect("连接已重置，已清理临时文件")
+    }
+
+    fun handleIncomingOffer(offer: FileOfferMessage, replyChannel: StreamTransportChannel) {
+        val derived = getKeys() ?: return
+        val (localDeviceId, _) = getLocalDeviceInfo()
+        if (offer.senderId == localDeviceId) return
+        if (!dedup.tryMarkSeen(offer.transferId)) return
+
+        val baseNonce: ByteArray
+        val meta: FileStreamMeta
+        try {
+            FileStreamCodec.validateOffer(offer)
+            baseNonce = SyncCrypto.decodeStreamBaseNonce(offer.baseNonce)
+            meta = SyncCrypto.decryptFileMeta(derived, offer)
+        } catch (t: Throwable) {
+            sendRejectAck(replyChannel, offer, localDeviceId, "元数据校验失败: ${t.message}")
+            return
+        }
+
+        val sink = try {
+            fileTransferStore.openIncomingFileSink(meta.fileName, meta.mime, offer.transferId)
+        } catch (t: Throwable) {
+            sendRejectAck(replyChannel, offer, localDeviceId, "无法创建本地文件: ${t.message}")
+            return
+        }
+
+        val sessionJob = Job(scope.coroutineContext[Job])
+        val session = IncomingSession(
+            offer = offer,
+            meta = meta,
+            baseNonce = baseNonce,
+            sink = sink,
+            replyChannel = replyChannel,
+            job = sessionJob
+        )
+
+        if (incoming.putIfAbsent(offer.transferId, session) != null) {
+            sink.abort()
+            sessionJob.cancel()
+            return
+        }
+
+        fileTransferStore.add(
+            FileTransferItem(
+                eventId = offer.transferId,
+                timeMillis = System.currentTimeMillis(),
+                isIncoming = true,
+                fileName = meta.fileName,
+                mime = meta.mime,
+                senderName = meta.senderName,
+                localUri = "",
+                byteSize = meta.totalBytes,
+                transportLabel = replyChannel.transportLabel,
+                statusLabel = "接收中 0%",
+                isError = false,
+                isInProgress = true
+            )
+        )
+
+        val acceptJson = ProtocolJson.encode(
+            FileAckMessage(
+                transferId = offer.transferId,
+                senderId = offer.senderId,
+                receiverId = localDeviceId,
+                ackedChunk = -1L,
+                accepted = true,
+                completed = false
+            )
+        )
+        if (!replyChannel.sendText(acceptJson)) {
+            incoming.remove(offer.transferId)
+            sink.abort()
+            sessionJob.cancel()
+            fileTransferStore.markFailed(offer.transferId, replyChannel.transportLabel, "连接中断，已清理临时文件")
+            return
+        }
+
+        scope.launch(Dispatchers.IO + sessionJob) {
+            runIncomingReceiveLoop(derived, localDeviceId, session)
+        }
+    }
+
+    fun handleIncomingChunk(frame: DecodedFileChunkFrame) {
+        val session = incoming[frame.header.transferId] ?: return
+        if (frame.header.senderId != session.offer.senderId) return
+        if (session.events.trySend(IncomingEvent.Chunk(frame)).isFailure) {
+            session.failInternal("接收窗口溢出，已中断")
+        }
+    }
+
+    fun handleIncomingDone(done: FileDoneMessage) {
+        val session = incoming[done.transferId] ?: return
+        if (done.senderId != session.offer.senderId) return
+        if (session.events.trySend(IncomingEvent.Done(done)).isFailure) {
+            session.failInternal("接收队列已满，已中断")
+        }
+    }
+
+    fun handleIncomingAck(ack: FileAckMessage, channelId: String) {
+        val (localDeviceId, _) = getLocalDeviceInfo()
+        if (ack.senderId != localDeviceId) return
+        outgoing[ack.transferId]?.onAckReceived(ack, channelId)
+    }
+
+    fun handleIncomingCancel(cancel: FileCancelMessage) {
+        outgoing[cancel.transferId]?.onRemoteCancel(cancel.actorId, cancel.reason ?: "对端已取消")
+        incoming[cancel.transferId]?.let { inSession ->
+            if (cancel.actorId == inSession.offer.senderId) {
+                inSession.cancelFromRemote(cancel.reason ?: "发送方已取消")
+            }
+        }
+    }
+
+    fun onChannelDisconnected(channelId: String) {
+        for (outSession in outgoing.values) {
+            outSession.removeChannel(channelId, "连接中断")
+        }
+        for (inSession in incoming.values) {
+            if (inSession.replyChannel.channelId == channelId) {
+                inSession.abortFromDisconnect("连接中断，已清理临时文件")
+            }
+        }
+    }
+
+    fun onRelayPeersUpdated(peers: List<PeerInfo>) {
+        val onlineIds = peers.map { it.deviceId }.toSet()
+        for (outSession in outgoing.values) {
+            outSession.pruneRelayReceiversNotIn(onlineIds)
+        }
+        for (inSession in incoming.values) {
+            if (!inSession.replyChannel.isLan && inSession.offer.senderId !in onlineIds) {
+                inSession.abortFromDisconnect("发送方已离线，已清理临时文件")
+            }
+        }
+    }
+
+    private suspend fun runIncomingReceiveLoop(
+        derived: DerivedKeys,
+        localDeviceId: String,
+        session: IncomingSession
+    ) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var expectedChunk = 0L
+        var bytesWritten = 0L
+        var committed = false
+        var lastUiMs = 0L
+        var lastSpeedMs = SystemClock.elapsedRealtime()
+        var lastSpeedBytes = 0L
+        var currentSpeed = 0.0
+
+        try {
+            while (true) {
+                val ev = withTimeoutOrNull(ProtocolConstants.FILE_STREAM_RECEIVE_IDLE_TIMEOUT_MS) {
+                    session.events.receive()
+                } ?: throw TransferAbortedException("传输超时，已清理临时文件", remoteCancelled = false)
+
+                when (ev) {
+                    is IncomingEvent.Cancel -> {
+                        when {
+                            ev.fromRemote -> throw TransferAbortedException(ev.reason, remoteCancelled = true)
+                            ev.localUserCancel -> throw CancellationException(ev.reason)
+                            else -> throw TransferAbortedException(ev.reason, remoteCancelled = false)
+                        }
+                    }
+
+                    is IncomingEvent.Chunk -> {
+                        val h = ev.frame.header
+                        if (h.chunkIndex != expectedChunk) {
+                            throw IOException("分片序号异常（期望 $expectedChunk，收到 ${h.chunkIndex}）")
+                        }
+                        val expectFinal = h.chunkIndex == session.offer.totalChunks - 1L
+                        if (h.isFinal != expectFinal) {
+                            throw IOException("分片终止标记不匹配")
+                        }
+
+                        val plaintext = SyncCrypto.decryptFileChunk(
+                            keys = derived,
+                            baseNonce = session.baseNonce,
+                            transferId = session.offer.transferId,
+                            senderId = session.offer.senderId,
+                            chunkIndex = h.chunkIndex,
+                            isFinal = h.isFinal,
+                            ciphertextAndTag = ev.frame.ciphertextAndTag
+                        )
+
+                        if (bytesWritten + plaintext.size > session.offer.totalBytes) {
+                            throw IOException("接收字节数超过声明文件大小")
+                        }
+
+                        digest.update(plaintext)
+                        session.sink.outputStream.write(plaintext)
+                        bytesWritten += plaintext.size
+                        expectedChunk++
+
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        if (nowElapsed - lastSpeedMs >= 400L) {
+                            val dtSec = (nowElapsed - lastSpeedMs) / 1000.0
+                            if (dtSec > 0.0) {
+                                currentSpeed = (bytesWritten - lastSpeedBytes) / dtSec
+                            }
+                            lastSpeedMs = nowElapsed
+                            lastSpeedBytes = bytesWritten
+                        }
+
+                        if (h.isFinal || nowElapsed - lastUiMs >= 120L) {
+                            lastUiMs = nowElapsed
+                            val pct = ((bytesWritten * 100.0) / session.offer.totalBytes).toInt().coerceIn(0, 100)
+                            fileTransferStore.updateProgress(
+                                session.offer.transferId,
+                                bytesWritten,
+                                currentSpeed,
+                                session.replyChannel.transportLabel,
+                                "接收中 $pct%"
+                            )
+                        }
+
+                        if ((h.chunkIndex + 1L) % ProtocolConstants.FILE_STREAM_ACK_STRIDE == 0L || h.isFinal) {
+                            val ackJson = ProtocolJson.encode(
+                                FileAckMessage(
+                                    transferId = session.offer.transferId,
+                                    senderId = session.offer.senderId,
+                                    receiverId = localDeviceId,
+                                    ackedChunk = h.chunkIndex,
+                                    accepted = true,
+                                    completed = false
+                                )
+                            )
+                            if (!session.replyChannel.sendText(ackJson)) {
+                                throw TransferAbortedException("连接中断，已清理临时文件", remoteCancelled = false)
+                            }
+                        }
+                    }
+
+                    is IncomingEvent.Done -> {
+                        if (expectedChunk != session.offer.totalChunks || bytesWritten != session.offer.totalBytes) {
+                            throw IOException("文件分片不完整，已丢弃")
+                        }
+                        val finalMeta = SyncCrypto.decryptFileFinal(derived, session.baseNonce, ev.done)
+                        val actualSha = SyncCrypto.toHexLower(digest.digest())
+                        if (!actualSha.equals(finalMeta.sha256, ignoreCase = true)) {
+                            throw GeneralSecurityException("文件 SHA-256 校验失败")
+                        }
+
+                        val (actualName, actualUri) = session.sink.commit()
+                        committed = true
+
+                        val completeAckJson = ProtocolJson.encode(
+                            FileAckMessage(
+                                transferId = session.offer.transferId,
+                                senderId = session.offer.senderId,
+                                receiverId = localDeviceId,
+                                ackedChunk = session.offer.totalChunks - 1L,
+                                accepted = true,
+                                completed = true
+                            )
+                        )
+                        session.replyChannel.sendText(completeAckJson)
+
+                        fileTransferStore.markCompleted(
+                            session.offer.transferId,
+                            actualName,
+                            actualUri,
+                            session.replyChannel.transportLabel,
+                            "已存至 Download/ClipSync"
+                        )
+                        break
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            if (!committed) session.sink.abort()
+            val cancelJson = ProtocolJson.encode(
+                FileCancelMessage(
+                    transferId = session.offer.transferId,
+                    senderId = session.offer.senderId,
+                    actorId = localDeviceId,
+                    targetDeviceId = session.offer.senderId,
+                    reason = session.localCancelReason ?: "接收方已取消"
+                )
+            )
+            session.replyChannel.sendText(cancelJson)
+            fileTransferStore.markCancelled(session.offer.transferId, "已取消")
+        } catch (ex: TransferAbortedException) {
+            if (!committed) session.sink.abort()
+            if (ex.remoteCancelled) {
+                fileTransferStore.markCancelled(session.offer.transferId, ex.message ?: "发送方已取消")
+            } else {
+                fileTransferStore.markFailed(session.offer.transferId, session.replyChannel.transportLabel, ex.message ?: "接收中断")
+            }
+        } catch (t: Throwable) {
+            if (!committed) session.sink.abort()
+            val cancelJson = ProtocolJson.encode(
+                FileCancelMessage(
+                    transferId = session.offer.transferId,
+                    senderId = session.offer.senderId,
+                    actorId = localDeviceId,
+                    targetDeviceId = session.offer.senderId,
+                    reason = t.message ?: "接收异常"
+                )
+            )
+            session.replyChannel.sendText(cancelJson)
+            fileTransferStore.markFailed(session.offer.transferId, session.replyChannel.transportLabel, "接收失败: ${t.message}")
+        } finally {
+            if (!committed) session.sink.abort()
+            incoming.remove(session.offer.transferId)
+            session.events.close()
+            session.job.cancel()
+        }
+    }
+
+    private fun sendRejectAck(ch: StreamTransportChannel, offer: FileOfferMessage, localDeviceId: String, reason: String) {
+        val json = ProtocolJson.encode(
+            FileAckMessage(
+                transferId = offer.transferId,
+                senderId = offer.senderId,
+                receiverId = localDeviceId,
+                ackedChunk = -1L,
+                accepted = false,
+                completed = false,
+                reason = reason
+            )
+        )
+        ch.sendText(json)
+    }
+
+    private fun broadcastCancel(channels: List<StreamTransportChannel>, transferId: String, senderId: String, reason: String) {
+        if (channels.isEmpty()) return
+        val json = ProtocolJson.encode(
+            FileCancelMessage(
+                transferId = transferId,
+                senderId = senderId,
+                actorId = senderId,
+                targetDeviceId = null,
+                reason = reason
+            )
+        )
+        for (ch in channels) {
+            runCatching { ch.sendText(json) }
+        }
+    }
+
+    private fun readExactOrEof(input: InputStream, buf: ByteArray, count: Int): Int {
+        var total = 0
+        while (total < count) {
+            val n = input.read(buf, total, count - total)
+            if (n <= 0) break
+            total += n
+        }
+        return total
+    }
+
+    private class TransferAbortedException(message: String, val remoteCancelled: Boolean) : Exception(message)
+
+    private sealed class IncomingEvent {
+        data class Chunk(val frame: DecodedFileChunkFrame) : IncomingEvent()
+        data class Done(val done: FileDoneMessage) : IncomingEvent()
+        data class Cancel(val reason: String, val fromRemote: Boolean, val localUserCancel: Boolean) : IncomingEvent()
+    }
+
+    private class IncomingSession(
+        val offer: FileOfferMessage,
+        val meta: FileStreamMeta,
+        val baseNonce: ByteArray,
+        val sink: IncomingFileSink,
+        val replyChannel: StreamTransportChannel,
+        val job: Job
+    ) {
+        val events = Channel<IncomingEvent>(capacity = 32)
+
+        @Volatile
+        var localCancelReason: String? = null
+
+        fun cancelLocally(reason: String) {
+            localCancelReason = reason
+            events.trySend(IncomingEvent.Cancel(reason, fromRemote = false, localUserCancel = true))
+            job.cancel(CancellationException(reason))
+        }
+
+        fun cancelFromRemote(reason: String) {
+            events.trySend(IncomingEvent.Cancel(reason, fromRemote = true, localUserCancel = false))
+        }
+
+        fun abortFromDisconnect(reason: String) {
+            events.trySend(IncomingEvent.Cancel(reason, fromRemote = false, localUserCancel = false))
+        }
+
+        fun failInternal(reason: String) {
+            events.trySend(IncomingEvent.Cancel(reason, fromRemote = false, localUserCancel = false))
+        }
+    }
+
+    private class ReceiverState(
+        val deviceId: String,
+        val channel: StreamTransportChannel,
+        var ackedChunk: Long = -1L,
+        var completed: Boolean = false
+    )
+
+    private class OutgoingSession(
+        val transferId: String,
+        val totalChunks: Long,
+        private val job: Job
+    ) {
+        private val gate = Any()
+        private val channels = LinkedHashMap<String, StreamTransportChannel>()
+        private val receivers = LinkedHashMap<String, ReceiverState>()
+        private val respondedPeers = LinkedHashSet<String>()
+        private var signal = CompletableDeferred<Unit>()
+
+        @Volatile
+        var locallyCancelled = false
+            private set
+
+        @Volatile
+        var lastRejectReason: String? = null
+            private set
+
+        @Volatile
+        var abortReason: String? = null
+            private set
+
+        @Volatile
+        var wasRemoteCancelled: Boolean = false
+            private set
+
+        val acceptedReceiverCount: Int get() = synchronized(gate) { receivers.size }
+        val activeReceiverCount: Int get() = synchronized(gate) { receivers.size }
+
+        fun ensureActive() {
+            if (locallyCancelled) throw CancellationException("用户已取消")
+            job.ensureActive()
+        }
+
+        fun registerOfferedChannel(channel: StreamTransportChannel) {
+            synchronized(gate) { channels[channel.channelId] = channel }
+        }
+
+        fun cancelLocally() {
+            locallyCancelled = true
+            job.cancel(CancellationException("发送方已取消"))
+            synchronized(gate) { notifyLocked() }
+        }
+
+        fun onAckReceived(ack: FileAckMessage, channelId: String) {
+            synchronized(gate) {
+                respondedPeers.add(ack.receiverId)
+                if (!ack.accepted) {
+                    lastRejectReason = ack.reason ?: "对端拒绝接收"
+                    receivers.remove(ack.receiverId)
+                    notifyLocked()
+                    return
+                }
+
+                val state = receivers[ack.receiverId] ?: run {
+                    val ch = channels[channelId] ?: return
+                    ReceiverState(ack.receiverId, ch).also { receivers[ack.receiverId] = it }
+                }
+
+                if (ack.ackedChunk > state.ackedChunk) state.ackedChunk = ack.ackedChunk
+                if (ack.completed) state.completed = true
+                notifyLocked()
+            }
+        }
+
+        fun onRemoteCancel(actorId: String, reason: String) {
+            synchronized(gate) {
+                respondedPeers.add(actorId)
+                if (receivers.remove(actorId) != null && receivers.isEmpty()) {
+                    abortReason = reason
+                    wasRemoteCancelled = true
+                } else if (receivers.isEmpty()) {
+                    lastRejectReason = reason
+                }
+                notifyLocked()
+            }
+        }
+
+        fun removeChannel(channelId: String, reason: String) {
+            synchronized(gate) {
+                val removed = receivers.values.filter { it.channel.channelId == channelId }.map { it.deviceId }
+                for (id in removed) receivers.remove(id)
+                if (removed.isNotEmpty() && receivers.isEmpty()) {
+                    if (abortReason == null) abortReason = reason
+                    notifyLocked()
+                }
+            }
+        }
+
+        fun pruneRelayReceiversNotIn(onlineRelayPeerIds: Set<String>) {
+            synchronized(gate) {
+                val removed = receivers.values.filter { !it.channel.isLan && it.deviceId !in onlineRelayPeerIds }.map { it.deviceId }
+                for (id in removed) receivers.remove(id)
+                if (removed.isNotEmpty() && receivers.isEmpty()) {
+                    if (abortReason == null) abortReason = "对端已离线"
+                    notifyLocked()
+                }
+            }
+        }
+
+        fun getRespondedPeerIds(): Set<String> = synchronized(gate) { respondedPeers.toSet() }
+
+        fun getActiveAcceptedChannels(): List<StreamTransportChannel> = synchronized(gate) {
+            receivers.values.map { it.channel }.distinctBy { it.channelId }
+        }
+
+        fun getMinAckedChunk(): Long = synchronized(gate) {
+            if (receivers.isEmpty()) Long.MAX_VALUE else receivers.values.minOf { it.ackedChunk }
+        }
+
+        suspend fun waitForOfferResponses(expectedPeerCount: Int, timeoutMs: Long) {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (true) {
+                ensureActive()
+                val waiter: CompletableDeferred<Unit>
+                synchronized(gate) {
+                    if (expectedPeerCount > 0 && respondedPeers.size >= expectedPeerCount) return
+                    waiter = signal
+                }
+                val rem = deadline - SystemClock.elapsedRealtime()
+                if (rem <= 0L) return
+                withTimeoutOrNull(rem) { waiter.await() } ?: return
+            }
+        }
+
+        suspend fun waitForAnyAccept(timeoutMs: Long) {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (true) {
+                ensureActive()
+                val waiter: CompletableDeferred<Unit>
+                synchronized(gate) {
+                    if (receivers.isNotEmpty()) return
+                    waiter = signal
+                }
+                val rem = deadline - SystemClock.elapsedRealtime()
+                if (rem <= 0L) return
+                withTimeoutOrNull(rem) { waiter.await() } ?: return
+            }
+        }
+
+        suspend fun waitForWindowSpace(nextChunkIndex: Long, timeoutMs: Long): Boolean {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (true) {
+                ensureActive()
+                val waiter: CompletableDeferred<Unit>
+                synchronized(gate) {
+                    if (receivers.isEmpty()) return false
+                    val minAck = receivers.values.minOf { it.ackedChunk }
+                    if (nextChunkIndex - minAck < ProtocolConstants.FILE_STREAM_WINDOW_CHUNKS) return true
+                    waiter = signal
+                }
+                val rem = deadline - SystemClock.elapsedRealtime()
+                if (rem <= 0L) return false
+                withTimeoutOrNull(rem) { waiter.await() } ?: return false
+            }
+        }
+
+        suspend fun waitForCompletion(timeoutMs: Long): Boolean {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (true) {
+                ensureActive()
+                val waiter: CompletableDeferred<Unit>
+                synchronized(gate) {
+                    if (receivers.isEmpty()) return false
+                    if (receivers.values.all { it.completed }) return true
+                    waiter = signal
+                }
+                val rem = deadline - SystemClock.elapsedRealtime()
+                if (rem <= 0L) return false
+                withTimeoutOrNull(rem) { waiter.await() } ?: return false
+            }
+        }
+
+        private fun notifyLocked() {
+            val prev = signal
+            signal = CompletableDeferred()
+            prev.complete(Unit)
+        }
+    }
+}

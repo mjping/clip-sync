@@ -1,16 +1,22 @@
 package com.clipsync.app.ui
 
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
 import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.clipsync.app.R
+import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ItemHistoryBinding
 import com.clipsync.app.protocol.ProtocolConstants
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -20,6 +26,7 @@ class HistoryAdapter(
 ) : ListAdapter<SyncHistoryItem, HistoryAdapter.VH>(Diff) {
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val thumbCache = LruCache<String, Bitmap>(32)
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val binding = ItemHistoryBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -51,9 +58,42 @@ class HistoryAdapter(
             tvTransportStatus.backgroundTintList = ColorStateList.valueOf(statusBg)
             tvTransportStatus.setTextColor(statusFg)
 
-            tvPreview.text = item.previewText
+            val previewBmp = if (isImage) loadThumbnail(item.imageFilePath) else null
+            if (previewBmp != null) {
+                tvPreview.visibility = View.GONE
+                layoutImagePreview.visibility = View.VISIBLE
+                ivImagePreview.setImageBitmap(previewBmp)
+                tvImageSize.text = FileTransferStore.formatSize(item.byteSize.toLong())
+            } else {
+                layoutImagePreview.visibility = View.GONE
+                ivImagePreview.setImageDrawable(null)
+                tvPreview.visibility = View.VISIBLE
+                tvPreview.text = item.previewText
+            }
+
             root.setOnClickListener { onClick(item) }
         }
+    }
+
+    private fun loadThumbnail(path: String?): Bitmap? {
+        if (path.isNullOrBlank()) return null
+        thumbCache.get(path)?.let { return it }
+        val file = File(path)
+        if (!file.exists()) return null
+
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+            var sample = 1
+            while (maxSide / sample > 480) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(path, opts)?.also { bmp ->
+                thumbCache.put(path, bmp)
+            }
+        }.getOrNull()
     }
 
     class VH(val binding: ItemHistoryBinding) : RecyclerView.ViewHolder(binding.root)

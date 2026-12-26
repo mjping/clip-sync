@@ -15,7 +15,7 @@ import com.clipsync.app.data.AppConfigStore
 import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.HistoryStore
-import com.clipsync.app.data.LocalSelectedFile
+import com.clipsync.app.data.LocalFileSource
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.protocol.AckMessage
 import com.clipsync.app.protocol.AuthOkMessage
@@ -68,6 +68,19 @@ class HybridSyncEngine(
     private val dedup = DeduplicationCache(256)
     private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val lanClients = ConcurrentHashMap<String, ManagedWsClient>() // key = endpoint host:port
+
+    private val fileStreamManager = FileStreamTransferManager(
+        scope = scope,
+        fileTransferStore = fileTransferStore,
+        dedup = dedup,
+        getKeys = { keys },
+        getLocalDeviceInfo = {
+            val cfg = configStore.current
+            Pair(cfg.deviceId, cfg.deviceName)
+        },
+        getLanChannels = { getLanStreamChannels() },
+        getRelayChannel = { getRelayStreamChannel() }
+    )
 
     private val latestGate = Any()
     private var latestEnvelope: EncryptedBlobEnvelope? = null
@@ -175,11 +188,28 @@ class HybridSyncEngine(
         scope.launch { publishLocalCaptureSuspend(captured) }
     }
 
-    fun sendLocalFile(file: LocalSelectedFile, onResult: ((String?) -> Unit)? = null) {
+    fun sendLocalFile(source: LocalFileSource, onResult: ((String?) -> Unit)? = null) {
         scope.launch {
-            val err = sendLocalFileSuspend(file)
+            val err = fileStreamManager.sendFile(source)
             onResult?.invoke(err)
         }
+    }
+
+    fun sendLocalFiles(sources: List<LocalFileSource>, onError: ((String) -> Unit)? = null) {
+        if (sources.isEmpty()) return
+        scope.launch {
+            for (source in sources) {
+                val err = fileStreamManager.sendFile(source)
+                if (err != null) onError?.invoke(err)
+            }
+        }
+    }
+
+    suspend fun sendLocalFileSuspend(source: LocalFileSource): String? =
+        fileStreamManager.sendFile(source)
+
+    fun cancelFileTransfer(transferId: String) {
+        fileStreamManager.cancelTransfer(transferId)
     }
 
     private data class DeliveryResult(
@@ -262,61 +292,6 @@ class HybridSyncEngine(
         }
 
         return DeliveryResult(readyLan.size, ackedLanPeers.size, sentToRelay, relayPeerIds.size)
-    }
-
-    private suspend fun sendLocalFileSuspend(file: LocalSelectedFile): String? {
-        val config = configStore.current
-        val derived = keys ?: return "尚未配对，请先扫码连接电脑"
-
-        val nowMs = System.currentTimeMillis()
-        val eventId = EventIdGenerator.next(nowMs)
-        val payload = runCatching {
-            ClipboardPayload.createFile(eventId, config.deviceId, config.deviceName, nowMs, file.fileName, file.mime, file.bytes)
-        }.getOrElse { return it.message ?: "文件校验失败" }
-
-        dedup.tryMarkSeen(eventId)
-        val envelope = SyncCrypto.encryptPayload(derived, payload)
-
-        fileTransferStore.add(
-            FileTransferItem(
-                eventId = eventId,
-                timeMillis = nowMs,
-                isIncoming = false,
-                fileName = payload.fileName ?: file.fileName,
-                mime = payload.mime,
-                senderName = config.deviceName,
-                localUri = file.localUri,
-                byteSize = file.bytes.size.toLong(),
-                transportLabel = "发送中",
-                statusLabel = "传输中..."
-            )
-        )
-
-        val delivery = deliverEnvelope(envelope, ProtocolConstants.KIND_FILE)
-        return when {
-            delivery.ackedLanCount > 0 && delivery.sentToRelay -> {
-                fileTransferStore.updateStatus(eventId, "局域网+中转", "已送达")
-                null
-            }
-            delivery.ackedLanCount > 0 -> {
-                fileTransferStore.updateStatus(eventId, "局域网", "已直连送达")
-                null
-            }
-            delivery.sentToRelay -> {
-                val okPeer = delivery.relayPeerCount > 0
-                fileTransferStore.updateStatus(
-                    eventId,
-                    "中转",
-                    if (okPeer) "已通过中转发送" else "中转在线但无对端",
-                    isError = !okPeer
-                )
-                if (okPeer) null else "中转已连接但未检测到在线电脑"
-            }
-            else -> {
-                fileTransferStore.updateStatus(eventId, "离线", "无在线设备，发送失败", isError = true)
-                "当前无在线电脑，未能发送 ${file.fileName}"
-            }
-        }
     }
 
     private suspend fun publishLocalCaptureSuspend(captured: LocalCapturedClip) {
@@ -407,6 +382,8 @@ class HybridSyncEngine(
         config: AppConfig,
         isLanDirect: Boolean
     ): ManagedWsClient {
+        val channelId = if (isLanDirect) "lan:$endpointUrl" else "relay"
+        val transportLabel = if (isLanDirect) "局域网" else "中转"
         lateinit var client: ManagedWsClient
         client = ManagedWsClient(
             endpointUrl = endpointUrl,
@@ -419,16 +396,68 @@ class HybridSyncEngine(
                 synchronized(latestGate) { Pair(latestEnvelope?.eventId, latestEnvelope?.ts ?: 0L) }
             },
             onStateChanged = { _, _ -> emitStatus() },
-            onPeersChanged = { emitStatus() },
+            onPeersChanged = { peers ->
+                if (!isLanDirect) fileStreamManager.onRelayPeersUpdated(peers)
+                emitStatus()
+            },
             onAuthenticated = { authOk -> handleAuthenticated(client, authOk, config) },
             onEnvelopeReceived = { env ->
-                handleIncomingEnvelope(env, if (isLanDirect) "局域网" else "中转") { ackJson ->
+                handleIncomingEnvelope(env, transportLabel) { ackJson ->
                     client.sendControlJson(ackJson)
                 }
             },
-            onAckReceived = { ack -> handleAck(ack) }
+            onAckReceived = { ack -> handleAck(ack) },
+            onSessionDisconnected = { fileStreamManager.onChannelDisconnected(channelId) },
+            onFileOfferReceived = { offer ->
+                val ch = StreamTransportChannel(
+                    channelId = channelId,
+                    transportLabel = transportLabel,
+                    isLan = isLanDirect,
+                    peerIds = client.peers.map { it.deviceId },
+                    sendText = { txt -> client.sendControlJson(txt) },
+                    sendBinary = { bin -> client.sendBinaryWithBackpressure(bin) }
+                )
+                fileStreamManager.handleIncomingOffer(offer, ch)
+            },
+            onFileChunkReceived = { frame -> fileStreamManager.handleIncomingChunk(frame) },
+            onFileDoneReceived = { done -> fileStreamManager.handleIncomingDone(done) },
+            onFileAckReceived = { ack -> fileStreamManager.handleIncomingAck(ack, channelId) },
+            onFileCancelReceived = { cancel -> fileStreamManager.handleIncomingCancel(cancel) }
         )
         return client
+    }
+
+    private fun getLanStreamChannels(): List<StreamTransportChannel> {
+        val channels = ArrayList<StreamTransportChannel>()
+        for ((ep, client) in lanClients) {
+            if (!client.isReady) continue
+            val wsUrl = if (ep.startsWith("ws://") || ep.startsWith("wss://")) ep else "ws://$ep/ws"
+            val peerIds = client.peers.map { it.deviceId }.ifEmpty { listOf("lan-host") }
+            channels.add(
+                StreamTransportChannel(
+                    channelId = "lan:$wsUrl",
+                    transportLabel = "局域网",
+                    isLan = true,
+                    peerIds = peerIds,
+                    sendText = { txt -> client.sendControlJson(txt) },
+                    sendBinary = { bin -> client.sendBinaryWithBackpressure(bin) }
+                )
+            )
+        }
+        return channels
+    }
+
+    private fun getRelayStreamChannel(): StreamTransportChannel? {
+        val relay = relayClient ?: return null
+        if (!relay.isReady) return null
+        return StreamTransportChannel(
+            channelId = "relay",
+            transportLabel = "中转",
+            isLan = false,
+            peerIds = relay.peers.map { it.deviceId },
+            sendText = { txt -> relay.sendControlJson(txt) },
+            sendBinary = { bin -> relay.sendBinaryWithBackpressure(bin) }
+        )
     }
 
     private fun handleAuthenticated(client: ManagedWsClient, authOk: AuthOkMessage, config: AppConfig) {
@@ -653,6 +682,7 @@ class HybridSyncEngine(
     }
 
     private fun stopClientsOnly() {
+        fileStreamManager.cancelAllAndCleanup()
         discoveryJob?.cancel()
         discoveryJob = null
         relayClient?.stop()

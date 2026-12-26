@@ -9,7 +9,13 @@ import com.clipsync.app.protocol.AuthOkMessage
 import com.clipsync.app.protocol.BinaryChunkCodec
 import com.clipsync.app.protocol.ChallengeMessage
 import com.clipsync.app.protocol.ChunkReassembler
+import com.clipsync.app.protocol.DecodedFileChunkFrame
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
+import com.clipsync.app.protocol.FileAckMessage
+import com.clipsync.app.protocol.FileCancelMessage
+import com.clipsync.app.protocol.FileDoneMessage
+import com.clipsync.app.protocol.FileOfferMessage
+import com.clipsync.app.protocol.FileStreamCodec
 import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.PeersMessage
 import com.clipsync.app.protocol.PingMessage
@@ -59,7 +65,13 @@ class ManagedWsClient(
     private val onPeersChanged: (List<PeerInfo>) -> Unit,
     private val onAuthenticated: (AuthOkMessage) -> Unit,
     private val onEnvelopeReceived: (EncryptedBlobEnvelope) -> Unit,
-    private val onAckReceived: (AckMessage) -> Unit
+    private val onAckReceived: (AckMessage) -> Unit,
+    private val onSessionDisconnected: () -> Unit = {},
+    private val onFileOfferReceived: (FileOfferMessage) -> Unit = {},
+    private val onFileChunkReceived: (DecodedFileChunkFrame) -> Unit = {},
+    private val onFileDoneReceived: (FileDoneMessage) -> Unit = {},
+    private val onFileAckReceived: (FileAckMessage) -> Unit = {},
+    private val onFileCancelReceived: (FileCancelMessage) -> Unit = {}
 ) {
     private val backoffSec = intArrayOf(1, 2, 4, 8, 15, 30)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -130,6 +142,20 @@ class ManagedWsClient(
     fun sendControlJson(json: String): Boolean {
         val ws = activeSocket ?: return false
         return runCatching { ws.send(json) }.getOrDefault(false)
+    }
+
+    suspend fun sendBinaryWithBackpressure(frame: ByteArray): Boolean {
+        val ws = activeSocket ?: return false
+        if (state != WsClientState.Ready) return false
+
+        val maxQueuedBytes = 2L * 1024L * 1024L
+        val deadline = System.currentTimeMillis() + ProtocolConstants.FILE_STREAM_ACK_TIMEOUT_MS
+        while (ws.queueSize() >= maxQueuedBytes) {
+            if (activeSocket !== ws || state != WsClientState.Ready) return false
+            if (System.currentTimeMillis() > deadline) return false
+            delay(10L)
+        }
+        return runCatching { ws.send(frame.toByteString()) }.getOrDefault(false)
     }
 
     fun stop() {
@@ -261,12 +287,47 @@ class ManagedWsClient(
                                 onAckReceived(ack)
                             }
                         }
+
+                        "file_offer" -> {
+                            runCatching {
+                                val offer = ProtocolJson.decode<FileOfferMessage>(text)
+                                FileStreamCodec.validateOffer(offer)
+                                onFileOfferReceived(offer)
+                            }
+                        }
+
+                        "file_ack" -> {
+                            runCatching {
+                                val ack = ProtocolJson.decode<FileAckMessage>(text)
+                                onFileAckReceived(ack)
+                            }
+                        }
+
+                        "file_done" -> {
+                            runCatching {
+                                val done = ProtocolJson.decode<FileDoneMessage>(text)
+                                onFileDoneReceived(done)
+                            }
+                        }
+
+                        "file_cancel" -> {
+                            runCatching {
+                                val cancel = ProtocolJson.decode<FileCancelMessage>(text)
+                                onFileCancelReceived(cancel)
+                            }
+                        }
                     }
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                     runCatching {
-                        val completed = reassembler.addFrame(bytes.toByteArray())
+                        val raw = bytes.toByteArray()
+                        if (raw.isNotEmpty() && raw[0] == ProtocolConstants.BINARY_FRAME_TYPE_FILE_CHUNK) {
+                            val decodedFile = FileStreamCodec.decodeChunkFrame(raw)
+                            onFileChunkReceived(decodedFile)
+                            return
+                        }
+                        val completed = reassembler.addFrame(raw)
                         if (completed != null) {
                             onEnvelopeReceived(completed.envelope)
                         }
@@ -293,6 +354,7 @@ class ManagedWsClient(
             peers = emptyList()
             onPeersChanged(peers)
             clearPendingPongs()
+            onSessionDisconnected()
             ws.cancel()
 
             if (!scope.isActive) break

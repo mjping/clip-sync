@@ -63,11 +63,11 @@ class ShareReceiveActivity : Activity() {
     }
 
     private fun sendAsFile(app: ClipSyncApplication, uri: Uri) {
-        app.fileTransferStore.readFileFromUri(uri).onSuccess { selected ->
-            app.syncEngine.sendLocalFile(selected)
-            Toast.makeText(this, "正在通过 ClipSync 发送文件：${selected.fileName}", Toast.LENGTH_SHORT).show()
+        app.fileTransferStore.inspectFileUri(uri, preopenFd = true).onSuccess { source ->
+            app.syncEngine.sendLocalFile(source)
+            Toast.makeText(this, "开始通过 ClipSync 流式发送：${source.fileName}", Toast.LENGTH_SHORT).show()
         }.onFailure { err ->
-            Toast.makeText(this, err.message ?: "文件读取失败或超过 50MB 限制", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, err.message ?: "无法读取所选文件", Toast.LENGTH_LONG).show()
         }
     }
 }

@@ -214,6 +214,116 @@
                     app:strokeWidth="1dp" />
             </LinearLayout>
 
+            <!-- Clipboard History Search & Kind Filter -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="10dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    app:cardBackgroundColor="@color/surface_card"
+                    app:cardCornerRadius="11dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="@color/border_subtle"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="10dp">
+
+                        <ImageView
+                            android:layout_width="16dp"
+                            android:layout_height="16dp"
+                            android:layout_marginEnd="7dp"
+                            android:contentDescription="搜索"
+                            android:src="@drawable/ic_search"
+                            app:tint="@color/text_muted" />
+
+                        <EditText
+                            android:id="@+id/etHistorySearch"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_weight="1"
+                            android:background="@android:color/transparent"
+                            android:hint="搜索内容或设备名..."
+                            android:imeOptions="actionSearch"
+                            android:inputType="text"
+                            android:maxLines="1"
+                            android:textColor="@color/text_primary"
+                            android:textColorHint="@color/text_muted"
+                            android:textSize="13sp" />
+
+                        <ImageView
+                            android:id="@+id/btnClearHistorySearch"
+                            android:layout_width="22dp"
+                            android:layout_height="22dp"
+                            android:clickable="true"
+                            android:contentDescription="清空搜索"
+                            android:focusable="true"
+                            android:padding="3dp"
+                            android:src="@drawable/ic_close_small"
+                            android:visibility="gone"
+                            app:tint="@color/text_muted" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_segmented_track"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="3dp">
+
+                    <TextView
+                        android:id="@+id/chipFilterAll"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_segmented_active"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="全部"
+                        android:textColor="@color/text_primary"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/chipFilterText"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="文本"
+                        android:textColor="@color/text_muted"
+                        android:textSize="11.5sp" />
+
+                    <TextView
+                        android:id="@+id/chipFilterImage"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="图片"
+                        android:textColor="@color/text_muted"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
             <!-- Empty Clipboard State -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/emptyStateCard"
@@ -250,6 +360,7 @@
                     </FrameLayout>
 
                     <TextView
+                        android:id="@+id/tvEmptyHistoryTitle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="暂无剪贴板同步记录"
@@ -258,6 +369,7 @@
                         android:textStyle="bold" />
 
                     <TextView
+                        android:id="@+id/tvEmptyHistorySubtitle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="6dp"
@@ -347,7 +459,7 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="2dp"
-                                android:text="支持多选 · 单文件上限 50 MB · 接收存至 Download/ClipSync"
+                                android:text="支持多选 · 逐块加密流式传输（无大小上限）· 存至 Download/ClipSync"
                                 android:textColor="@color/text_muted"
                                 android:textSize="11.5sp" />
                         </LinearLayout>
@@ -941,7 +1053,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="4dp"
-                            android:text="电脑端发来的文件会自动保存至系统公共目录 Download/ClipSync，可在手机文件管理中直接查看；单文件上限 50 MB。"
+                            android:text="电脑端发来的文件会自动保存至系统公共目录 Download/ClipSync，可在手机文件管理中直接查看；支持流式大文件传输（无大小上限）。"
                             android:textColor="@color/text_muted"
                             android:textSize="12sp" />
                     </LinearLayout>

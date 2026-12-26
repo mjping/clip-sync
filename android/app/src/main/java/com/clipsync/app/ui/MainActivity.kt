@@ -23,6 +23,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.clipsync.app.ClipSyncApplication
@@ -37,18 +38,23 @@ import com.clipsync.app.transport.StatusLevel
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
     private enum class MainTab { CLIPBOARD, FILES, PAIRING, SETTINGS }
+    private enum class HistoryFilter { ALL, TEXT, IMAGE }
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var app: ClipSyncApplication
     private lateinit var historyAdapter: HistoryAdapter
     private lateinit var fileAdapter: FileTransferAdapter
     private var currentTab: MainTab = MainTab.CLIPBOARD
+    private val historySearchQuery = MutableStateFlow("")
+    private val historyFilter = MutableStateFlow(HistoryFilter.ALL)
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -174,7 +180,13 @@ class MainActivity : AppCompatActivity() {
         binding.rvHistory.layoutManager = LinearLayoutManager(this)
         binding.rvHistory.adapter = historyAdapter
 
-        fileAdapter = FileTransferAdapter { item -> openTransferredFile(item) }
+        fileAdapter = FileTransferAdapter(
+            onClick = { item -> openTransferredFile(item) },
+            onCancel = { item ->
+                app.syncEngine.cancelFileTransfer(item.eventId)
+                Toast.makeText(this, "正在取消传输 ${item.fileName}...", Toast.LENGTH_SHORT).show()
+            }
+        )
         binding.rvFiles.layoutManager = LinearLayoutManager(this)
         binding.rvFiles.adapter = fileAdapter
     }
@@ -211,8 +223,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnClearFiles.setOnClickListener {
-            app.fileTransferStore.clear()
-            Toast.makeText(this, "已清空文件传输记录", Toast.LENGTH_SHORT).show()
+            app.fileTransferStore.clearFinished()
+            Toast.makeText(this, "已清空已完成的文件记录", Toast.LENGTH_SHORT).show()
         }
 
         val shizukuClick = View.OnClickListener {
@@ -224,6 +236,19 @@ class MainActivity : AppCompatActivity() {
         binding.btnClearHistory.setOnClickListener {
             app.historyStore.clear()
         }
+
+        binding.etHistorySearch.doAfterTextChanged { editable ->
+            val raw = editable?.toString().orEmpty()
+            binding.btnClearHistorySearch.visibility = if (raw.isEmpty()) View.GONE else View.VISIBLE
+            historySearchQuery.value = raw.trim()
+        }
+        binding.btnClearHistorySearch.setOnClickListener {
+            binding.etHistorySearch.text?.clear()
+        }
+        binding.chipFilterAll.setOnClickListener { selectHistoryFilter(HistoryFilter.ALL) }
+        binding.chipFilterText.setOnClickListener { selectHistoryFilter(HistoryFilter.TEXT) }
+        binding.chipFilterImage.setOnClickListener { selectHistoryFilter(HistoryFilter.IMAGE) }
+        selectHistoryFilter(HistoryFilter.ALL)
 
         binding.btnScanQr.setOnClickListener {
             val opts = ScanOptions().apply {
@@ -248,23 +273,24 @@ class MainActivity : AppCompatActivity() {
     private fun sendSelectedUris(uris: List<Uri>) {
         Toast.makeText(
             this,
-            if (uris.size == 1) "正在读取并加密发送文件..." else "正在读取并发送 ${uris.size} 个文件...",
+            if (uris.size == 1) "开始流式加密发送文件..." else "开始依次流式发送 ${uris.size} 个文件...",
             Toast.LENGTH_SHORT
         ).show()
 
         lifecycleScope.launch {
-            for (uri in uris) {
-                val readResult = withContext(Dispatchers.IO) {
-                    app.fileTransferStore.readFileFromUri(uri)
-                }
-                readResult.onSuccess { selected ->
-                    app.syncEngine.sendLocalFile(selected) { err ->
-                        if (err != null) {
-                            runOnUiThread { Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show() }
+            val sources = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    val res = app.fileTransferStore.inspectFileUri(uri, preopenFd = false)
+                    res.onFailure { err ->
+                        runOnUiThread {
+                            Toast.makeText(this@MainActivity, err.message ?: "读取文件失败", Toast.LENGTH_LONG).show()
                         }
-                    }
-                }.onFailure { err ->
-                    Toast.makeText(this@MainActivity, err.message ?: "读取文件失败", Toast.LENGTH_LONG).show()
+                    }.getOrNull()
+                }
+            }
+            if (sources.isNotEmpty()) {
+                app.syncEngine.sendLocalFiles(sources) { err ->
+                    runOnUiThread { Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show() }
                 }
             }
         }
@@ -302,6 +328,19 @@ class MainActivity : AppCompatActivity() {
                 binding.viewStatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
                 binding.viewStatusHalo.backgroundTintList = ColorStateList.valueOf(haloColor)
                 binding.tvGroupId.text = if (snap.groupId.isBlank()) "组 ID: 未配置" else "组 ID: ${snap.groupId}"
+
+                val showReconnect = snap.level == StatusLevel.Connecting ||
+                    snap.level == StatusLevel.Error ||
+                    snap.level == StatusLevel.Unconfigured
+                binding.btnReconnect.visibility = if (showReconnect) View.VISIBLE else View.GONE
+                val pillLp = binding.statusPill.layoutParams as? android.view.ViewGroup.MarginLayoutParams
+                if (pillLp != null) {
+                    val endMarginPx = if (showReconnect) (8 * resources.displayMetrics.density).toInt() else 0
+                    if (pillLp.marginEnd != endMarginPx) {
+                        pillLp.marginEnd = endMarginPx
+                        binding.statusPill.layoutParams = pillLp
+                    }
+                }
             }
         }
 
@@ -329,11 +368,41 @@ class MainActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch {
-            app.historyStore.items.collect { list ->
-                historyAdapter.submitList(list)
-                val hasItems = list.isNotEmpty()
+            combine(app.historyStore.items, historySearchQuery, historyFilter) { allItems, query, filter ->
+                val tokens = query.split(" ").filter { it.isNotBlank() }
+                val filtered = allItems.filter { item ->
+                    val kindMatch = when (filter) {
+                        HistoryFilter.ALL -> true
+                        HistoryFilter.TEXT -> item.kind == ProtocolConstants.KIND_TEXT
+                        HistoryFilter.IMAGE -> item.kind == ProtocolConstants.KIND_IMAGE
+                    }
+                    if (!kindMatch) return@filter false
+                    if (tokens.isEmpty()) return@filter true
+
+                    val kindLabel = if (item.kind == ProtocolConstants.KIND_IMAGE) "图片" else "文本"
+                    val dirLabel = if (item.isIncoming) "收" else "发"
+                    tokens.all { tok ->
+                        (item.fullText?.contains(tok, ignoreCase = true) == true) ||
+                            item.previewText.contains(tok, ignoreCase = true) ||
+                            item.senderName.contains(tok, ignoreCase = true) ||
+                            item.transportLabel.contains(tok, ignoreCase = true) ||
+                            kindLabel.contains(tok, ignoreCase = true) ||
+                            dirLabel.contains(tok, ignoreCase = true)
+                    }
+                }
+                Triple(allItems.size, filtered, query.isNotBlank() || filter != HistoryFilter.ALL)
+            }.collect { (totalCount, filtered, isFiltering) ->
+                historyAdapter.submitList(filtered)
+                val hasItems = filtered.isNotEmpty()
                 binding.rvHistory.visibility = if (hasItems) View.VISIBLE else View.GONE
                 binding.emptyStateCard.visibility = if (hasItems) View.GONE else View.VISIBLE
+                if (!hasItems && isFiltering && totalCount > 0) {
+                    binding.tvEmptyHistoryTitle.text = "未找到匹配的剪贴板记录"
+                    binding.tvEmptyHistorySubtitle.text = "试试更换关键词或切换筛选类型。"
+                } else {
+                    binding.tvEmptyHistoryTitle.text = "暂无剪贴板同步记录"
+                    binding.tvEmptyHistorySubtitle.text = "在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。"
+                }
             }
         }
 
@@ -345,6 +414,19 @@ class MainActivity : AppCompatActivity() {
                 binding.emptyFilesCard.visibility = if (hasItems) View.GONE else View.VISIBLE
             }
         }
+    }
+
+    private fun selectHistoryFilter(filter: HistoryFilter) {
+        historyFilter.value = filter
+        applyFilterChipStyle(binding.chipFilterAll, filter == HistoryFilter.ALL)
+        applyFilterChipStyle(binding.chipFilterText, filter == HistoryFilter.TEXT)
+        applyFilterChipStyle(binding.chipFilterImage, filter == HistoryFilter.IMAGE)
+    }
+
+    private fun applyFilterChipStyle(view: TextView, active: Boolean) {
+        view.setBackgroundResource(if (active) R.drawable.bg_segmented_active else 0)
+        view.setTextColor(ContextCompat.getColor(this, if (active) R.color.text_primary else R.color.text_muted))
+        view.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
     }
 
     private fun loadConfigIntoUi(config: AppConfig) {

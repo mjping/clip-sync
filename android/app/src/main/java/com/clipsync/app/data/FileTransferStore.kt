@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
@@ -12,9 +13,13 @@ import com.clipsync.app.protocol.ProtocolConstants
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.io.ByteArrayOutputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.Locale
+import java.util.UUID
 
 data class FileTransferItem(
     val eventId: String,
@@ -27,15 +32,35 @@ data class FileTransferItem(
     val byteSize: Long,
     val transportLabel: String,
     val statusLabel: String,
-    val isError: Boolean = false
-)
+    val isError: Boolean = false,
+    val isInProgress: Boolean = false,
+    val isCancelled: Boolean = false,
+    val transferredBytes: Long = if (isInProgress) 0L else byteSize,
+    val progressPercent: Int = if (isInProgress) 0 else 100,
+    val speedLabel: String = ""
+) {
+    val canOpenFile: Boolean
+        get() = !isInProgress && !isError && !isCancelled && localUri.isNotBlank()
+}
 
-data class LocalSelectedFile(
+data class LocalFileSource(
     val fileName: String,
     val mime: String,
-    val bytes: ByteArray,
-    val localUri: String
-)
+    val byteSize: Long,
+    val localUri: String,
+    val uri: Uri,
+    val preopenedPfd: ParcelFileDescriptor? = null
+) {
+    fun closeQuietly() {
+        runCatching { preopenedPfd?.close() }
+    }
+}
+
+interface IncomingFileSink {
+    val outputStream: OutputStream
+    fun commit(): Pair<String, String>
+    fun abort()
+}
 
 class FileTransferStore(private val context: Context) {
     private val maxItems = 50
@@ -43,34 +68,138 @@ class FileTransferStore(private val context: Context) {
     private val _items = MutableStateFlow<List<FileTransferItem>>(emptyList())
     val items: StateFlow<List<FileTransferItem>> = _items.asStateFlow()
 
+    private val gate = Any()
+
     fun add(item: FileTransferItem) {
-        val list = _items.value.toMutableList()
-        list.add(0, item)
-        if (list.size > maxItems) {
-            list.subList(maxItems, list.size).clear()
+        synchronized(gate) {
+            val list = _items.value.toMutableList()
+            list.add(0, item)
+            if (list.size > maxItems) {
+                list.subList(maxItems, list.size).clear()
+            }
+            _items.value = list
         }
-        _items.value = list
     }
 
     fun updateStatus(eventId: String, transportLabel: String, statusLabel: String, isError: Boolean = false) {
-        _items.value = _items.value.map {
-            if (it.eventId == eventId) {
-                it.copy(transportLabel = transportLabel, statusLabel = statusLabel, isError = isError)
-            } else {
-                it
+        synchronized(gate) {
+            _items.value = _items.value.map {
+                if (it.eventId == eventId) {
+                    it.copy(
+                        transportLabel = transportLabel,
+                        statusLabel = statusLabel,
+                        isError = isError,
+                        isInProgress = false,
+                        speedLabel = ""
+                    )
+                } else it
             }
         }
     }
 
-    fun clear() {
-        _items.value = emptyList()
+    fun updateProgress(
+        eventId: String,
+        transferredBytes: Long,
+        speedBytesPerSec: Double,
+        transportLabel: String? = null,
+        statusLabel: String? = null
+    ) {
+        synchronized(gate) {
+            _items.value = _items.value.map {
+                if (it.eventId == eventId) {
+                    val clamped = transferredBytes.coerceIn(0L, it.byteSize.coerceAtLeast(1L))
+                    val pct = if (it.byteSize > 0L) ((clamped * 100.0) / it.byteSize).toInt().coerceIn(0, 100) else 0
+                    val speed = if (speedBytesPerSec > 0.0) "${formatSize(speedBytesPerSec.toLong())}/s" else ""
+                    it.copy(
+                        transferredBytes = clamped,
+                        progressPercent = pct,
+                        speedLabel = speed,
+                        transportLabel = transportLabel ?: it.transportLabel,
+                        statusLabel = statusLabel ?: it.statusLabel,
+                        isInProgress = true,
+                        isError = false,
+                        isCancelled = false
+                    )
+                } else it
+            }
+        }
     }
 
-    fun saveIncomingFile(rawFileName: String?, mime: String, bytes: ByteArray): Pair<String, String> {
+    fun markCompleted(
+        eventId: String,
+        finalFileName: String,
+        localUri: String,
+        transportLabel: String,
+        statusLabel: String
+    ) {
+        synchronized(gate) {
+            _items.value = _items.value.map {
+                if (it.eventId == eventId) {
+                    it.copy(
+                        fileName = finalFileName,
+                        localUri = localUri,
+                        transferredBytes = it.byteSize,
+                        progressPercent = 100,
+                        speedLabel = "",
+                        isInProgress = false,
+                        isError = false,
+                        isCancelled = false,
+                        transportLabel = transportLabel,
+                        statusLabel = statusLabel
+                    )
+                } else it
+            }
+        }
+    }
+
+    fun markFailed(eventId: String, transportLabel: String, statusLabel: String) {
+        synchronized(gate) {
+            _items.value = _items.value.map {
+                if (it.eventId == eventId) {
+                    it.copy(
+                        speedLabel = "",
+                        isInProgress = false,
+                        isError = true,
+                        transportLabel = transportLabel,
+                        statusLabel = statusLabel
+                    )
+                } else it
+            }
+        }
+    }
+
+    fun markCancelled(eventId: String, statusLabel: String, transportLabel: String? = null) {
+        synchronized(gate) {
+            _items.value = _items.value.map {
+                if (it.eventId == eventId) {
+                    it.copy(
+                        speedLabel = "",
+                        isInProgress = false,
+                        isCancelled = true,
+                        isError = false,
+                        transportLabel = transportLabel ?: it.transportLabel,
+                        statusLabel = statusLabel
+                    )
+                } else it
+            }
+        }
+    }
+
+    fun clearFinished() {
+        synchronized(gate) {
+            _items.value = _items.value.filter { it.isInProgress }
+        }
+    }
+
+    fun clear() {
+        clearFinished()
+    }
+
+    fun openIncomingFileSink(rawFileName: String?, mime: String, transferId: String): IncomingFileSink {
         val safeName = ClipboardPayload.sanitizeFileName(rawFileName)
         val resolvedMime = mime.ifBlank { guessMimeFromName(safeName) }
 
-        val mediaSaved = runCatching {
+        val mediaSink = runCatching {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, safeName)
@@ -80,86 +209,191 @@ class FileTransferStore(private val context: Context) {
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: error("MediaStore insert returned null")
-            try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    out.write(bytes)
-                    out.flush()
-                } ?: error("Unable to open output stream")
-
-                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
+            val rawOut = try {
+                resolver.openOutputStream(uri) ?: error("Unable to open MediaStore output stream")
             } catch (t: Throwable) {
                 runCatching { resolver.delete(uri, null, null) }
                 throw t
             }
-            val actualName = queryDisplayName(uri) ?: safeName
-            Pair(actualName, uri.toString())
-        }.getOrNull()
+            val bufferedOut = BufferedOutputStream(rawOut, 256 * 1024)
 
-        if (mediaSaved != null) return mediaSaved
+            object : IncomingFileSink {
+                @Volatile
+                private var closed = false
 
-        // Fallback to app-private directory exposed through FileProvider
-        fallbackDir.mkdirs()
-        val dot = safeName.lastIndexOf('.')
-        val stem = if (dot > 0) safeName.substring(0, dot) else safeName
-        val ext = if (dot > 0) safeName.substring(dot) else ""
-        var target = File(fallbackDir, safeName)
-        var idx = 1
-        while (target.exists()) {
-            target = File(fallbackDir, "$stem ($idx)$ext")
-            idx++
-        }
-        target.writeBytes(bytes)
-        val providerUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
-        return Pair(target.name, providerUri.toString())
-    }
+                override val outputStream: OutputStream = bufferedOut
 
-    fun readFileFromUri(uri: Uri): Result<LocalSelectedFile> {
-        return runCatching {
-            val resolver = context.contentResolver
-            val name = queryDisplayName(uri) ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file.bin"
-            val mime = resolver.getType(uri)?.takeIf { it.isNotBlank() } ?: guessMimeFromName(name)
-
-            val out = ByteArrayOutputStream()
-            resolver.openInputStream(uri)?.use { input ->
-                val buf = ByteArray(32 * 1024)
-                var total = 0
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    total += n
-                    if (total > ProtocolConstants.MAX_FILE_BYTES) {
-                        error("文件超过 50 MB 上限：$name")
+                override fun commit(): Pair<String, String> {
+                    if (!closed) {
+                        closed = true
+                        bufferedOut.flush()
+                        bufferedOut.close()
                     }
-                    out.write(buf, 0, n)
+                    val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                    resolver.update(uri, done, null, null)
+                    val actualName = queryDisplayName(uri) ?: safeName
+                    return Pair(actualName, uri.toString())
                 }
-            } ?: error("无法读取所选文件：$name")
 
-            val bytes = out.toByteArray()
-            if (bytes.isEmpty()) error("无法发送空文件：$name")
-
-            LocalSelectedFile(
-                fileName = ClipboardPayload.sanitizeFileName(name),
-                mime = mime,
-                bytes = bytes,
-                localUri = uri.toString()
-            )
-        }
-    }
-
-    private fun queryDisplayName(uri: Uri): String? {
-        return runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+                override fun abort() {
+                    if (!closed) {
+                        closed = true
+                        runCatching { bufferedOut.close() }
+                    }
+                    runCatching { resolver.delete(uri, null, null) }
+                }
             }
         }.getOrNull()
+
+        if (mediaSink != null) return mediaSink
+
+        // Fallback: streaming write to a .clipsync.part temp file in app-private storage, atomic rename on commit
+        fallbackDir.mkdirs()
+        val safeId = ClipboardPayload.sanitizeFileName(transferId)
+        val partFile = File(fallbackDir, ".$safeId-${UUID.randomUUID().toString().take(8)}.clipsync.part")
+        val bufferedOut = BufferedOutputStream(FileOutputStream(partFile), 256 * 1024)
+
+        return object : IncomingFileSink {
+            @Volatile
+            private var closed = false
+
+            override val outputStream: OutputStream = bufferedOut
+
+            override fun commit(): Pair<String, String> {
+                if (!closed) {
+                    closed = true
+                    bufferedOut.flush()
+                    bufferedOut.close()
+                }
+                val dot = safeName.lastIndexOf('.')
+                val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+                val ext = if (dot > 0) safeName.substring(dot) else ""
+                var target = File(fallbackDir, safeName)
+                var idx = 1
+                while (target.exists()) {
+                    target = File(fallbackDir, "$stem ($idx)$ext")
+                    idx++
+                }
+                if (!partFile.renameTo(target)) {
+                    partFile.copyTo(target, overwrite = false)
+                    partFile.delete()
+                }
+                val providerUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
+                return Pair(target.name, providerUri.toString())
+            }
+
+            override fun abort() {
+                if (!closed) {
+                    closed = true
+                    runCatching { bufferedOut.close() }
+                }
+                runCatching { if (partFile.exists()) partFile.delete() }
+            }
+        }
+    }
+
+    fun saveIncomingFile(rawFileName: String?, mime: String, bytes: ByteArray): Pair<String, String> {
+        val sink = openIncomingFileSink(rawFileName, mime, UUID.randomUUID().toString().take(12))
+        return try {
+            sink.outputStream.write(bytes)
+            sink.commit()
+        } catch (t: Throwable) {
+            sink.abort()
+            throw t
+        }
+    }
+
+    fun inspectFileUri(uri: Uri, preopenFd: Boolean = false): Result<LocalFileSource> {
+        return runCatching {
+            val resolver = context.contentResolver
+            val (queriedName, queriedSize) = queryDisplayNameAndSize(uri)
+            val name = ClipboardPayload.sanitizeFileName(
+                queriedName ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file.bin"
+            )
+            val mime = resolver.getType(uri)?.takeIf { it.isNotBlank() } ?: guessMimeFromName(name)
+
+            val pfd = if (preopenFd) resolver.openFileDescriptor(uri, "r") else null
+            try {
+                var size = queriedSize
+                if (size <= 0L && pfd != null && pfd.statSize > 0L) {
+                    size = pfd.statSize
+                }
+                if (size <= 0L) {
+                    size = runCatching {
+                        resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    }.getOrDefault(-1L)
+                }
+                if (size <= 0L) {
+                    // Last-resort constant-memory streaming byte count for providers that omit SIZE
+                    size = countStreamBytes(uri)
+                }
+                if (size <= 0L) {
+                    error("无法发送空文件：$name")
+                }
+
+                LocalFileSource(
+                    fileName = name,
+                    mime = mime,
+                    byteSize = size,
+                    localUri = uri.toString(),
+                    uri = uri,
+                    preopenedPfd = pfd
+                )
+            } catch (t: Throwable) {
+                runCatching { pfd?.close() }
+                throw t
+            }
+        }
+    }
+
+    fun openInputStream(source: LocalFileSource): InputStream {
+        if (source.preopenedPfd != null) {
+            return ParcelFileDescriptor.AutoCloseInputStream(source.preopenedPfd)
+        }
+        return context.contentResolver.openInputStream(source.uri)
+            ?: error("无法读取所选文件：${source.fileName}")
+    }
+
+    private fun countStreamBytes(uri: Uri): Long {
+        var total = 0L
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+            }
+        } ?: error("无法打开所选文件")
+        return total
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = queryDisplayNameAndSize(uri).first
+
+    private fun queryDisplayNameAndSize(uri: Uri): Pair<String?, Long> {
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (!c.moveToFirst()) return@use Pair(null, -1L)
+                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                val name = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx)?.takeIf { it.isNotBlank() } else null
+                val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else -1L
+                Pair(name, size)
+            } ?: Pair(null, -1L)
+        }.getOrDefault(Pair(null, -1L))
     }
 
     companion object {
         fun formatSize(bytes: Long): String = when {
             bytes < 1024L -> "$bytes B"
             bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
-            else -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+            bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+            else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
         }
 
         fun extensionBadge(fileName: String): String {
@@ -171,15 +405,22 @@ class FileTransferStore(private val context: Context) {
         fun guessMimeFromName(fileName: String): String = when (fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
             "txt", "log", "md", "csv" -> "text/plain"
             "json" -> "application/json"
+            "xml" -> "application/xml"
             "pdf" -> "application/pdf"
             "png" -> ProtocolConstants.MIME_IMAGE_PNG
             "jpg", "jpeg" -> ProtocolConstants.MIME_IMAGE_JPEG
             "webp" -> ProtocolConstants.MIME_IMAGE_WEBP
             "gif" -> "image/gif"
             "zip" -> "application/zip"
+            "7z" -> "application/x-7z-compressed"
+            "rar" -> "application/vnd.rar"
             "apk" -> "application/vnd.android.package-archive"
             "mp4" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
             "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "flac" -> "audio/flac"
             "doc", "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             "xls", "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             "ppt", "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
