@@ -141,8 +141,16 @@ data class SyncHistoryItem(
     val transportLabel: String,
     val statusLabel: String,
     val isError: Boolean = false,
-    val isPendingBackfill: Boolean = false
-)
+    val isPendingBackfill: Boolean = false,
+    val htmlContent: String? = null,
+    val rtfContent: String? = null,
+    val isPinned: Boolean = false,
+    val pinnedAtMillis: Long = 0L
+) {
+    val hasHtml: Boolean get() = !htmlContent.isNullOrBlank()
+    val hasRtf: Boolean get() = !rtfContent.isNullOrBlank()
+    val canPin: Boolean get() = kind == ProtocolConstants.KIND_TEXT
+}
 
 class HistoryStore internal constructor(
     private val imageDir: File,
@@ -172,7 +180,7 @@ class HistoryStore internal constructor(
     init {
         imageDir.mkdirs()
         val loaded = loadPersistedItems()
-        val pruned = filterRetained(loaded)
+        val pruned = sortDisplayOrder(filterRetained(loaded))
         _items.value = pruned
         if (pruned != loaded) {
             persistSnapshot(pruned)
@@ -210,12 +218,37 @@ class HistoryStore internal constructor(
         synchronized(gate) {
             val current = _items.value.toMutableList()
             current.add(0, item)
-            val pruned = filterRetained(current)
+            val pruned = sortDisplayOrder(filterRetained(current))
             _items.value = pruned
             persistSnapshot(pruned)
             if (pruned.size != current.size) {
                 pruneImages(pruned)
             }
+        }
+    }
+
+    fun togglePin(eventId: String): Boolean {
+        synchronized(gate) {
+            val now = nowMillisProvider()
+            var nowPinned = false
+            var changed = false
+            val updated = _items.value.map { item ->
+                if (item.eventId == eventId && item.canPin) {
+                    changed = true
+                    nowPinned = !item.isPinned
+                    item.copy(
+                        isPinned = nowPinned,
+                        pinnedAtMillis = if (nowPinned) now else 0L
+                    )
+                } else {
+                    item
+                }
+            }
+            if (!changed) return false
+            val sorted = sortDisplayOrder(updated)
+            _items.value = sorted
+            persistSnapshot(sorted)
+            return nowPinned
         }
     }
 
@@ -295,13 +328,22 @@ class HistoryStore internal constructor(
         }
     }
 
-    fun clear() {
+    /**
+     * Clears non-pinned records; pinned texts survive clearing.
+     * Returns the count of retained pinned items.
+     */
+    fun clear(): Int {
         synchronized(gate) {
-            _items.value = emptyList()
-            persistSnapshot(emptyList())
+            val keptPinned = _items.value.filter { it.isPinned }
+            _items.value = keptPinned
+            persistSnapshot(keptPinned)
+            val keptImages = keptPinned.mapNotNullTo(HashSet()) { it.imageFilePath }
             runCatching {
-                imageDir.listFiles()?.forEach { it.delete() }
+                imageDir.listFiles()?.forEach { file ->
+                    if (file.absolutePath !in keptImages) file.delete()
+                }
             }
+            return keptPinned.size
         }
     }
 
@@ -318,11 +360,18 @@ class HistoryStore internal constructor(
         return file
     }
 
+    private fun sortDisplayOrder(list: List<SyncHistoryItem>): List<SyncHistoryItem> =
+        list.sortedWith(
+            compareByDescending<SyncHistoryItem> { it.isPinned }
+                .thenByDescending { if (it.isPinned) it.pinnedAtMillis else 0L }
+                .thenByDescending { it.timeMillis }
+        )
+
     private fun filterRetained(list: List<SyncHistoryItem>): List<SyncHistoryItem> {
         val hours = retentionHours
         if (hours <= 0) return list
         val cutoffMs = nowMillisProvider() - hours.toLong() * 3_600_000L
-        return list.filter { it.timeMillis >= cutoffMs }
+        return list.filter { it.isPinned || it.timeMillis >= cutoffMs }
     }
 
     private fun loadPersistedItems(): List<SyncHistoryItem> {

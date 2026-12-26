@@ -495,6 +495,46 @@ class ProtocolVectorsTest {
             reloaded.setRetentionHours(0)
             reloaded.pruneExpired()
             assertEquals(76, reloaded.items.value.size)
+
+            // Rich text payload round-trip (HTML + RTF)
+            val richKeys = SyncCrypto.deriveKeys(SyncCrypto.generateSyncKey())
+            val richPayload = ClipboardPayload.createRichText(
+                eventId = "evt-rich-and",
+                senderId = "and-1",
+                senderName = "Phone",
+                ts = nowMs,
+                plainText = "Hello 富文本",
+                html = "<b>Hello</b> <i>富文本</i>",
+                rtf = "{\\rtf1\\ansi Hello}"
+            )
+            assertEquals(ProtocolConstants.KIND_TEXT, richPayload.kind)
+            assertEquals(ProtocolConstants.MIME_RICH_TEXT_BUNDLE, richPayload.mime)
+            val decRich = SyncCrypto.decryptEnvelope(richKeys, SyncCrypto.encryptPayload(richKeys, richPayload)).getRichText()
+            assertEquals("Hello 富文本", decRich.text)
+            assertEquals("<b>Hello</b> <i>富文本</i>", decRich.html)
+            assertEquals("{\\rtf1\\ansi Hello}", decRich.rtf)
+
+            // Pinning keeps text at top and survives expiration + clear
+            val pinStore = HistoryStore(
+                imageDir = imageDir,
+                historyFile = File(tempDir, "pin_history.json"),
+                initialRetentionHours = 24,
+                nowMillisProvider = { nowMs }
+            )
+            pinStore.add(makeItem("p1", ts = nowMs - 40L * 3_600_000L).copy(isPinned = true, pinnedAtMillis = nowMs - 10_000L))
+            pinStore.add(makeItem("u1", ts = nowMs - 1_000L))
+            pinStore.add(makeItem("u2", ts = nowMs))
+            assertEquals("p1", pinStore.items.value.first().eventId)
+
+            assertTrue(pinStore.togglePin("u1"))
+            assertEquals("u1", pinStore.items.value[0].eventId)
+            assertEquals("p1", pinStore.items.value[1].eventId)
+            assertEquals("u2", pinStore.items.value[2].eventId)
+
+            // Clear removes unpinned u2, keeps pinned u1 and p1
+            val kept = pinStore.clear()
+            assertEquals(2, kept)
+            assertEquals(listOf("u1", "p1"), pinStore.items.value.map { it.eventId })
         } finally {
             tempDir.deleteRecursively()
         }

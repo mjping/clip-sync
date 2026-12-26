@@ -44,10 +44,14 @@ public partial class MainWindow : Window
     private string _currentGroupId = string.Empty;
     private string _currentPairingUri = string.Empty;
     private bool _allowClose;
+    private bool _loadingSettingsForm;
+
+    public ObservableCollection<SyncHistoryItem> HistoryItems => _history;
 
     public event Action? ReconnectClicked;
     public event Action? TogglePauseClicked;
     public event Action<AppSettings>? SettingsSaved;
+    public event Action<bool, string>? QuickPopupConfigChanged;
     public event Action<SyncHistoryItem>? HistoryRecopyRequested;
     public event Action<IReadOnlyList<string>>? FilesSendRequested;
     public event Action<string>? FileCancelRequested;
@@ -169,9 +173,41 @@ public partial class MainWindow : Window
         Dispatcher.Invoke(() =>
         {
             item.PropertyChanged += OnHistoryItemPropertyChanged;
-            _history.Insert(0, item);
+            var insertIdx = 0;
+            if (!item.IsPinned)
+            {
+                while (insertIdx < _history.Count && _history[insertIdx].IsPinned)
+                    insertIdx++;
+            }
+            _history.Insert(insertIdx, item);
             PruneExpiredHistory(saveIfChanged: false);
             ScheduleHistorySave();
+        });
+    }
+
+    public void TogglePinItem(SyncHistoryItem item)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (!item.CanPin) return;
+            var oldIdx = _history.IndexOf(item);
+            if (oldIdx < 0) return;
+
+            var nowPinned = !item.IsPinned;
+            item.IsPinned = nowPinned;
+            item.PinnedAtUnixMs = nowPinned ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : 0;
+
+            _history.RemoveAt(oldIdx);
+            var targetIdx = 0;
+            while (targetIdx < _history.Count &&
+                   HistoryPersistenceHelper.CompareDisplayOrder(item, _history[targetIdx]) > 0)
+            {
+                targetIdx++;
+            }
+            _history.Insert(targetIdx, item);
+            _historyView.Refresh();
+            SaveHistoryNow();
+            ShowNotice(nowPinned ? "已置顶该文本（不受过期与清空影响）" : "已取消置顶");
         });
     }
 
@@ -180,7 +216,8 @@ public partial class MainWindow : Window
         if (e.PropertyName is nameof(SyncHistoryItem.TransportLabel)
             or nameof(SyncHistoryItem.StatusLabel)
             or nameof(SyncHistoryItem.IsError)
-            or nameof(SyncHistoryItem.IsPendingBackfill))
+            or nameof(SyncHistoryItem.IsPendingBackfill)
+            or nameof(SyncHistoryItem.IsPinned))
         {
             Dispatcher.BeginInvoke(ScheduleHistorySave);
         }
@@ -208,7 +245,7 @@ public partial class MainWindow : Window
             var cutoff = DateTime.Now.AddHours(-hours);
             for (var i = _history.Count - 1; i >= 0; i--)
             {
-                if (_history[i].LocalTime < cutoff)
+                if (!_history[i].IsPinned && _history[i].LocalTime < cutoff)
                 {
                     _history[i].PropertyChanged -= OnHistoryItemPropertyChanged;
                     _history.RemoveAt(i);
@@ -293,28 +330,59 @@ public partial class MainWindow : Window
         _settings = settings;
         Dispatcher.Invoke(() =>
         {
-            DeviceNameBox.Text = settings.DeviceName;
-            SyncKeyBox.Text = settings.SyncKey;
-            RelayEnabledCheck.IsChecked = settings.RelayEnabled;
-            RelayConfigPanel.Visibility = settings.RelayEnabled ? Visibility.Visible : Visibility.Collapsed;
-            RelayUrlBox.Text = settings.RelayUrl;
-            RelayTokenBox.Text = settings.RelayToken;
-            LanWsPortBox.Text = settings.LanWsPort.ToString();
-            LanUdpPortBox.Text = settings.LanUdpPort.ToString();
-            FileDownloadDirBox.Text = settings.FileDownloadDir;
-            AutoStartCheck.IsChecked = settings.AutoStart;
-            ApplyRetentionSelection(settings.HistoryRetentionHours);
+            _loadingSettingsForm = true;
+            try
+            {
+                DeviceNameBox.Text = settings.DeviceName;
+                SyncKeyBox.Text = settings.SyncKey;
+                RelayEnabledCheck.IsChecked = settings.RelayEnabled;
+                RelayConfigPanel.Visibility = settings.RelayEnabled ? Visibility.Visible : Visibility.Collapsed;
+                RelayUrlBox.Text = settings.RelayUrl;
+                RelayTokenBox.Text = settings.RelayToken;
+                LanWsPortBox.Text = settings.LanWsPort.ToString();
+                LanUdpPortBox.Text = settings.LanUdpPort.ToString();
+                FileDownloadDirBox.Text = settings.FileDownloadDir;
+                AutoStartCheck.IsChecked = settings.AutoStart;
+                ApplyRetentionSelection(settings.HistoryRetentionHours);
+                ApplyQuickPopupSelection(settings.QuickPopupEnabled, settings.QuickPopupShortcut);
 
-            PairingDeviceNameText.Text = settings.DeviceName;
-            PairingRelaySummaryText.Text = string.IsNullOrWhiteSpace(settings.EffectiveRelayUrl)
-                ? "未开启（仅局域网直连）"
-                : settings.EffectiveRelayUrl;
-            FileDirHintText.Text = $"接收文件自动保存至 {settings.FileDownloadDir}（最多显示 50 条记录）";
+                PairingDeviceNameText.Text = settings.DeviceName;
+                PairingRelaySummaryText.Text = string.IsNullOrWhiteSpace(settings.EffectiveRelayUrl)
+                    ? "未开启（仅局域网直连）"
+                    : settings.EffectiveRelayUrl;
+                FileDirHintText.Text = $"接收文件自动保存至 {settings.FileDownloadDir}（最多显示 50 条记录）";
 
-            PruneExpiredHistory();
-            UpdateHistoryEmptyState();
-            RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
+                PruneExpiredHistory();
+                UpdateHistoryEmptyState();
+                RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
+            }
+            finally
+            {
+                _loadingSettingsForm = false;
+            }
         });
+    }
+
+    private void ApplyQuickPopupSelection(bool enabled, string? shortcut)
+    {
+        var normalized = AppSettings.NormalizeQuickPopupShortcut(shortcut);
+        QuickPopupEnabledCheck.IsChecked = enabled;
+        QuickPopupShortcutPanel.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+        QuickShortcutAltVBtn.IsChecked = normalized != AppSettings.QuickPopupShortcutWinV;
+        QuickShortcutWinVBtn.IsChecked = normalized == AppSettings.QuickPopupShortcutWinV;
+        UpdateQuickPopupHintText(normalized);
+    }
+
+    private string ReadSelectedQuickPopupShortcut() =>
+        QuickShortcutWinVBtn.IsChecked == true
+            ? AppSettings.QuickPopupShortcutWinV
+            : AppSettings.QuickPopupShortcutAltV;
+
+    private void UpdateQuickPopupHintText(string normalizedShortcut)
+    {
+        QuickPopupHintText.Text = normalizedShortcut == AppSettings.QuickPopupShortcutWinV
+            ? "实验性模式使用低级键盘钩子接管 Win + V；关闭开关或切回 Alt + V 时立即卸载钩子，系统原生 Win + V 立刻恢复，不修改注册表。"
+            : "Alt + V 使用系统标准全局热键，稳定且不干扰系统自带 Win + V。";
     }
 
     private void ApplyRetentionSelection(int hours)
@@ -364,7 +432,9 @@ public partial class MainWindow : Window
                 item.TransportLabel.Contains(token, StringComparison.OrdinalIgnoreCase) ||
                 item.KindBadge.Contains(token, StringComparison.OrdinalIgnoreCase) ||
                 item.DirectionBadge.Contains(token, StringComparison.OrdinalIgnoreCase) ||
-                item.TimeLabel.Contains(token, StringComparison.OrdinalIgnoreCase);
+                item.DisplayBadgeText.Contains(token, StringComparison.OrdinalIgnoreCase) ||
+                item.TimeLabel.Contains(token, StringComparison.OrdinalIgnoreCase) ||
+                (item.IsPinned && "置顶".Contains(token, StringComparison.OrdinalIgnoreCase));
             if (!matched)
                 return false;
         }
@@ -959,17 +1029,44 @@ public partial class MainWindow : Window
 
     private void OnClearHistoryClick(object sender, RoutedEventArgs e)
     {
-        foreach (var item in _history)
-            item.PropertyChanged -= OnHistoryItemPropertyChanged;
-        _history.Clear();
+        var keptPinned = 0;
+        for (var i = _history.Count - 1; i >= 0; i--)
+        {
+            if (_history[i].IsPinned)
+            {
+                keptPinned++;
+                continue;
+            }
+            _history[i].PropertyChanged -= OnHistoryItemPropertyChanged;
+            _history.RemoveAt(i);
+        }
+
         _historySaveTimer.Stop();
         SaveHistoryNow();
-        ImageCacheHelper.ClearAll();
-        ShowNotice("已清空剪贴板历史与缓存图片");
+        if (keptPinned == 0)
+        {
+            ImageCacheHelper.ClearAll();
+            ShowNotice("已清空剪贴板历史与缓存图片");
+        }
+        else
+        {
+            PruneExpiredImageCache();
+            ShowNotice($"已清空未置顶记录（保留 {keptPinned} 条置顶文本）");
+        }
+    }
+
+    private void OnPinHistoryItemClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is FrameworkElement { Tag: SyncHistoryItem item })
+            TogglePinItem(item);
     }
 
     private void OnHistoryItemClick(object sender, MouseButtonEventArgs e)
     {
+        if (e.OriginalSource is DependencyObject dep && FindAncestorOrSelf<System.Windows.Controls.Button>(dep) is not null)
+            return;
+
         if (HistoryList.SelectedItem is SyncHistoryItem item)
         {
             HistoryRecopyRequested?.Invoke(item);
@@ -995,6 +1092,21 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(_currentPairingUri)) return;
         System.Windows.Clipboard.SetText(_currentPairingUri);
         ShowNotice("已复制配对链接");
+    }
+
+    private void OnQuickPopupSettingChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _loadingSettingsForm ||
+            QuickPopupShortcutPanel is null ||
+            QuickShortcutWinVBtn is null ||
+            QuickPopupHintText is null)
+            return;
+
+        var enabled = QuickPopupEnabledCheck.IsChecked == true;
+        var shortcut = ReadSelectedQuickPopupShortcut();
+        QuickPopupShortcutPanel.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+        UpdateQuickPopupHintText(shortcut);
+        QuickPopupConfigChanged?.Invoke(enabled, shortcut);
     }
 
     private void OnRelayEnabledChanged(object sender, RoutedEventArgs e)
@@ -1059,7 +1171,9 @@ public partial class MainWindow : Window
             FileDownloadDir = downloadDir,
             AutoStart = AutoStartCheck.IsChecked == true,
             SyncEnabled = _settings.SyncEnabled,
-            HistoryRetentionHours = ReadSelectedRetentionHours()
+            HistoryRetentionHours = ReadSelectedRetentionHours(),
+            QuickPopupEnabled = QuickPopupEnabledCheck.IsChecked == true,
+            QuickPopupShortcut = ReadSelectedQuickPopupShortcut()
         };
 
         SettingsSaved?.Invoke(updated);

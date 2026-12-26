@@ -46,6 +46,7 @@ object ProtocolConstants {
     const val PLATFORM_ANDROID = "android"
 
     const val MIME_TEXT_PLAIN = "text/plain;charset=utf-8"
+    const val MIME_RICH_TEXT_BUNDLE = "application/vnd.clipsync.richtext+json"
     const val MIME_IMAGE_PNG = "image/png"
     const val MIME_IMAGE_JPEG = "image/jpeg"
     const val MIME_IMAGE_WEBP = "image/webp"

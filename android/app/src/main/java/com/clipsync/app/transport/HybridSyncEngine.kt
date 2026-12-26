@@ -436,7 +436,15 @@ class HybridSyncEngine(
         val payload = if (captured.kind == ProtocolConstants.KIND_IMAGE) {
             ClipboardPayload.createImage(eventId, config.deviceId, config.deviceName, nowMs, captured.mime, captured.data)
         } else {
-            ClipboardPayload.createText(eventId, config.deviceId, config.deviceName, nowMs, captured.text ?: "")
+            ClipboardPayload.createRichText(
+                eventId = eventId,
+                senderId = config.deviceId,
+                senderName = config.deviceName,
+                ts = nowMs,
+                plainText = captured.text ?: "",
+                html = captured.html,
+                rtf = captured.rtf
+            )
         }
 
         dedup.tryMarkSeen(eventId)
@@ -447,10 +455,11 @@ class HybridSyncEngine(
             historyStore.saveImageFile(eventId, payload.mime, payload.data)
         } else null
 
+        val rich = if (payload.kind == ProtocolConstants.KIND_TEXT) payload.getRichText() else null
         val preview = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
             "[图片 ${payload.data.size / 1024} KB]"
         } else {
-            collapsePreview(payload.getTextUtf8())
+            collapsePreview(rich?.text.orEmpty())
         }
 
         historyStore.add(
@@ -462,11 +471,13 @@ class HybridSyncEngine(
                 mime = payload.mime,
                 senderName = config.deviceName,
                 previewText = preview,
-                fullText = if (payload.kind == ProtocolConstants.KIND_TEXT) payload.getTextUtf8() else null,
+                fullText = rich?.text,
                 imageFilePath = savedFile?.absolutePath,
                 byteSize = payload.data.size,
                 transportLabel = "发送中",
-                statusLabel = "发送中"
+                statusLabel = "发送中",
+                htmlContent = rich?.html,
+                rtfContent = rich?.rtf
             )
         )
 
@@ -747,10 +758,11 @@ class HybridSyncEngine(
 
             updateLatestEnvelope(envelope)
             val savedFile = clipboardController.applyRemotePayload(payload)
+            val rich = if (payload.kind == ProtocolConstants.KIND_TEXT) payload.getRichText() else null
             val preview = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
                 "[图片 ${payload.data.size / 1024} KB]"
             } else {
-                collapsePreview(payload.getTextUtf8())
+                collapsePreview(rich?.text.orEmpty())
             }
 
             historyStore.add(
@@ -762,11 +774,13 @@ class HybridSyncEngine(
                     mime = payload.mime,
                     senderName = payload.senderName,
                     previewText = preview,
-                    fullText = if (payload.kind == ProtocolConstants.KIND_TEXT) payload.getTextUtf8() else null,
+                    fullText = rich?.text,
                     imageFilePath = savedFile?.absolutePath,
                     byteSize = payload.data.size,
                     transportLabel = transportLabel,
-                    statusLabel = "已同步"
+                    statusLabel = "已同步",
+                    htmlContent = rich?.html,
+                    rtfContent = rich?.rtf
                 )
             )
         } catch (t: Throwable) {

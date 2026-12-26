@@ -392,6 +392,37 @@ public class ProtocolTests
         }
     }
 
+    [Fact]
+    public void RichTextBundleAndCfHtmlCodec_RoundTripPreservesHtmlAndRtf()
+    {
+        var keys = SyncCrypto.DeriveKeys(SyncCrypto.GenerateSyncKey());
+        const string plain = "你好 ClipSync 表格";
+        const string fragment = "<p><strong>你好</strong> <em>ClipSync</em> 表格</p>";
+        const string rtf = @"{\rtf1\ansi {\b Hello} ClipSync}";
+
+        var cfHtml = HtmlClipboardCodec.BuildCfHtml(fragment);
+        Assert.StartsWith("Version:0.9\r\nStartHTML:", cfHtml);
+        Assert.Equal(fragment, HtmlClipboardCodec.ExtractHtmlFragment(cfHtml));
+        Assert.Equal("你好 ClipSync 表格", HtmlClipboardCodec.StripHtmlToPlainText(fragment));
+
+        var payload = ClipboardPayload.CreateRichText("evt-rich-1", "win-1", "PC", 1735100008000L, plain, fragment, rtf);
+        Assert.Equal(ProtocolConstants.KindText, payload.Kind);
+        Assert.Equal(ProtocolConstants.MimeRichTextBundle, payload.Mime);
+        Assert.Equal(plain, payload.GetTextUtf8());
+
+        var envelope = SyncCrypto.EncryptPayload(keys, payload);
+        var decrypted = SyncCrypto.DecryptEnvelope(keys, envelope);
+        var rich = decrypted.GetRichText();
+        Assert.Equal(plain, rich.Text);
+        Assert.Equal(fragment, rich.Html);
+        Assert.Equal(rtf, rich.Rtf);
+
+        // Plain text without html/rtf stays MimeTextPlain
+        var plainOnly = ClipboardPayload.CreateRichText("evt-plain-1", "win-1", "PC", 1735100009000L, plain, null, null);
+        Assert.Equal(ProtocolConstants.MimeTextPlain, plainOnly.Mime);
+        Assert.Equal(plain, plainOnly.GetTextUtf8());
+    }
+
     private static string FindRepoFile(string relativePath)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

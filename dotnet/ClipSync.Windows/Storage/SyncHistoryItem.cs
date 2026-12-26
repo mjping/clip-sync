@@ -14,6 +14,8 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
     private string _statusLabel;
     private bool _isError;
     private bool _isPendingBackfill;
+    private bool _isPinned;
+    private long _pinnedAtUnixMs;
     private ImageSource? _thumbnailImage;
     private bool _thumbnailLoaded;
 
@@ -25,11 +27,21 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
     public string SenderName { get; }
     public string PreviewText { get; }
     public string? FullText { get; }
+    public string? HtmlContent { get; }
+    public string? RtfContent { get; }
     public string? ImageFilePath { get; }
     public int ByteSize { get; }
 
     public string DirectionBadge => IsIncoming ? "收" : "发";
-    public string KindBadge => Kind == ProtocolConstants.KindImage ? "图片" : "文本";
+    public bool HasHtml => !string.IsNullOrWhiteSpace(HtmlContent);
+    public bool HasRtf => !string.IsNullOrWhiteSpace(RtfContent);
+    public bool HasRichContent => HasHtml || HasRtf;
+    public bool CanPin => Kind == ProtocolConstants.KindText;
+    public string KindBadge =>
+        Kind == ProtocolConstants.KindImage ? "图片" :
+        HasRtf ? "富文本" :
+        HasHtml ? "HTML" :
+        "文本";
     public string TimeLabel =>
         LocalTime.Date == DateTime.Today ? LocalTime.ToString("HH:mm:ss") : LocalTime.ToString("MM-dd HH:mm");
     public string ImageSizeLabel => FileSaveHelper.FormatSize(ByteSize);
@@ -132,6 +144,28 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
         }
     }
 
+    public bool IsPinned
+    {
+        get => _isPinned;
+        set
+        {
+            if (_isPinned != value)
+            {
+                _isPinned = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(PinTooltip));
+            }
+        }
+    }
+
+    public long PinnedAtUnixMs
+    {
+        get => _pinnedAtUnixMs;
+        set => _pinnedAtUnixMs = value;
+    }
+
+    public string PinTooltip => _isPinned ? "取消置顶" : "置顶该文本";
+
     public string DisplayBadgeText =>
         _isPendingBackfill ? "待补发" :
         _isError ? (_statusLabel == "失败" ? "失败" : "未同步") :
@@ -151,7 +185,11 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
         int byteSize,
         string transportLabel,
         string statusLabel,
-        bool isError = false)
+        bool isError = false,
+        string? htmlContent = null,
+        string? rtfContent = null,
+        bool isPinned = false,
+        long pinnedAtUnixMs = 0)
     {
         EventId = eventId;
         LocalTime = localTime;
@@ -161,11 +199,15 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
         SenderName = senderName;
         PreviewText = previewText;
         FullText = fullText;
+        HtmlContent = string.IsNullOrWhiteSpace(htmlContent) ? null : htmlContent;
+        RtfContent = string.IsNullOrWhiteSpace(rtfContent) ? null : rtfContent;
         ImageFilePath = imageFilePath;
         ByteSize = byteSize;
         _transportLabel = transportLabel;
         _statusLabel = statusLabel;
         _isError = isError;
+        _isPinned = isPinned;
+        _pinnedAtUnixMs = pinnedAtUnixMs;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -195,7 +237,11 @@ public static class HistoryPersistenceHelper
         string TransportLabel,
         string StatusLabel,
         bool IsError,
-        bool IsPendingBackfill);
+        bool IsPendingBackfill,
+        string? HtmlContent = null,
+        string? RtfContent = null,
+        bool IsPinned = false,
+        long PinnedAtUnixMs = 0);
 
     public static List<SyncHistoryItem> Load(int retentionHours, out bool normalizedOrPruned)
     {
@@ -216,7 +262,7 @@ public static class HistoryPersistenceHelper
             foreach (var r in records)
             {
                 var localTime = DateTimeOffset.FromUnixTimeMilliseconds(r.UnixTimeMs).LocalDateTime;
-                if (retentionHours > 0 && localTime < cutoff)
+                if (!r.IsPinned && retentionHours > 0 && localTime < cutoff)
                 {
                     normalizedOrPruned = true;
                     continue;
@@ -244,15 +290,32 @@ public static class HistoryPersistenceHelper
                     r.ByteSize,
                     r.TransportLabel,
                     statusLabel,
-                    isError));
+                    isError,
+                    r.HtmlContent,
+                    r.RtfContent,
+                    r.IsPinned,
+                    r.PinnedAtUnixMs));
             }
 
+            result.Sort(CompareDisplayOrder);
             return result;
         }
         catch
         {
             return [];
         }
+    }
+
+    public static int CompareDisplayOrder(SyncHistoryItem a, SyncHistoryItem b)
+    {
+        if (a.IsPinned != b.IsPinned)
+            return a.IsPinned ? -1 : 1;
+        if (a.IsPinned)
+        {
+            var pinCmp = b.PinnedAtUnixMs.CompareTo(a.PinnedAtUnixMs);
+            if (pinCmp != 0) return pinCmp;
+        }
+        return b.LocalTime.CompareTo(a.LocalTime);
     }
 
     public static void Save(IEnumerable<SyncHistoryItem> items)
@@ -274,7 +337,11 @@ public static class HistoryPersistenceHelper
                 i.TransportLabel,
                 i.StatusLabel,
                 i.IsError,
-                i.IsPendingBackfill)).ToList();
+                i.IsPendingBackfill,
+                i.HtmlContent,
+                i.RtfContent,
+                i.IsPinned,
+                i.PinnedAtUnixMs)).ToList();
 
             var tmp = AppSettingsStore.HistoryPath + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(records, JsonOpts));

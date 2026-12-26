@@ -8,6 +8,11 @@ namespace ClipSync.Protocol.Crypto;
 
 public sealed record DerivedKeys(string GroupId, byte[] AuthKey, byte[] EncKey);
 
+public sealed record RichTextBundle(
+    string Text,
+    string? Html = null,
+    string? Rtf = null);
+
 public sealed record ClipboardPayload(
     string EventId,
     string SenderId,
@@ -19,7 +24,63 @@ public sealed record ClipboardPayload(
     byte[] Data,
     string? FileName = null)
 {
-    public string GetTextUtf8() => Encoding.UTF8.GetString(Data);
+    public bool IsRichTextBundle =>
+        string.Equals(Mime, ProtocolConstants.MimeRichTextBundle, StringComparison.OrdinalIgnoreCase);
+
+    public RichTextBundle GetRichText()
+    {
+        if (IsRichTextBundle)
+        {
+            try
+            {
+                var bundle = JsonSerializer.Deserialize<RichTextBundle>(Data, ProtocolJson.Options);
+                if (bundle is not null)
+                {
+                    return new RichTextBundle(
+                        bundle.Text ?? string.Empty,
+                        string.IsNullOrWhiteSpace(bundle.Html) ? null : bundle.Html,
+                        string.IsNullOrWhiteSpace(bundle.Rtf) ? null : bundle.Rtf);
+                }
+            }
+            catch
+            {
+                // Fallback to UTF-8 plain text if malformed.
+            }
+        }
+        return new RichTextBundle(Encoding.UTF8.GetString(Data));
+    }
+
+    public string GetTextUtf8() => IsRichTextBundle ? GetRichText().Text : Encoding.UTF8.GetString(Data);
+
+    public static (string Mime, byte[] Data, string? Html, string? Rtf) EncodeTextContent(
+        string plainText,
+        string? html = null,
+        string? rtf = null)
+    {
+        var cleanHtml = string.IsNullOrWhiteSpace(html) ? null : html;
+        var cleanRtf = string.IsNullOrWhiteSpace(rtf) ? null : rtf;
+
+        if (cleanHtml is not null || cleanRtf is not null)
+        {
+            var fullBytes = JsonSerializer.SerializeToUtf8Bytes(new RichTextBundle(plainText, cleanHtml, cleanRtf), ProtocolJson.Options);
+            if (fullBytes.Length <= ProtocolConstants.MaxTextBytes)
+                return (ProtocolConstants.MimeRichTextBundle, fullBytes, cleanHtml, cleanRtf);
+
+            // If full HTML+RTF exceeds limit, keep HTML-only before degrading to plain text
+            if (cleanHtml is not null && cleanRtf is not null)
+            {
+                var htmlOnlyBytes = JsonSerializer.SerializeToUtf8Bytes(new RichTextBundle(plainText, cleanHtml, null), ProtocolJson.Options);
+                if (htmlOnlyBytes.Length <= ProtocolConstants.MaxTextBytes)
+                    return (ProtocolConstants.MimeRichTextBundle, htmlOnlyBytes, cleanHtml, null);
+            }
+        }
+
+        var plainBytes = Encoding.UTF8.GetBytes(plainText);
+        if (plainBytes.Length > ProtocolConstants.MaxTextBytes)
+            throw new InvalidOperationException($"Text exceeds max size ({ProtocolConstants.MaxTextBytes} bytes).");
+
+        return (ProtocolConstants.MimeTextPlain, plainBytes, null, null);
+    }
 
     public static ClipboardPayload CreateText(
         string eventId,
@@ -34,6 +95,20 @@ public sealed record ClipboardPayload(
 
         var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
         return new ClipboardPayload(eventId, senderId, senderName, ts, ProtocolConstants.KindText, ProtocolConstants.MimeTextPlain, sha, bytes);
+    }
+
+    public static ClipboardPayload CreateRichText(
+        string eventId,
+        string senderId,
+        string senderName,
+        long ts,
+        string plainText,
+        string? html = null,
+        string? rtf = null)
+    {
+        var (mime, bytes, _, _) = EncodeTextContent(plainText, html, rtf);
+        var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        return new ClipboardPayload(eventId, senderId, senderName, ts, ProtocolConstants.KindText, mime, sha, bytes);
     }
 
     public static ClipboardPayload CreateImage(

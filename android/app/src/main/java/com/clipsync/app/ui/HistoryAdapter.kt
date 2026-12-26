@@ -23,7 +23,8 @@ import java.util.Date
 import java.util.Locale
 
 class HistoryAdapter(
-    private val onClick: (SyncHistoryItem) -> Unit
+    private val onClick: (SyncHistoryItem) -> Unit,
+    private val onPinClick: (SyncHistoryItem) -> Unit
 ) : ListAdapter<SyncHistoryItem, HistoryAdapter.VH>(Diff) {
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -39,6 +40,12 @@ class HistoryAdapter(
         val item = getItem(position)
         val ctx = holder.itemView.context
         holder.binding.apply {
+            tvPinned.visibility = if (item.isPinned) View.VISIBLE else View.GONE
+            root.strokeColor = ContextCompat.getColor(
+                ctx,
+                if (item.isPinned) R.color.accent_emerald else R.color.border_subtle
+            )
+
             val dirBg = ContextCompat.getColor(ctx, if (item.isIncoming) R.color.blue_soft else R.color.accent_emerald_soft)
             val dirFg = ContextCompat.getColor(ctx, if (item.isIncoming) R.color.blue_text else R.color.accent_emerald_text)
             tvDirection.text = if (item.isIncoming) "收" else "发"
@@ -46,11 +53,21 @@ class HistoryAdapter(
             tvDirection.setTextColor(dirFg)
 
             val isImage = item.kind == ProtocolConstants.KIND_IMAGE
-            val kindBg = ContextCompat.getColor(ctx, if (isImage) R.color.violet_soft else R.color.slate_soft)
-            val kindFg = ContextCompat.getColor(ctx, if (isImage) R.color.violet_text else R.color.slate_text)
-            tvKind.text = if (isImage) "图片" else "文本"
-            tvKind.backgroundTintList = ColorStateList.valueOf(kindBg)
-            tvKind.setTextColor(kindFg)
+            val (kindText, kindBgRes, kindFgRes) = when {
+                isImage -> Triple("图片", R.color.violet_soft, R.color.violet_text)
+                item.hasRtf -> Triple("富文本", R.color.blue_soft, R.color.blue_text)
+                item.hasHtml -> Triple("HTML", R.color.blue_soft, R.color.blue_text)
+                else -> Triple("文本", R.color.slate_soft, R.color.slate_text)
+            }
+            tvKind.text = kindText
+            tvKind.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(ctx, kindBgRes))
+            tvKind.setTextColor(ContextCompat.getColor(ctx, kindFgRes))
+
+            btnPin.visibility = if (item.canPin) View.VISIBLE else View.GONE
+            btnPin.imageTintList = ColorStateList.valueOf(
+                ContextCompat.getColor(ctx, if (item.isPinned) R.color.accent_emerald else R.color.text_muted)
+            )
+            btnPin.setOnClickListener { onPinClick(item) }
 
             tvSenderTime.text = "${item.senderName} · ${formatTimeLabel(item.timeMillis)}"
 

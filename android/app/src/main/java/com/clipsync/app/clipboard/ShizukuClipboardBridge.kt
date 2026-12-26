@@ -26,7 +26,7 @@ data class ShizukuStatus(
 
 class ShizukuClipboardBridge(
     private val context: Context,
-    private val onTextCaptured: (text: String, originEventId: String) -> Unit,
+    private val onTextCaptured: (text: String, html: String?, originEventId: String) -> Unit,
     private val onImageCaptured: (mime: String, bytes: ByteArray, originEventId: String) -> Unit
 ) {
     private val tag = "ShizukuBridge"
@@ -51,9 +51,10 @@ class ShizukuClipboardBridge(
     }
 
     private val eventCallback = object : IClipboardEventCallback.Stub() {
-        override fun onTextChanged(text: String?, originEventId: String?) {
-            if (!text.isNullOrEmpty()) {
-                onTextCaptured(text, originEventId ?: "")
+        override fun onTextChanged(text: String?, html: String?, originEventId: String?) {
+            val cleanHtml = html?.takeIf { it.isNotBlank() }
+            if (!text.isNullOrEmpty() || cleanHtml != null) {
+                onTextCaptured(text.orEmpty(), cleanHtml, originEventId ?: "")
             }
         }
 

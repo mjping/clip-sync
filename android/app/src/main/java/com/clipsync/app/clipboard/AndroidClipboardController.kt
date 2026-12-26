@@ -22,7 +22,9 @@ data class LocalCapturedClip(
     val mime: String,
     val data: ByteArray,
     val sha256Hex: String,
-    val text: String?
+    val text: String?,
+    val html: String? = null,
+    val rtf: String? = null
 )
 
 class AndroidClipboardController(
@@ -74,6 +76,11 @@ class AndroidClipboardController(
     fun applyRemotePayload(payload: ClipboardPayload): File? {
         loopGuard.recordRemoteApply(payload.eventId, payload.sha256Hex)
         recordHandledClipSha(payload.sha256Hex)
+        val rich = if (payload.kind == ProtocolConstants.KIND_TEXT) payload.getRichText() else null
+        if (rich != null && rich.text.isNotEmpty()) {
+            val plainSha = SyncCrypto.sha256Hex(rich.text)
+            loopGuard.recordRemoteApply(payload.eventId, plainSha)
+        }
         val savedFile = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
             historyStore.saveImageFile(payload.eventId, payload.mime, payload.data)
         } else {
@@ -85,8 +92,12 @@ class AndroidClipboardController(
                 val extras = PersistableBundle().apply {
                     putString(EXTRA_ORIGIN_EVENT_ID, payload.eventId)
                 }
-                if (payload.kind == ProtocolConstants.KIND_TEXT) {
-                    val clip = ClipData.newPlainText("ClipSync", payload.getTextUtf8())
+                if (payload.kind == ProtocolConstants.KIND_TEXT && rich != null) {
+                    val clip = if (!rich.html.isNullOrBlank()) {
+                        ClipData.newHtmlText("ClipSync", rich.text, rich.html)
+                    } else {
+                        ClipData.newPlainText("ClipSync", rich.text)
+                    }
                     clip.description.extras = extras
                     clipboardManager.setPrimaryClip(clip)
                 } else if (savedFile != null) {
@@ -100,16 +111,29 @@ class AndroidClipboardController(
         return savedFile
     }
 
-    fun copyFromHistoryLocally(kind: String, mime: String, text: String?, imageFilePath: String?) {
+    fun copyFromHistoryLocally(
+        kind: String,
+        mime: String,
+        text: String?,
+        html: String?,
+        imageFilePath: String?
+    ) {
         val fakeId = "re-${EventIdGenerator.next()}"
         mainHandler.post {
             runCatching {
                 val extras = PersistableBundle().apply { putString(EXTRA_ORIGIN_EVENT_ID, fakeId) }
                 if (kind == ProtocolConstants.KIND_TEXT && text != null) {
-                    val sha = SyncCrypto.sha256Hex(text)
-                    loopGuard.recordRemoteApply(fakeId, sha)
-                    recordHandledClipSha(sha)
-                    val clip = ClipData.newPlainText("ClipSync", text)
+                    val encoded = ClipboardPayload.encodeTextContent(text, html, null)
+                    val encodedSha = SyncCrypto.sha256Hex(encoded.data)
+                    val plainSha = SyncCrypto.sha256Hex(text)
+                    loopGuard.recordRemoteApply(fakeId, encodedSha)
+                    loopGuard.recordRemoteApply(fakeId, plainSha)
+                    recordHandledClipSha(encodedSha)
+                    val clip = if (!html.isNullOrBlank()) {
+                        ClipData.newHtmlText("ClipSync", text, html)
+                    } else {
+                        ClipData.newPlainText("ClipSync", text)
+                    }
                     clip.description.extras = extras
                     clipboardManager.setPrimaryClip(clip)
                 } else if (kind == ProtocolConstants.KIND_IMAGE && !imageFilePath.isNullOrBlank()) {
@@ -157,16 +181,27 @@ class AndroidClipboardController(
             }
         }
 
-        val text = item.text?.toString() ?: item.coerceToText(context)?.toString() ?: return null
-        if (text.isEmpty()) return null
-        val bytes = text.toByteArray(Charsets.UTF_8)
-        if (bytes.size > ProtocolConstants.MAX_TEXT_BYTES) return null
-        val sha = SyncCrypto.sha256Hex(bytes)
+        val html = item.htmlText?.takeIf { it.isNotBlank() }
+        val text = item.text?.toString() ?: item.coerceToText(context)?.toString() ?: ""
+        if (text.isEmpty() && html == null) return null
+        val plainBytes = text.toByteArray(Charsets.UTF_8)
+        if (plainBytes.size > ProtocolConstants.MAX_TEXT_BYTES) return null
+
+        val encoded = ClipboardPayload.encodeTextContent(text, html, null)
+        val sha = SyncCrypto.sha256Hex(encoded.data)
         if (shouldSkipForegroundClip(originId, sha, lastSha) || loopGuard.shouldSuppress(originId, sha)) {
             return null
         }
 
-        return LocalCapturedClip(ProtocolConstants.KIND_TEXT, ProtocolConstants.MIME_TEXT_PLAIN, bytes, sha, text)
+        return LocalCapturedClip(
+            kind = ProtocolConstants.KIND_TEXT,
+            mime = encoded.mime,
+            data = encoded.data,
+            sha256Hex = sha,
+            text = text,
+            html = encoded.html,
+            rtf = encoded.rtf
+        )
     }
 
     fun readImageUri(uri: android.net.Uri): LocalCapturedClip? {

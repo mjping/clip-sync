@@ -275,7 +275,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var eventId = EventIdGenerator.Next();
         var payload = captured.Kind == ProtocolConstants.KindImage
             ? ClipboardPayload.CreateImage(eventId, _settings.DeviceId, _settings.DeviceName, nowMs, captured.Mime, captured.Data)
-            : ClipboardPayload.CreateText(eventId, _settings.DeviceId, _settings.DeviceName, nowMs, captured.TextPreview ?? string.Empty);
+            : ClipboardPayload.CreateRichText(eventId, _settings.DeviceId, _settings.DeviceName, nowMs, captured.TextPreview ?? string.Empty, captured.HtmlContent, captured.RtfContent);
 
         _dedup.TryMarkSeen(eventId);
         var envelope = SyncCrypto.EncryptPayload(_keys, payload);
@@ -285,9 +285,10 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         if (payload.Kind == ProtocolConstants.KindImage)
             cachedImgPath = ImageCacheHelper.SaveImage(eventId, payload.Mime, payload.Data);
 
+        var rich = payload.Kind == ProtocolConstants.KindText ? payload.GetRichText() : null;
         var preview = payload.Kind == ProtocolConstants.KindImage
             ? $"[图片 {payload.Data.Length / 1024.0:F0} KB]"
-            : CollapsePreview(payload.GetTextUtf8());
+            : CollapsePreview(rich?.Text ?? string.Empty);
 
         var historyItem = new SyncHistoryItem(
             eventId,
@@ -297,11 +298,14 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             payload.Mime,
             _settings.DeviceName,
             preview,
-            payload.Kind == ProtocolConstants.KindText ? payload.GetTextUtf8() : null,
+            rich?.Text,
             cachedImgPath,
             payload.Data.Length,
             "发送中",
-            "发送中");
+            "发送中",
+            isError: false,
+            htmlContent: rich?.Html,
+            rtfContent: rich?.Rtf);
         HistoryAdded?.Invoke(historyItem);
 
         // 1~3. Deliver over LAN with fast Relay failover
@@ -480,9 +484,10 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             if (payload.Kind == ProtocolConstants.KindImage)
                 cachedImgPath = ImageCacheHelper.SaveImage(payload.EventId, payload.Mime, payload.Data);
 
+            var rich = payload.Kind == ProtocolConstants.KindText ? payload.GetRichText() : null;
             var preview = payload.Kind == ProtocolConstants.KindImage
                 ? $"[图片 {payload.Data.Length / 1024.0:F0} KB]"
-                : CollapsePreview(payload.GetTextUtf8());
+                : CollapsePreview(rich?.Text ?? string.Empty);
 
             HistoryAdded?.Invoke(new SyncHistoryItem(
                 payload.EventId,
@@ -492,11 +497,14 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 payload.Mime,
                 payload.SenderName,
                 preview,
-                payload.Kind == ProtocolConstants.KindText ? payload.GetTextUtf8() : null,
+                rich?.Text,
                 cachedImgPath,
                 payload.Data.Length,
                 transportLabel,
-                "已同步"));
+                "已同步",
+                isError: false,
+                htmlContent: rich?.Html,
+                rtfContent: rich?.Rtf));
 
             RemoteClipboardArrived?.Invoke(payload, transportLabel);
         }

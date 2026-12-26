@@ -17,7 +17,9 @@ public sealed record LocalClipboardCaptured(
     string Mime,
     byte[] Data,
     string Sha256Hex,
-    string? TextPreview);
+    string? TextPreview,
+    string? HtmlContent = null,
+    string? RtfContent = null);
 
 public sealed class Win32ClipboardMonitor : IDisposable
 {
@@ -67,6 +69,12 @@ public sealed class Win32ClipboardMonitor : IDisposable
         return _dispatcher.InvokeAsync(() =>
         {
             _loopGuard.RecordRemoteApply(payload.EventId, payload.Sha256Hex);
+            if (payload.Kind == ProtocolConstants.KindText)
+            {
+                var plain = payload.GetTextUtf8();
+                if (!string.IsNullOrEmpty(plain))
+                    _loopGuard.RecordRemoteApply(payload.EventId, SyncCrypto.Sha256Hex(plain));
+            }
 
             for (var attempt = 0; attempt < 6; attempt++)
             {
@@ -77,8 +85,12 @@ public sealed class Win32ClipboardMonitor : IDisposable
 
                     if (payload.Kind == ProtocolConstants.KindText)
                     {
-                        var text = payload.GetTextUtf8();
-                        dataObj.SetText(text, System.Windows.TextDataFormat.UnicodeText);
+                        var rich = payload.GetRichText();
+                        dataObj.SetText(rich.Text, System.Windows.TextDataFormat.UnicodeText);
+                        if (!string.IsNullOrWhiteSpace(rich.Html))
+                            dataObj.SetText(HtmlClipboardCodec.BuildCfHtml(rich.Html), System.Windows.TextDataFormat.Html);
+                        if (!string.IsNullOrWhiteSpace(rich.Rtf))
+                            dataObj.SetText(rich.Rtf, System.Windows.TextDataFormat.Rtf);
                     }
                     else if (payload.Kind == ProtocolConstants.KindImage)
                     {
@@ -105,32 +117,67 @@ public sealed class Win32ClipboardMonitor : IDisposable
         }).Task;
     }
 
-    public Task CopyLocalHistoryAsync(string kind, string mime, string? text, string? imagePath)
+    public Task<bool> CopyLocalHistoryAsync(
+        string kind,
+        string mime,
+        string? text,
+        string? html,
+        string? rtf,
+        string? imagePath)
     {
         return _dispatcher.InvokeAsync(() =>
         {
             var fakeId = "re-" + EventIdGenerator.Next();
-            if (kind == ProtocolConstants.KindText && text is not null)
+            for (var attempt = 0; attempt < 6; attempt++)
             {
-                var sha = SyncCrypto.Sha256Hex(text);
-                _loopGuard.RecordRemoteApply(fakeId, sha);
-                var dataObj = new System.Windows.DataObject();
-                dataObj.SetData(OriginEventFormatName, fakeId);
-                dataObj.SetText(text, System.Windows.TextDataFormat.UnicodeText);
-                System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
+                try
+                {
+                    if (kind == ProtocolConstants.KindText && text is not null)
+                    {
+                        var encoded = ClipboardPayload.EncodeTextContent(text, html, rtf);
+                        _loopGuard.RecordRemoteApply(fakeId, SyncCrypto.Sha256Hex(encoded.Data));
+                        _loopGuard.RecordRemoteApply(fakeId, SyncCrypto.Sha256Hex(text));
+
+                        var dataObj = new System.Windows.DataObject();
+                        dataObj.SetData(OriginEventFormatName, fakeId);
+                        dataObj.SetText(text, System.Windows.TextDataFormat.UnicodeText);
+                        if (!string.IsNullOrWhiteSpace(html))
+                            dataObj.SetText(HtmlClipboardCodec.BuildCfHtml(html), System.Windows.TextDataFormat.Html);
+                        if (!string.IsNullOrWhiteSpace(rtf))
+                            dataObj.SetText(rtf, System.Windows.TextDataFormat.Rtf);
+                        System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
+                        return true;
+                    }
+
+                    if (kind == ProtocolConstants.KindImage && !string.IsNullOrEmpty(imagePath) && File.Exists(imagePath))
+                    {
+                        var bytes = File.ReadAllBytes(imagePath);
+                        var sha = SyncCrypto.Sha256Hex(bytes);
+                        _loopGuard.RecordRemoteApply(fakeId, sha);
+                        var bmp = DecodeBitmap(bytes);
+                        var dataObj = new System.Windows.DataObject();
+                        dataObj.SetData(OriginEventFormatName, fakeId);
+                        dataObj.SetImage(bmp);
+                        dataObj.SetData("PNG", new MemoryStream(mime == ProtocolConstants.MimeImagePng ? bytes : EncodePng(bmp), writable: false));
+                        System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
+                        return true;
+                    }
+
+                    return false;
+                }
+                catch (COMException) when (attempt < 5)
+                {
+                    Thread.Sleep(35 * (attempt + 1));
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("Clipboard", $"Failed to copy local history item: {ex.Message}", ex);
+                    return false;
+                }
             }
-            else if (kind == ProtocolConstants.KindImage && !string.IsNullOrEmpty(imagePath) && File.Exists(imagePath))
-            {
-                var bytes = File.ReadAllBytes(imagePath);
-                var sha = SyncCrypto.Sha256Hex(bytes);
-                _loopGuard.RecordRemoteApply(fakeId, sha);
-                var bmp = DecodeBitmap(bytes);
-                var dataObj = new System.Windows.DataObject();
-                dataObj.SetData(OriginEventFormatName, fakeId);
-                dataObj.SetImage(bmp);
-                dataObj.SetData("PNG", new MemoryStream(mime == ProtocolConstants.MimeImagePng ? bytes : EncodePng(bmp), writable: false));
-                System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
-            }
+
+            ClipboardWarning?.Invoke("写入 Windows 剪贴板失败（剪贴板被其他程序占用）");
+            return false;
         }).Task;
     }
 
@@ -163,30 +210,73 @@ public sealed class Win32ClipboardMonitor : IDisposable
                         return;
                 }
 
-                // Prefer text when text is present (avoids Excel cells duplicating as images)
-                if (System.Windows.Clipboard.ContainsText())
+                // Prefer text / HTML / RTF when present (avoids Excel cells duplicating as images)
+                var hasText = System.Windows.Clipboard.ContainsText(System.Windows.TextDataFormat.UnicodeText) ||
+                              System.Windows.Clipboard.ContainsText();
+                var hasHtml = System.Windows.Clipboard.ContainsText(System.Windows.TextDataFormat.Html);
+                var hasRtf = System.Windows.Clipboard.ContainsText(System.Windows.TextDataFormat.Rtf);
+
+                if (hasText || hasHtml || hasRtf)
                 {
-                    var text = System.Windows.Clipboard.GetText(System.Windows.TextDataFormat.UnicodeText);
-                    if (string.IsNullOrEmpty(text))
+                    var text = hasText
+                        ? System.Windows.Clipboard.GetText(System.Windows.TextDataFormat.UnicodeText)
+                        : string.Empty;
+
+                    string? html = null;
+                    if (hasHtml)
+                    {
+                        try
+                        {
+                            var rawHtml = System.Windows.Clipboard.GetText(System.Windows.TextDataFormat.Html);
+                            html = HtmlClipboardCodec.ExtractHtmlFragment(rawHtml);
+                        }
+                        catch
+                        {
+                            // Ignore malformed HTML format on clipboard.
+                        }
+                    }
+
+                    string? rtf = null;
+                    if (hasRtf)
+                    {
+                        try
+                        {
+                            var rawRtf = System.Windows.Clipboard.GetText(System.Windows.TextDataFormat.Rtf);
+                            if (!string.IsNullOrWhiteSpace(rawRtf))
+                                rtf = rawRtf;
+                        }
+                        catch
+                        {
+                            // Ignore malformed RTF format on clipboard.
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(text) && !string.IsNullOrEmpty(html))
+                        text = HtmlClipboardCodec.StripHtmlToPlainText(html);
+
+                    if (string.IsNullOrEmpty(text) && string.IsNullOrEmpty(html) && string.IsNullOrEmpty(rtf))
                         return;
 
-                    var utf8 = Encoding.UTF8.GetBytes(text);
-                    if (utf8.Length > ProtocolConstants.MaxTextBytes)
+                    var plainBytes = Encoding.UTF8.GetBytes(text);
+                    if (plainBytes.Length > ProtocolConstants.MaxTextBytes)
                     {
                         ClipboardWarning?.Invoke($"文本大小超过 {ProtocolConstants.MaxTextBytes / 1024 / 1024}MB 上限，已跳过同步");
                         return;
                     }
 
-                    var sha = SyncCrypto.Sha256Hex(utf8);
+                    var (textMime, payloadBytes, finalHtml, finalRtf) = ClipboardPayload.EncodeTextContent(text, html, rtf);
+                    var sha = SyncCrypto.Sha256Hex(payloadBytes);
                     if (_loopGuard.ShouldSuppress(null, sha))
                         return;
 
                     ClipboardCaptured?.Invoke(new LocalClipboardCaptured(
                         ProtocolConstants.KindText,
-                        ProtocolConstants.MimeTextPlain,
-                        utf8,
+                        textMime,
+                        payloadBytes,
                         sha,
-                        text));
+                        text,
+                        finalHtml,
+                        finalRtf));
                     return;
                 }
 

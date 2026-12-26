@@ -47,6 +47,7 @@ public static class ProtocolConstants
     public const string PlatformAndroid = "android";
 
     public const string MimeTextPlain = "text/plain;charset=utf-8";
+    public const string MimeRichTextBundle = "application/vnd.clipsync.richtext+json";
     public const string MimeImagePng = "image/png";
     public const string MimeImageJpeg = "image/jpeg";
     public const string MimeImageWebp = "image/webp";

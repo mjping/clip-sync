@@ -10,6 +10,8 @@ namespace ClipSync.Windows.Storage;
 public sealed class AppSettings
 {
     public const int DefaultHistoryRetentionHours = 168; // 7 days; 0 = forever
+    public const string QuickPopupShortcutAltV = "alt+v";
+    public const string QuickPopupShortcutWinV = "win+v";
 
     public string DeviceId { get; set; } = string.Empty;
     public string DeviceName { get; set; } = string.Empty;
@@ -23,12 +25,22 @@ public sealed class AppSettings
     public bool AutoStart { get; set; }
     public bool SyncEnabled { get; set; } = true;
     public int HistoryRetentionHours { get; set; } = DefaultHistoryRetentionHours;
+    public bool QuickPopupEnabled { get; set; }
+    public string QuickPopupShortcut { get; set; } = QuickPopupShortcutAltV;
 
     [JsonIgnore]
     public string EffectiveRelayUrl => RelayEnabled ? RelayUrl.Trim() : string.Empty;
 
     [JsonIgnore]
     public string EffectiveRelayToken => RelayEnabled ? RelayToken.Trim() : string.Empty;
+
+    public static string NormalizeQuickPopupShortcut(string? shortcut) =>
+        string.Equals(shortcut?.Trim(), QuickPopupShortcutWinV, StringComparison.OrdinalIgnoreCase)
+            ? QuickPopupShortcutWinV
+            : QuickPopupShortcutAltV;
+
+    public static string FormatQuickPopupShortcutLabel(string? shortcut) =>
+        NormalizeQuickPopupShortcut(shortcut) == QuickPopupShortcutWinV ? "Win + V" : "Alt + V";
 
     public static int NormalizeRetentionHours(int hours) =>
         hours < 0 ? DefaultHistoryRetentionHours : hours;
@@ -133,6 +145,13 @@ public static class AppSettingsStore
         if (settings.HistoryRetentionHours < 0)
         {
             settings.HistoryRetentionHours = AppSettings.DefaultHistoryRetentionHours;
+            changed = true;
+        }
+
+        var normalizedShortcut = AppSettings.NormalizeQuickPopupShortcut(settings.QuickPopupShortcut);
+        if (!string.Equals(settings.QuickPopupShortcut, normalizedShortcut, StringComparison.Ordinal))
+        {
+            settings.QuickPopupShortcut = normalizedShortcut;
             changed = true;
         }
 

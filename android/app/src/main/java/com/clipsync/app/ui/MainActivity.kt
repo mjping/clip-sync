@@ -225,10 +225,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupLists() {
-        historyAdapter = HistoryAdapter { item ->
-            app.clipboardController.copyFromHistoryLocally(item.kind, item.mime, item.fullText, item.imageFilePath)
-            Toast.makeText(this, "已重新复制到本机剪贴板", Toast.LENGTH_SHORT).show()
-        }
+        historyAdapter = HistoryAdapter(
+            onClick = { item ->
+                app.clipboardController.copyFromHistoryLocally(
+                    item.kind,
+                    item.mime,
+                    item.fullText,
+                    item.htmlContent,
+                    item.imageFilePath
+                )
+                Toast.makeText(this, "已重新复制到本机剪贴板", Toast.LENGTH_SHORT).show()
+            },
+            onPinClick = { item ->
+                val pinned = app.historyStore.togglePin(item.eventId)
+                Toast.makeText(this, if (pinned) "已置顶（不受过期与清空影响）" else "已取消置顶", Toast.LENGTH_SHORT).show()
+            }
+        )
         binding.rvHistory.layoutManager = LinearLayoutManager(this)
         binding.rvHistory.adapter = historyAdapter
 
@@ -290,7 +302,10 @@ class MainActivity : AppCompatActivity() {
         binding.btnPairingShizuku.setOnClickListener(shizukuClick)
 
         binding.btnClearHistory.setOnClickListener {
-            app.historyStore.clear()
+            val keptPinned = app.historyStore.clear()
+            if (keptPinned > 0) {
+                Toast.makeText(this, "已清空未置顶记录（保留 $keptPinned 条置顶）", Toast.LENGTH_SHORT).show()
+            }
         }
 
         binding.etHistorySearch.doAfterTextChanged { editable ->
@@ -543,7 +558,12 @@ class MainActivity : AppCompatActivity() {
                     if (!kindMatch) return@filter false
                     if (tokens.isEmpty()) return@filter true
 
-                    val kindLabel = if (item.kind == ProtocolConstants.KIND_IMAGE) "图片" else "文本"
+                    val kindLabel = when {
+                        item.kind == ProtocolConstants.KIND_IMAGE -> "图片"
+                        item.hasRtf -> "富文本"
+                        item.hasHtml -> "HTML"
+                        else -> "文本"
+                    }
                     val dirLabel = if (item.isIncoming) "收" else "发"
                     tokens.all { tok ->
                         (item.fullText?.contains(tok, ignoreCase = true) == true) ||
@@ -551,7 +571,8 @@ class MainActivity : AppCompatActivity() {
                             item.senderName.contains(tok, ignoreCase = true) ||
                             item.transportLabel.contains(tok, ignoreCase = true) ||
                             kindLabel.contains(tok, ignoreCase = true) ||
-                            dirLabel.contains(tok, ignoreCase = true)
+                            dirLabel.contains(tok, ignoreCase = true) ||
+                            (item.isPinned && "置顶".contains(tok, ignoreCase = true))
                     }
                 }
                 Triple(

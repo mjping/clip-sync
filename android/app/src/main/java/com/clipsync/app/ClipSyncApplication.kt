@@ -5,6 +5,7 @@ import android.os.Build
 import com.clipsync.app.clipboard.AndroidClipboardController
 import com.clipsync.app.clipboard.LocalCapturedClip
 import com.clipsync.app.clipboard.ShizukuClipboardBridge
+import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppConfigStore
 import com.clipsync.app.data.AppLogger
@@ -47,13 +48,22 @@ class ClipSyncApplication : Application() {
 
         shizukuBridge = ShizukuClipboardBridge(
             context = this,
-            onTextCaptured = { text, originEventId ->
-                val bytes = text.toByteArray(Charsets.UTF_8)
-                if (bytes.size > ProtocolConstants.MAX_TEXT_BYTES) return@ShizukuClipboardBridge
-                val sha = SyncCrypto.sha256Hex(bytes)
+            onTextCaptured = { text, html, originEventId ->
+                val plainBytes = text.toByteArray(Charsets.UTF_8)
+                if (plainBytes.size > ProtocolConstants.MAX_TEXT_BYTES) return@ShizukuClipboardBridge
+                val encoded = ClipboardPayload.encodeTextContent(text, html, null)
+                val sha = SyncCrypto.sha256Hex(encoded.data)
                 if (originEventId.isNotBlank() || loopGuard.shouldSuppress(originEventId, sha)) return@ShizukuClipboardBridge
                 syncEngine.publishLocalCapture(
-                    LocalCapturedClip(ProtocolConstants.KIND_TEXT, ProtocolConstants.MIME_TEXT_PLAIN, bytes, sha, text)
+                    LocalCapturedClip(
+                        kind = ProtocolConstants.KIND_TEXT,
+                        mime = encoded.mime,
+                        data = encoded.data,
+                        sha256Hex = sha,
+                        text = text,
+                        html = encoded.html,
+                        rtf = encoded.rtf
+                    )
                 )
             },
             onImageCaptured = { mime, bytes, originEventId ->

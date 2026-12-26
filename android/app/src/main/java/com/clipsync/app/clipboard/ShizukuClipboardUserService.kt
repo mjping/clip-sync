@@ -143,19 +143,20 @@ class ShizukuClipboardUserService(private val context: Context) : IClipboardMoni
                 }
             }
 
-            // 2. Plain text (do NOT skip EXTRA_IS_SENSITIVE per user requirement)
+            // 2. Plain text / HTML rich text (do NOT skip EXTRA_IS_SENSITIVE per user requirement)
+            val html = item.htmlText?.takeIf { it.isNotBlank() }
             val text = item.text?.toString()
                 ?: item.coerceToText(context)?.toString()
                 ?: return
-            if (text.isEmpty()) return
+            if (text.isEmpty() && html == null) return
 
-            val sig = "txt|${text.hashCode()}|${text.length}"
+            val sig = "txt|${text.hashCode()}|${text.length}|${html?.hashCode() ?: 0}"
             val now = System.currentTimeMillis()
             if (!force && sig == lastDispatchedSignature && now - lastDispatchedAtMs < 800L) return
             lastDispatchedSignature = sig
             lastDispatchedAtMs = now
 
-            cb.onTextChanged(text, originEventId)
+            cb.onTextChanged(text, html ?: "", originEventId)
         } catch (t: Throwable) {
             Log.w(tag, "readAndEmitClip failed", t)
         }

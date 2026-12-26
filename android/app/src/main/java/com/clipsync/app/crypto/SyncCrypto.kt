@@ -32,6 +32,20 @@ data class DerivedKeys(
     val encKey: ByteArray
 )
 
+@Serializable
+data class RichTextBundle(
+    val text: String = "",
+    val html: String? = null,
+    val rtf: String? = null
+)
+
+data class EncodedTextContent(
+    val mime: String,
+    val data: ByteArray,
+    val html: String?,
+    val rtf: String?
+)
+
 data class ClipboardPayload(
     val eventId: String,
     val senderId: String,
@@ -43,9 +57,59 @@ data class ClipboardPayload(
     val data: ByteArray,
     val fileName: String? = null
 ) {
-    fun getTextUtf8(): String = String(data, StandardCharsets.UTF_8)
+    val isRichTextBundle: Boolean
+        get() = mime.equals(ProtocolConstants.MIME_RICH_TEXT_BUNDLE, ignoreCase = true)
+
+    fun getRichText(): RichTextBundle {
+        if (isRichTextBundle) {
+            val parsed = runCatching {
+                ProtocolJson.decode<RichTextBundle>(String(data, StandardCharsets.UTF_8))
+            }.getOrNull()
+            if (parsed != null) {
+                return RichTextBundle(
+                    text = parsed.text,
+                    html = parsed.html?.takeIf { it.isNotBlank() },
+                    rtf = parsed.rtf?.takeIf { it.isNotBlank() }
+                )
+            }
+        }
+        return RichTextBundle(text = String(data, StandardCharsets.UTF_8))
+    }
+
+    fun getTextUtf8(): String =
+        if (isRichTextBundle) getRichText().text else String(data, StandardCharsets.UTF_8)
 
     companion object {
+        fun encodeTextContent(
+            plainText: String,
+            html: String? = null,
+            rtf: String? = null
+        ): EncodedTextContent {
+            val cleanHtml = html?.takeIf { it.isNotBlank() }
+            val cleanRtf = rtf?.takeIf { it.isNotBlank() }
+
+            if (cleanHtml != null || cleanRtf != null) {
+                val fullBytes = ProtocolJson.encode(RichTextBundle(plainText, cleanHtml, cleanRtf))
+                    .toByteArray(StandardCharsets.UTF_8)
+                if (fullBytes.size <= ProtocolConstants.MAX_TEXT_BYTES) {
+                    return EncodedTextContent(ProtocolConstants.MIME_RICH_TEXT_BUNDLE, fullBytes, cleanHtml, cleanRtf)
+                }
+                if (cleanHtml != null && cleanRtf != null) {
+                    val htmlOnlyBytes = ProtocolJson.encode(RichTextBundle(plainText, cleanHtml, null))
+                        .toByteArray(StandardCharsets.UTF_8)
+                    if (htmlOnlyBytes.size <= ProtocolConstants.MAX_TEXT_BYTES) {
+                        return EncodedTextContent(ProtocolConstants.MIME_RICH_TEXT_BUNDLE, htmlOnlyBytes, cleanHtml, null)
+                    }
+                }
+            }
+
+            val plainBytes = plainText.toByteArray(StandardCharsets.UTF_8)
+            require(plainBytes.size <= ProtocolConstants.MAX_TEXT_BYTES) {
+                "Text exceeds max size (${ProtocolConstants.MAX_TEXT_BYTES} bytes)."
+            }
+            return EncodedTextContent(ProtocolConstants.MIME_TEXT_PLAIN, plainBytes, null, null)
+        }
+
         fun createText(
             eventId: String,
             senderId: String,
@@ -66,6 +130,28 @@ data class ClipboardPayload(
                 mime = ProtocolConstants.MIME_TEXT_PLAIN,
                 sha256Hex = SyncCrypto.sha256Hex(bytes),
                 data = bytes
+            )
+        }
+
+        fun createRichText(
+            eventId: String,
+            senderId: String,
+            senderName: String,
+            ts: Long,
+            plainText: String,
+            html: String? = null,
+            rtf: String? = null
+        ): ClipboardPayload {
+            val encoded = encodeTextContent(plainText, html, rtf)
+            return ClipboardPayload(
+                eventId = eventId,
+                senderId = senderId,
+                senderName = senderName,
+                ts = ts,
+                kind = ProtocolConstants.KIND_TEXT,
+                mime = encoded.mime,
+                sha256Hex = SyncCrypto.sha256Hex(encoded.data),
+                data = encoded.data
             )
         }
 

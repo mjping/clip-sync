@@ -16,6 +16,8 @@ public partial class App : System.Windows.Application
     private Win32ClipboardMonitor? _clipboardMonitor;
     private HybridSyncEngine? _syncEngine;
     private MainWindow? _mainWindow;
+    private QuickClipboardWindow? _quickPopup;
+    private GlobalShortcutHost? _shortcutHost;
     private TrayIconHost? _trayIcon;
     private CancellationTokenSource? _outboundPairCts;
 
@@ -55,6 +57,7 @@ public partial class App : System.Windows.Application
         _mainWindow.ReconnectClicked += () => _syncEngine?.TriggerReconnectNow();
         _mainWindow.TogglePauseClicked += TogglePause;
         _mainWindow.SettingsSaved += OnSettingsSaved;
+        _mainWindow.QuickPopupConfigChanged += OnQuickPopupConfigChanged;
         _mainWindow.HistoryRecopyRequested += OnHistoryRecopyRequested;
         _mainWindow.FilesSendRequested += paths => _ = SendFilesAsync(paths);
         _mainWindow.FileCancelRequested += transferId => _syncEngine?.CancelFileTransfer(transferId);
@@ -62,6 +65,20 @@ public partial class App : System.Windows.Application
         _mainWindow.ConnectLanDeviceRequested += device => _ = ConnectOrPairLanDeviceAsync(device);
         _mainWindow.DisconnectLanDeviceRequested += deviceId => _ = DisconnectLanDeviceAsync(deviceId);
         _mainWindow.CancelOutboundPairRequested += () => _outboundPairCts?.Cancel();
+
+        _quickPopup = new QuickClipboardWindow(_mainWindow.HistoryItems);
+        _quickPopup.PasteRequested += (item, targetHwnd) => _ = PasteFromQuickPopupAsync(item, targetHwnd);
+        _quickPopup.TogglePinRequested += item => _mainWindow.TogglePinItem(item);
+
+        _shortcutHost = new GlobalShortcutHost(Dispatcher);
+        _shortcutHost.Triggered += () =>
+        {
+            var label = AppSettings.FormatQuickPopupShortcutLabel(_settings.QuickPopupShortcut);
+            _quickPopup?.ToggleOrShow(label);
+        };
+        var shortcutErr = _shortcutHost.ApplyConfiguration(_settings.QuickPopupEnabled, _settings.QuickPopupShortcut);
+        if (shortcutErr is not null)
+            _mainWindow.ShowNotice(shortcutErr);
 
         _trayIcon = new TrayIconHost(_settings.AutoStart);
         _trayIcon.OpenRequested += ShowMainWindow;
@@ -212,7 +229,9 @@ public partial class App : System.Windows.Application
                 FileDownloadDir = _settings.FileDownloadDir,
                 AutoStart = _settings.AutoStart,
                 SyncEnabled = _settings.SyncEnabled,
-                HistoryRetentionHours = _settings.HistoryRetentionHours
+                HistoryRetentionHours = _settings.HistoryRetentionHours,
+                QuickPopupEnabled = _settings.QuickPopupEnabled,
+                QuickPopupShortcut = _settings.QuickPopupShortcut
             };
 
             _settings = updated;
@@ -248,13 +267,58 @@ public partial class App : System.Windows.Application
         _mainWindow?.ShowNotice("已断开该局域网设备连接");
     }
 
+    private void OnQuickPopupConfigChanged(bool enabled, string shortcut)
+    {
+        var normalized = AppSettings.NormalizeQuickPopupShortcut(shortcut);
+        _settings.QuickPopupEnabled = enabled;
+        _settings.QuickPopupShortcut = normalized;
+        AppSettingsStore.Save(_settings);
+
+        var err = _shortcutHost?.ApplyConfiguration(enabled, normalized);
+        if (err is not null)
+        {
+            _mainWindow?.ShowNotice(err);
+            return;
+        }
+
+        if (!enabled)
+        {
+            _quickPopup?.Hide();
+            _mainWindow?.ShowNotice("已关闭快捷剪贴板浮窗，热键/钩子已卸载（系统原生 Win + V 已恢复）");
+        }
+        else
+        {
+            var label = AppSettings.FormatQuickPopupShortcutLabel(normalized);
+            _mainWindow?.ShowNotice($"快捷剪贴板浮窗已启用，按 {label} 即可随时呼出");
+        }
+    }
+
+    private async Task PasteFromQuickPopupAsync(SyncHistoryItem item, IntPtr targetHwnd)
+    {
+        if (_clipboardMonitor is null) return;
+        var ok = await _clipboardMonitor.CopyLocalHistoryAsync(
+            item.Kind,
+            item.Mime,
+            item.FullText,
+            item.HtmlContent,
+            item.RtfContent,
+            item.ImageFilePath).ConfigureAwait(false);
+        if (!ok) return;
+
+        await GlobalShortcutHost.PasteIntoWindowAsync(targetHwnd).ConfigureAwait(false);
+    }
+
     private async void OnSettingsSaved(AppSettings updated)
     {
-        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}");
+        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, quickPopup={updated.QuickPopupEnabled}({updated.QuickPopupShortcut})");
         _settings = updated;
         AutoStartHelper.SetEnabled(_settings.AutoStart);
         AppSettingsStore.Save(_settings);
         _mainWindow?.LoadSettingsIntoForm(_settings);
+
+        var shortcutErr = _shortcutHost?.ApplyConfiguration(_settings.QuickPopupEnabled, _settings.QuickPopupShortcut);
+        if (shortcutErr is not null)
+            _mainWindow?.ShowNotice(shortcutErr);
 
         if (_syncEngine is not null)
         {
@@ -287,7 +351,13 @@ public partial class App : System.Windows.Application
     private async void OnHistoryRecopyRequested(SyncHistoryItem item)
     {
         if (_clipboardMonitor is null) return;
-        await _clipboardMonitor.CopyLocalHistoryAsync(item.Kind, item.Mime, item.FullText, item.ImageFilePath).ConfigureAwait(true);
+        await _clipboardMonitor.CopyLocalHistoryAsync(
+            item.Kind,
+            item.Mime,
+            item.FullText,
+            item.HtmlContent,
+            item.RtfContent,
+            item.ImageFilePath).ConfigureAwait(true);
         _mainWindow?.ShowNotice("已重新复制到本机剪贴板（不重复广播）");
     }
 
@@ -302,6 +372,8 @@ public partial class App : System.Windows.Application
 
     private async Task ShutdownCleanlyAsync()
     {
+        _shortcutHost?.Dispose();
+        _quickPopup?.ForceCloseForShutdown();
         _clipboardMonitor?.Dispose();
         if (_syncEngine is not null)
             await _syncEngine.DisposeAsync().ConfigureAwait(true);

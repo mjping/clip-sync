@@ -434,6 +434,12 @@
                                             </Grid.ColumnDefinitions>
 
                                             <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                <Border x:Name="PinnedPill" CornerRadius="6" Padding="6,2" Margin="0,0,6,0" Background="#E6F8F3" Visibility="Collapsed">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="&#xE718;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" Foreground="#047857" VerticalAlignment="Center" Margin="0,0,3,0"/>
+                                                        <TextBlock Text="置顶" FontSize="10.5" FontWeight="SemiBold" Foreground="#047857"/>
+                                                    </StackPanel>
+                                                </Border>
                                                 <Border x:Name="DirPill" CornerRadius="6" Padding="7,2" Margin="0,0,6,0" Background="#E6F8F3">
                                                     <TextBlock x:Name="DirText" Text="{Binding DirectionBadge}" FontSize="11" FontWeight="SemiBold" Foreground="#047857"/>
                                                 </Border>
@@ -453,6 +459,37 @@
                                                            VerticalAlignment="Center"
                                                            Margin="0,0,8,0"
                                                            Visibility="Collapsed"/>
+                                                <Button x:Name="PinBtn"
+                                                        Width="24"
+                                                        Height="24"
+                                                        Margin="0,0,6,0"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Foreground="#94A3B8"
+                                                        Cursor="Hand"
+                                                        Focusable="False"
+                                                        Visibility="Collapsed"
+                                                        ToolTip="{Binding PinTooltip}"
+                                                        Tag="{Binding}"
+                                                        Click="OnPinHistoryItemClick">
+                                                    <Button.Template>
+                                                        <ControlTemplate TargetType="Button">
+                                                            <Border x:Name="PinBg" Background="{TemplateBinding Background}" CornerRadius="6">
+                                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                            </Border>
+                                                            <ControlTemplate.Triggers>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="PinBg" Property="Background" Value="#EEF2F7"/>
+                                                                    <Setter Property="Foreground" Value="#0F172A"/>
+                                                                </Trigger>
+                                                            </ControlTemplate.Triggers>
+                                                        </ControlTemplate>
+                                                    </Button.Template>
+                                                    <TextBlock x:Name="PinBtnIcon"
+                                                               Text="&#xE840;"
+                                                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                               FontSize="12"/>
+                                                </Button>
                                                 <Border x:Name="TransportPill"
                                                         Background="#F1F5FB"
                                                         CornerRadius="6"
@@ -506,6 +543,15 @@
                                 </Border>
 
                                 <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding CanPin}" Value="True">
+                                        <Setter TargetName="PinBtn" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsPinned}" Value="True">
+                                        <Setter TargetName="PinnedPill" Property="Visibility" Value="Visible"/>
+                                        <Setter TargetName="ItemCard" Property="BorderBrush" Value="#A7E8D4"/>
+                                        <Setter TargetName="PinBtn" Property="Foreground" Value="#00926D"/>
+                                        <Setter TargetName="PinBtnIcon" Property="Text" Value="&#xE718;"/>
+                                    </DataTrigger>
                                     <DataTrigger Binding="{Binding IsIncoming}" Value="True">
                                         <Setter TargetName="DirPill" Property="Background" Value="#EBF5FF"/>
                                         <Setter TargetName="DirText" Property="Foreground" Value="#1D4ED8"/>
@@ -513,6 +559,10 @@
                                     <DataTrigger Binding="{Binding Kind}" Value="image">
                                         <Setter TargetName="KindPill" Property="Background" Value="#F3EEFF"/>
                                         <Setter TargetName="KindText" Property="Foreground" Value="#6D28D9"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding HasRichContent}" Value="True">
+                                        <Setter TargetName="KindPill" Property="Background" Value="#EBF5FF"/>
+                                        <Setter TargetName="KindText" Property="Foreground" Value="#1D4ED8"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding HasImagePreview}" Value="True">
                                         <Setter TargetName="TextPreviewBlock" Property="Visibility" Value="Collapsed"/>
@@ -1285,6 +1335,72 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- Category 1.5: Quick Clipboard Floating Popup -->
+                            <Border Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="14"
+                                    Padding="18,15"
+                                    Margin="0,0,0,12"
+                                    Effect="{StaticResource CardShadow}">
+                                <StackPanel>
+                                    <TextBlock Text="快捷剪贴板浮窗"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                               Margin="0,0,0,12"/>
+
+                                    <Border Background="#F8FAFC"
+                                            BorderBrush="#E8EDF5"
+                                            BorderThickness="1"
+                                            CornerRadius="11"
+                                            Padding="12,10">
+                                        <CheckBox x:Name="QuickPopupEnabledCheck"
+                                                  Style="{StaticResource ToggleSwitch}"
+                                                  Checked="OnQuickPopupSettingChanged"
+                                                  Unchecked="OnQuickPopupSettingChanged">
+                                            <StackPanel>
+                                                <TextBlock Text="启用快捷剪贴板浮窗" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
+                                                <TextBlock Text="按快捷键弹出浮窗，直接打字搜索、↑↓ 选择并回车自动粘贴回原输入框；关闭立即卸载热键/钩子" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                        </CheckBox>
+                                    </Border>
+
+                                    <StackPanel x:Name="QuickPopupShortcutPanel" Visibility="Collapsed" Margin="0,12,0,0">
+                                        <TextBlock Text="呼出快捷键" Style="{StaticResource FieldLabel}"/>
+                                        <Border Background="#E8EDF5"
+                                                CornerRadius="10"
+                                                Padding="3"
+                                                Height="36"
+                                                HorizontalAlignment="Left">
+                                            <StackPanel Orientation="Horizontal">
+                                                <RadioButton x:Name="QuickShortcutAltVBtn"
+                                                             GroupName="QuickPopupShortcut"
+                                                             Style="{StaticResource SegmentedTabButton}"
+                                                             Content="Alt + V（推荐）"
+                                                             FontSize="12"
+                                                             Padding="14,0"
+                                                             IsChecked="True"
+                                                             Checked="OnQuickPopupSettingChanged"/>
+                                                <RadioButton x:Name="QuickShortcutWinVBtn"
+                                                             GroupName="QuickPopupShortcut"
+                                                             Style="{StaticResource SegmentedTabButton}"
+                                                             Content="Win + V（实验性接管）"
+                                                             FontSize="12"
+                                                             Padding="14,0"
+                                                             Checked="OnQuickPopupSettingChanged"/>
+                                            </StackPanel>
+                                        </Border>
+                                        <TextBlock x:Name="QuickPopupHintText"
+                                                   Text="Alt + V 使用系统标准全局热键，稳定且不干扰系统自带 Win + V。"
+                                                   FontSize="11"
+                                                   Foreground="#8A94A6"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,7,0,0"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
                             <!-- Category 2: File Transfer Storage -->
                             <Border Background="{StaticResource SurfaceBrush}"
                                     BorderBrush="{StaticResource BorderSubtleBrush}"
@@ -1544,7 +1660,7 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse Width="6" Height="6" Fill="{StaticResource AccentBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
                     <TextBlock x:Name="FooterNoticeText"
-                               Text="就绪 · 支持纯文本、图片 (≤10MB) 与流式文件传输（无大小上限）"
+                               Text="就绪 · 支持纯文本、HTML/富文本、图片 (≤10MB) 与流式文件传输（无大小上限）"
                                FontSize="11.5"
                                Foreground="{StaticResource TextSecondaryBrush}"
                                TextTrimming="CharacterEllipsis"/>
