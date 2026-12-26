@@ -54,6 +54,12 @@ public sealed class TrayIconHost : IDisposable
         _menuWindow.UpdateStatus(snapshot, syncEnabled, autoStart);
     }
 
+    public void RefreshAfterExplorerRestart()
+    {
+        _notifyIcon.Visible = false;
+        _notifyIcon.Visible = true;
+    }
+
     private Icon GetOrCreateIcon(TrayStatusLevel level)
     {
         if (_iconCache.TryGetValue(level, out var cached))

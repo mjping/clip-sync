@@ -344,7 +344,7 @@ public partial class MainWindow : Window
                 FileDownloadDirBox.Text = settings.FileDownloadDir;
                 AutoStartCheck.IsChecked = settings.AutoStart;
                 ApplyRetentionSelection(settings.HistoryRetentionHours);
-                ApplyQuickPopupSelection(settings.QuickPopupEnabled, settings.QuickPopupShortcut);
+                ApplyQuickPopupSelection(settings.TakeOverSystemWinV, settings.AlternatePopupShortcut);
 
                 PairingDeviceNameText.Text = settings.DeviceName;
                 PairingRelaySummaryText.Text = string.IsNullOrWhiteSpace(settings.EffectiveRelayUrl)
@@ -363,27 +363,32 @@ public partial class MainWindow : Window
         });
     }
 
-    private void ApplyQuickPopupSelection(bool enabled, string? shortcut)
+    public void SetQuickPopupControlsEnabled(bool enabled)
     {
-        var normalized = AppSettings.NormalizeQuickPopupShortcut(shortcut);
-        QuickPopupEnabledCheck.IsChecked = enabled;
-        QuickPopupShortcutPanel.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
-        QuickShortcutAltVBtn.IsChecked = normalized != AppSettings.QuickPopupShortcutWinV;
-        QuickShortcutWinVBtn.IsChecked = normalized == AppSettings.QuickPopupShortcutWinV;
-        UpdateQuickPopupHintText(normalized);
+        Dispatcher.Invoke(() =>
+        {
+            TakeOverWinVCheck.IsEnabled = enabled;
+            AltShortcutAltVBtn.IsEnabled = enabled;
+            AltShortcutCtrlAltVBtn.IsEnabled = enabled;
+            AltShortcutCtrlShiftVBtn.IsEnabled = enabled;
+        });
     }
 
-    private string ReadSelectedQuickPopupShortcut() =>
-        QuickShortcutWinVBtn.IsChecked == true
-            ? AppSettings.QuickPopupShortcutWinV
-            : AppSettings.QuickPopupShortcutAltV;
-
-    private void UpdateQuickPopupHintText(string normalizedShortcut)
+    private void ApplyQuickPopupSelection(bool takeOverWinV, string? alternateShortcut)
     {
-        QuickPopupHintText.Text = normalizedShortcut == AppSettings.QuickPopupShortcutWinV
-            ? "实验性模式使用低级键盘钩子接管 Win + V；关闭开关或切回 Alt + V 时立即卸载钩子，系统原生 Win + V 立刻恢复，不修改注册表。"
-            : "Alt + V 使用系统标准全局热键，稳定且不干扰系统自带 Win + V。";
+        var normalized = AppSettings.NormalizeAlternateShortcut(alternateShortcut);
+        TakeOverWinVCheck.IsChecked = takeOverWinV;
+        AlternateShortcutPanel.Visibility = takeOverWinV ? Visibility.Collapsed : Visibility.Visible;
+        TakeOverWinVHintPanel.Visibility = takeOverWinV ? Visibility.Visible : Visibility.Collapsed;
+        AltShortcutAltVBtn.IsChecked = normalized == AppSettings.ShortcutAltV;
+        AltShortcutCtrlAltVBtn.IsChecked = normalized == AppSettings.ShortcutCtrlAltV;
+        AltShortcutCtrlShiftVBtn.IsChecked = normalized == AppSettings.ShortcutCtrlShiftV;
     }
+
+    private string ReadSelectedAlternateShortcut() =>
+        AltShortcutCtrlAltVBtn.IsChecked == true ? AppSettings.ShortcutCtrlAltV :
+        AltShortcutCtrlShiftVBtn.IsChecked == true ? AppSettings.ShortcutCtrlShiftV :
+        AppSettings.ShortcutAltV;
 
     private void ApplyRetentionSelection(int hours)
     {
@@ -1097,16 +1102,18 @@ public partial class MainWindow : Window
     private void OnQuickPopupSettingChanged(object sender, RoutedEventArgs e)
     {
         if (!IsInitialized || _loadingSettingsForm ||
-            QuickPopupShortcutPanel is null ||
-            QuickShortcutWinVBtn is null ||
-            QuickPopupHintText is null)
+            TakeOverWinVCheck is null ||
+            AlternateShortcutPanel is null ||
+            TakeOverWinVHintPanel is null ||
+            AltShortcutCtrlAltVBtn is null ||
+            AltShortcutCtrlShiftVBtn is null)
             return;
 
-        var enabled = QuickPopupEnabledCheck.IsChecked == true;
-        var shortcut = ReadSelectedQuickPopupShortcut();
-        QuickPopupShortcutPanel.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
-        UpdateQuickPopupHintText(shortcut);
-        QuickPopupConfigChanged?.Invoke(enabled, shortcut);
+        var takeOverWinV = TakeOverWinVCheck.IsChecked == true;
+        var altShortcut = ReadSelectedAlternateShortcut();
+        AlternateShortcutPanel.Visibility = takeOverWinV ? Visibility.Collapsed : Visibility.Visible;
+        TakeOverWinVHintPanel.Visibility = takeOverWinV ? Visibility.Visible : Visibility.Collapsed;
+        QuickPopupConfigChanged?.Invoke(takeOverWinV, altShortcut);
     }
 
     private void OnRelayEnabledChanged(object sender, RoutedEventArgs e)
@@ -1172,8 +1179,8 @@ public partial class MainWindow : Window
             AutoStart = AutoStartCheck.IsChecked == true,
             SyncEnabled = _settings.SyncEnabled,
             HistoryRetentionHours = ReadSelectedRetentionHours(),
-            QuickPopupEnabled = QuickPopupEnabledCheck.IsChecked == true,
-            QuickPopupShortcut = ReadSelectedQuickPopupShortcut()
+            TakeOverSystemWinV = TakeOverWinVCheck.IsChecked == true,
+            AlternatePopupShortcut = ReadSelectedAlternateShortcut()
         };
 
         SettingsSaved?.Invoke(updated);

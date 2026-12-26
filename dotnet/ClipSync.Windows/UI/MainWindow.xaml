@@ -1335,7 +1335,7 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- Category 1.5: Quick Clipboard Floating Popup -->
+                            <!-- Category 1.5: Quick Clipboard Shortcut (always enabled; toggle only controls Win+V takeover vs alternate shortcut) -->
                             <Border Background="{StaticResource SurfaceBrush}"
                                     BorderBrush="{StaticResource BorderSubtleBrush}"
                                     BorderThickness="1"
@@ -1348,6 +1348,11 @@
                                                FontSize="14"
                                                FontWeight="SemiBold"
                                                Foreground="{StaticResource TextPrimaryBrush}"
+                                               Margin="0,0,0,4"/>
+                                    <TextBlock Text="默认启用：随时按快捷键弹出浮窗，直接打字搜索、↑↓ 选择并回车自动粘贴回原输入框。"
+                                               FontSize="11.5"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               TextWrapping="Wrap"
                                                Margin="0,0,0,12"/>
 
                                     <Border Background="#F8FAFC"
@@ -1355,49 +1360,64 @@
                                             BorderThickness="1"
                                             CornerRadius="11"
                                             Padding="12,10">
-                                        <CheckBox x:Name="QuickPopupEnabledCheck"
+                                        <CheckBox x:Name="TakeOverWinVCheck"
                                                   Style="{StaticResource ToggleSwitch}"
                                                   Checked="OnQuickPopupSettingChanged"
                                                   Unchecked="OnQuickPopupSettingChanged">
                                             <StackPanel>
-                                                <TextBlock Text="启用快捷剪贴板浮窗" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
-                                                <TextBlock Text="按快捷键弹出浮窗，直接打字搜索、↑↓ 选择并回车自动粘贴回原输入框；关闭立即卸载热键/钩子" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                                <TextBlock Text="接管系统剪贴板（Win + V）" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
+                                                <TextBlock Text="通过注册表 DisabledHotkeys 释放系统 Win + V 并用官方全局热键接管（切换时会重启一次资源管理器，任务栏会短暂闪烁）" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                             </StackPanel>
                                         </CheckBox>
                                     </Border>
 
-                                    <StackPanel x:Name="QuickPopupShortcutPanel" Visibility="Collapsed" Margin="0,12,0,0">
-                                        <TextBlock Text="呼出快捷键" Style="{StaticResource FieldLabel}"/>
+                                    <StackPanel x:Name="AlternateShortcutPanel" Visibility="Visible" Margin="0,12,0,0">
+                                        <TextBlock Text="当前使用其他快捷键（系统原生 Win + V 保持不变）" Style="{StaticResource FieldLabel}"/>
                                         <Border Background="#E8EDF5"
                                                 CornerRadius="10"
                                                 Padding="3"
                                                 Height="36"
                                                 HorizontalAlignment="Left">
                                             <StackPanel Orientation="Horizontal">
-                                                <RadioButton x:Name="QuickShortcutAltVBtn"
-                                                             GroupName="QuickPopupShortcut"
+                                                <RadioButton x:Name="AltShortcutAltVBtn"
+                                                             GroupName="AlternatePopupShortcut"
                                                              Style="{StaticResource SegmentedTabButton}"
-                                                             Content="Alt + V（推荐）"
+                                                             Content="Alt + V"
                                                              FontSize="12"
                                                              Padding="14,0"
                                                              IsChecked="True"
                                                              Checked="OnQuickPopupSettingChanged"/>
-                                                <RadioButton x:Name="QuickShortcutWinVBtn"
-                                                             GroupName="QuickPopupShortcut"
+                                                <RadioButton x:Name="AltShortcutCtrlAltVBtn"
+                                                             GroupName="AlternatePopupShortcut"
                                                              Style="{StaticResource SegmentedTabButton}"
-                                                             Content="Win + V（实验性接管）"
+                                                             Content="Ctrl + Alt + V"
+                                                             FontSize="12"
+                                                             Padding="14,0"
+                                                             Checked="OnQuickPopupSettingChanged"/>
+                                                <RadioButton x:Name="AltShortcutCtrlShiftVBtn"
+                                                             GroupName="AlternatePopupShortcut"
+                                                             Style="{StaticResource SegmentedTabButton}"
+                                                             Content="Ctrl + Shift + V"
                                                              FontSize="12"
                                                              Padding="14,0"
                                                              Checked="OnQuickPopupSettingChanged"/>
                                             </StackPanel>
                                         </Border>
-                                        <TextBlock x:Name="QuickPopupHintText"
-                                                   Text="Alt + V 使用系统标准全局热键，稳定且不干扰系统自带 Win + V。"
-                                                   FontSize="11"
-                                                   Foreground="#8A94A6"
-                                                   TextWrapping="Wrap"
-                                                   Margin="0,7,0,0"/>
                                     </StackPanel>
+
+                                    <Border x:Name="TakeOverWinVHintPanel"
+                                            Visibility="Collapsed"
+                                            Margin="0,10,0,0"
+                                            Background="#E6F8F3"
+                                            BorderBrush="#A7E8D4"
+                                            BorderThickness="1"
+                                            CornerRadius="10"
+                                            Padding="11,8">
+                                        <TextBlock Text="当前已接管 Win + V（采用官方全局热键，在管理员窗口中同样生效）。关闭上方开关将自动移除注册表项并重启资源管理器，立刻恢复系统原生 Win + V。"
+                                                   FontSize="11"
+                                                   Foreground="#047857"
+                                                   TextWrapping="Wrap"/>
+                                    </Border>
                                 </StackPanel>
                             </Border>
 

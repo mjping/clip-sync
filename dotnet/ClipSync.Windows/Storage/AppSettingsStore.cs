@@ -10,8 +10,9 @@ namespace ClipSync.Windows.Storage;
 public sealed class AppSettings
 {
     public const int DefaultHistoryRetentionHours = 168; // 7 days; 0 = forever
-    public const string QuickPopupShortcutAltV = "alt+v";
-    public const string QuickPopupShortcutWinV = "win+v";
+    public const string ShortcutAltV = "alt+v";
+    public const string ShortcutCtrlAltV = "ctrl+alt+v";
+    public const string ShortcutCtrlShiftV = "ctrl+shift+v";
 
     public string DeviceId { get; set; } = string.Empty;
     public string DeviceName { get; set; } = string.Empty;
@@ -25,8 +26,8 @@ public sealed class AppSettings
     public bool AutoStart { get; set; }
     public bool SyncEnabled { get; set; } = true;
     public int HistoryRetentionHours { get; set; } = DefaultHistoryRetentionHours;
-    public bool QuickPopupEnabled { get; set; }
-    public string QuickPopupShortcut { get; set; } = QuickPopupShortcutAltV;
+    public bool TakeOverSystemWinV { get; set; }
+    public string AlternatePopupShortcut { get; set; } = ShortcutAltV;
 
     [JsonIgnore]
     public string EffectiveRelayUrl => RelayEnabled ? RelayUrl.Trim() : string.Empty;
@@ -34,13 +35,23 @@ public sealed class AppSettings
     [JsonIgnore]
     public string EffectiveRelayToken => RelayEnabled ? RelayToken.Trim() : string.Empty;
 
-    public static string NormalizeQuickPopupShortcut(string? shortcut) =>
-        string.Equals(shortcut?.Trim(), QuickPopupShortcutWinV, StringComparison.OrdinalIgnoreCase)
-            ? QuickPopupShortcutWinV
-            : QuickPopupShortcutAltV;
+    public static string NormalizeAlternateShortcut(string? shortcut) => shortcut?.Trim().ToLowerInvariant() switch
+    {
+        ShortcutCtrlAltV => ShortcutCtrlAltV,
+        ShortcutCtrlShiftV => ShortcutCtrlShiftV,
+        _ => ShortcutAltV
+    };
 
-    public static string FormatQuickPopupShortcutLabel(string? shortcut) =>
-        NormalizeQuickPopupShortcut(shortcut) == QuickPopupShortcutWinV ? "Win + V" : "Alt + V";
+    public static string FormatActiveShortcutLabel(bool takeOverWinV, string? alternateShortcut)
+    {
+        if (takeOverWinV) return "Win + V";
+        return NormalizeAlternateShortcut(alternateShortcut) switch
+        {
+            ShortcutCtrlAltV => "Ctrl + Alt + V",
+            ShortcutCtrlShiftV => "Ctrl + Shift + V",
+            _ => "Alt + V"
+        };
+    }
 
     public static int NormalizeRetentionHours(int hours) =>
         hours < 0 ? DefaultHistoryRetentionHours : hours;
@@ -148,10 +159,10 @@ public static class AppSettingsStore
             changed = true;
         }
 
-        var normalizedShortcut = AppSettings.NormalizeQuickPopupShortcut(settings.QuickPopupShortcut);
-        if (!string.Equals(settings.QuickPopupShortcut, normalizedShortcut, StringComparison.Ordinal))
+        var normalizedAlt = AppSettings.NormalizeAlternateShortcut(settings.AlternatePopupShortcut);
+        if (!string.Equals(settings.AlternatePopupShortcut, normalizedAlt, StringComparison.Ordinal))
         {
-            settings.QuickPopupShortcut = normalizedShortcut;
+            settings.AlternatePopupShortcut = normalizedAlt;
             changed = true;
         }
 

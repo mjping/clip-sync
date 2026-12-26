@@ -73,12 +73,12 @@ public partial class App : System.Windows.Application
         _shortcutHost = new GlobalShortcutHost(Dispatcher);
         _shortcutHost.Triggered += () =>
         {
-            var label = AppSettings.FormatQuickPopupShortcutLabel(_settings.QuickPopupShortcut);
+            var label = _shortcutHost.ActiveShortcutLabel;
+            if (string.IsNullOrWhiteSpace(label))
+                label = AppSettings.FormatActiveShortcutLabel(_settings.TakeOverSystemWinV, _settings.AlternatePopupShortcut);
             _quickPopup?.ToggleOrShow(label);
         };
-        var shortcutErr = _shortcutHost.ApplyConfiguration(_settings.QuickPopupEnabled, _settings.QuickPopupShortcut);
-        if (shortcutErr is not null)
-            _mainWindow.ShowNotice(shortcutErr);
+        _ = ApplyInitialShortcutAsync();
 
         _trayIcon = new TrayIconHost(_settings.AutoStart);
         _trayIcon.OpenRequested += ShowMainWindow;
@@ -230,8 +230,8 @@ public partial class App : System.Windows.Application
                 AutoStart = _settings.AutoStart,
                 SyncEnabled = _settings.SyncEnabled,
                 HistoryRetentionHours = _settings.HistoryRetentionHours,
-                QuickPopupEnabled = _settings.QuickPopupEnabled,
-                QuickPopupShortcut = _settings.QuickPopupShortcut
+                TakeOverSystemWinV = _settings.TakeOverSystemWinV,
+                AlternatePopupShortcut = _settings.AlternatePopupShortcut
             };
 
             _settings = updated;
@@ -267,29 +267,64 @@ public partial class App : System.Windows.Application
         _mainWindow?.ShowNotice("已断开该局域网设备连接");
     }
 
-    private void OnQuickPopupConfigChanged(bool enabled, string shortcut)
+    private async Task ApplyInitialShortcutAsync()
     {
-        var normalized = AppSettings.NormalizeQuickPopupShortcut(shortcut);
-        _settings.QuickPopupEnabled = enabled;
-        _settings.QuickPopupShortcut = normalized;
+        if (_shortcutHost is null) return;
+        var res = await _shortcutHost.ApplyConfigurationAsync(
+            _settings.TakeOverSystemWinV,
+            _settings.AlternatePopupShortcut,
+            allowExplorerRestart: false).ConfigureAwait(true);
+
+        if (res.ErrorMessage is not null)
+            _mainWindow?.ShowNotice(res.ErrorMessage);
+    }
+
+    private async void OnQuickPopupConfigChanged(bool takeOverWinV, string alternateShortcut)
+    {
+        if (_shortcutHost is null) return;
+        var normalizedAlt = AppSettings.NormalizeAlternateShortcut(alternateShortcut);
+
+        var needsExplorerRestart =
+            (takeOverWinV && !GlobalShortcutHost.IsWinVDisabledInRegistry()) ||
+            (!takeOverWinV && GlobalShortcutHost.IsWinVDisabledInRegistry());
+
+        _settings.TakeOverSystemWinV = takeOverWinV;
+        _settings.AlternatePopupShortcut = normalizedAlt;
         AppSettingsStore.Save(_settings);
 
-        var err = _shortcutHost?.ApplyConfiguration(enabled, normalized);
-        if (err is not null)
+        _mainWindow?.SetQuickPopupControlsEnabled(false);
+        if (needsExplorerRestart)
         {
-            _mainWindow?.ShowNotice(err);
-            return;
+            _mainWindow?.ShowNotice(takeOverWinV
+                ? "正在写入 DisabledHotkeys 并重启资源管理器以接管 Win + V..."
+                : "正在清理 DisabledHotkeys 并重启资源管理器以恢复系统原生 Win + V...");
         }
 
-        if (!enabled)
+        try
         {
-            _quickPopup?.Hide();
-            _mainWindow?.ShowNotice("已关闭快捷剪贴板浮窗，热键/钩子已卸载（系统原生 Win + V 已恢复）");
+            var res = await _shortcutHost.ApplyConfigurationAsync(
+                takeOverWinV,
+                normalizedAlt,
+                allowExplorerRestart: true,
+                onExplorerRestarted: () => Dispatcher.Invoke(() => _trayIcon?.RefreshAfterExplorerRestart())).ConfigureAwait(true);
+
+            if (res.ErrorMessage is not null)
+            {
+                _mainWindow?.ShowNotice(res.ErrorMessage);
+            }
+            else if (takeOverWinV)
+            {
+                _mainWindow?.ShowNotice("已接管系统剪贴板快捷键 Win + V（随时按 Win + V 呼出浮窗）");
+            }
+            else
+            {
+                var restoredNote = res.ExplorerRestarted ? "系统原生 Win + V 已恢复，" : string.Empty;
+                _mainWindow?.ShowNotice($"{restoredNote}快捷浮窗快捷键已设为 {res.ActiveLabel}");
+            }
         }
-        else
+        finally
         {
-            var label = AppSettings.FormatQuickPopupShortcutLabel(normalized);
-            _mainWindow?.ShowNotice($"快捷剪贴板浮窗已启用，按 {label} 即可随时呼出");
+            _mainWindow?.SetQuickPopupControlsEnabled(true);
         }
     }
 
@@ -310,15 +345,26 @@ public partial class App : System.Windows.Application
 
     private async void OnSettingsSaved(AppSettings updated)
     {
-        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, quickPopup={updated.QuickPopupEnabled}({updated.QuickPopupShortcut})");
+        var shortcutChanged =
+            updated.TakeOverSystemWinV != _settings.TakeOverSystemWinV ||
+            !string.Equals(updated.AlternatePopupShortcut, _settings.AlternatePopupShortcut, StringComparison.OrdinalIgnoreCase);
+
+        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, takeOverWinV={updated.TakeOverSystemWinV}, altShortcut={updated.AlternatePopupShortcut}");
         _settings = updated;
         AutoStartHelper.SetEnabled(_settings.AutoStart);
         AppSettingsStore.Save(_settings);
         _mainWindow?.LoadSettingsIntoForm(_settings);
 
-        var shortcutErr = _shortcutHost?.ApplyConfiguration(_settings.QuickPopupEnabled, _settings.QuickPopupShortcut);
-        if (shortcutErr is not null)
-            _mainWindow?.ShowNotice(shortcutErr);
+        if (shortcutChanged && _shortcutHost is not null)
+        {
+            var res = await _shortcutHost.ApplyConfigurationAsync(
+                _settings.TakeOverSystemWinV,
+                _settings.AlternatePopupShortcut,
+                allowExplorerRestart: true,
+                onExplorerRestarted: () => Dispatcher.Invoke(() => _trayIcon?.RefreshAfterExplorerRestart())).ConfigureAwait(true);
+            if (res.ErrorMessage is not null)
+                _mainWindow?.ShowNotice(res.ErrorMessage);
+        }
 
         if (_syncEngine is not null)
         {

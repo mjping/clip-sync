@@ -1,141 +1,190 @@
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Interop;
 using System.Windows.Threading;
 using ClipSync.Windows.Storage;
+using Microsoft.Win32;
 
 namespace ClipSync.Windows.SystemIntegration;
 
 /// <summary>
-/// Manages global quick-clipboard shortcut registration without touching Windows registry.
-/// Supports standard Alt+V (RegisterHotKey) and experimental Win+V interception (WH_KEYBOARD_LL).
-/// Disabling immediately unregisters hotkeys / unhooks keyboard hooks so native Win+V restores instantly.
+/// Manages global quick-clipboard shortcut registration using official Win32 RegisterHotKey
+/// (no low-level keyboard hook).
+/// When Win+V takeover is enabled, follows the ClipShare approach: appends 'V' to
+/// HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced\DisabledHotkeys,
+/// restarts explorer.exe to release native Win+V, and registers official Win+V hotkey.
+/// When disabled, removes 'V' cleanly (deleting the value if empty) and restarts explorer.exe
+/// so native Windows Win+V restores immediately.
 /// </summary>
 public sealed class GlobalShortcutHost : IDisposable
 {
-    private const int HotkeyIdAltV = 0x4353; // "CS"
+    private const string ExplorerAdvancedKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    private const string DisabledHotkeysValueName = "DisabledHotkeys";
+
+    private const int HotkeyIdQuickPopup = 0x4353; // "CS"
     private const int WmHotkey = 0x0312;
+
     private const uint ModAlt = 0x0001;
+    private const uint ModControl = 0x0002;
+    private const uint ModShift = 0x0004;
+    private const uint ModWin = 0x0008;
     private const uint ModNoRepeat = 0x4000;
 
-    private const int WhKeyboardLl = 13;
-    private const int WmKeyDown = 0x0100;
-    private const int WmKeyUp = 0x0101;
-    private const int WmSysKeyDown = 0x0104;
-    private const int WmSysKeyUp = 0x0105;
-    private const uint LlkhfInjected = 0x00000010;
-
+    private const int VkShift = 0x10;
     private const int VkControl = 0x11;
     private const int VkMenu = 0x12; // Alt
-    private const int VkShift = 0x10;
     private const int VkLWin = 0x5B;
     private const int VkRWin = 0x5C;
     private const int VkV = 0x56;
-    private const ushort VkMaskKey = 0xFF; // Unassigned VK to prevent Start Menu opening on Win release
 
     private const uint InputKeyboard = 1;
     private const uint KeyEventFKeyUp = 0x0002;
 
     private readonly Dispatcher _dispatcher;
-    private readonly LowLevelKeyboardProc _hookProcDelegate;
+    private readonly SemaphoreSlim _applyGate = new(1, 1);
     private HwndSource? _hotkeyHwndSource;
-    private bool _altVRegistered;
-    private IntPtr _keyboardHook = IntPtr.Zero;
-    private bool _suppressNextVKeyUp;
+    private bool _hotkeyRegistered;
     private bool _disposed;
 
     public event Action? Triggered;
 
-    public bool IsActive => _altVRegistered || _keyboardHook != IntPtr.Zero;
-    public string ActiveShortcut { get; private set; } = string.Empty;
+    public string ActiveShortcutLabel { get; private set; } = "Alt + V";
 
     public GlobalShortcutHost(Dispatcher dispatcher)
     {
         _dispatcher = dispatcher;
-        _hookProcDelegate = HookCallback;
     }
+
+    public sealed record ShortcutApplyResult(
+        bool Success,
+        bool ExplorerRestarted,
+        string ActiveLabel,
+        string? ErrorMessage);
 
     /// <summary>
-    /// Applies the requested shortcut setting immediately.
-    /// Returns null on success, or a user-facing error message if registration failed.
+    /// Applies Win+V takeover or alternative shortcut configuration via official RegisterHotKey.
     /// </summary>
-    public string? ApplyConfiguration(bool enabled, string shortcut)
+    public async Task<ShortcutApplyResult> ApplyConfigurationAsync(
+        bool takeOverWinV,
+        string alternateShortcut,
+        bool allowExplorerRestart,
+        Action? onExplorerRestarted = null)
     {
-        return _dispatcher.Invoke(() =>
+        await _applyGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            DeactivateInternal();
+            if (_disposed)
+                return new ShortcutApplyResult(false, false, string.Empty, "热键服务已关闭");
 
-            if (_disposed || !enabled)
-                return null;
+            await _dispatcher.InvokeAsync(UnregisterCurrentHotkeyInternal);
 
-            var normalized = AppSettings.NormalizeQuickPopupShortcut(shortcut);
-            if (normalized == AppSettings.QuickPopupShortcutWinV)
+            var normalizedAlt = AppSettings.NormalizeAlternateShortcut(alternateShortcut);
+            var explorerRestarted = false;
+
+            if (takeOverWinV)
             {
-                if (InstallWinVHook())
+                var regChanged = SetWinVDisabledInRegistry(disableWinV: true);
+                if (regChanged && allowExplorerRestart)
                 {
-                    ActiveShortcut = normalized;
-                    AppLogger.Info("Shortcut", "Experimental Win+V low-level keyboard hook installed.");
-                    return null;
+                    await RestartExplorerAsync().ConfigureAwait(false);
+                    explorerRestarted = true;
+                    onExplorerRestarted?.Invoke();
                 }
 
-                var err = Marshal.GetLastWin32Error();
-                AppLogger.Warn("Shortcut", $"Failed to install Win+V keyboard hook (win32={err}).");
-                return $"无法启用实验性 Win + V 接管（错误码 {err}），建议切换为 Alt + V";
+                // Wait/retry briefly after Explorer restarts so Win+V registration succeeds reliably
+                var maxAttempts = explorerRestarted ? 20 : 2;
+                var registered = false;
+                for (var attempt = 0; attempt < maxAttempts; attempt++)
+                {
+                    registered = await _dispatcher.InvokeAsync(() => RegisterHotkeyInternal(ModWin | ModNoRepeat, VkV));
+                    if (registered) break;
+                    await Task.Delay(200).ConfigureAwait(false);
+                }
+
+                // If 'V' was already in registry before Explorer reloaded it, restart Explorer once and retry
+                if (!registered && !explorerRestarted && allowExplorerRestart)
+                {
+                    await RestartExplorerAsync().ConfigureAwait(false);
+                    explorerRestarted = true;
+                    onExplorerRestarted?.Invoke();
+
+                    for (var attempt = 0; attempt < 20; attempt++)
+                    {
+                        registered = await _dispatcher.InvokeAsync(() => RegisterHotkeyInternal(ModWin | ModNoRepeat, VkV));
+                        if (registered) break;
+                        await Task.Delay(200).ConfigureAwait(false);
+                    }
+                }
+
+                if (registered)
+                {
+                    ActiveShortcutLabel = "Win + V";
+                    AppLogger.Info("Shortcut", $"Registered official Win+V hotkey (explorerRestarted={explorerRestarted}).");
+                    return new ShortcutApplyResult(true, explorerRestarted, "Win + V", null);
+                }
+
+                AppLogger.Warn("Shortcut", "Failed to register Win+V hotkey; falling back to alternate shortcut.");
+                var fallbackOk = await RegisterAlternateHotkeyAsync(normalizedAlt).ConfigureAwait(false);
+                var fallbackLabel = AppSettings.FormatActiveShortcutLabel(false, normalizedAlt);
+                if (fallbackOk)
+                    ActiveShortcutLabel = fallbackLabel;
+
+                return new ShortcutApplyResult(
+                    false,
+                    explorerRestarted,
+                    ActiveShortcutLabel,
+                    fallbackOk
+                        ? $"接管 Win + V 失败（可能被系统策略或其他程序占用），已临时回退至 {fallbackLabel}"
+                        : "接管 Win + V 失败，请关闭开关并选择其他快捷键");
             }
 
-            if (RegisterAltVHotkey())
+            // Takeover disabled: remove 'V' from DisabledHotkeys and restore native Win+V
+            var restoredReg = SetWinVDisabledInRegistry(disableWinV: false);
+            if (restoredReg && allowExplorerRestart)
             {
-                ActiveShortcut = normalized;
-                AppLogger.Info("Shortcut", "Global Alt+V hotkey registered.");
-                return null;
+                await RestartExplorerAsync().ConfigureAwait(false);
+                explorerRestarted = true;
+                onExplorerRestarted?.Invoke();
             }
 
-            var hkErr = Marshal.GetLastWin32Error();
-            AppLogger.Warn("Shortcut", $"Failed to register Alt+V hotkey (win32={hkErr}).");
-            return "Alt + V 已被其他程序占用，请检查冲突或切换快捷键";
-        });
-    }
-
-    public void Deactivate()
-    {
-        if (_disposed) return;
-        _dispatcher.Invoke(DeactivateInternal);
-    }
-
-    private void DeactivateInternal()
-    {
-        var wasHooked = _keyboardHook != IntPtr.Zero;
-        var wasHotkey = _altVRegistered;
-
-        if (_keyboardHook != IntPtr.Zero)
-        {
-            _ = UnhookWindowsHookEx(_keyboardHook);
-            _keyboardHook = IntPtr.Zero;
-        }
-        _suppressNextVKeyUp = false;
-
-        if (_hotkeyHwndSource is not null)
-        {
-            if (_altVRegistered)
+            var altRegistered = await RegisterAlternateHotkeyAsync(normalizedAlt).ConfigureAwait(false);
+            var altLabel = AppSettings.FormatActiveShortcutLabel(false, normalizedAlt);
+            if (altRegistered)
             {
-                _ = UnregisterHotKey(_hotkeyHwndSource.Handle, HotkeyIdAltV);
-                _altVRegistered = false;
+                ActiveShortcutLabel = altLabel;
+                AppLogger.Info("Shortcut", $"Registered alternate hotkey {altLabel} (winVRestored={restoredReg}, explorerRestarted={explorerRestarted}).");
+                return new ShortcutApplyResult(true, explorerRestarted, altLabel, null);
             }
-            _hotkeyHwndSource.RemoveHook(HotkeyWndProc);
-            _hotkeyHwndSource.Dispose();
-            _hotkeyHwndSource = null;
+
+            AppLogger.Warn("Shortcut", $"Failed to register alternate hotkey {altLabel}.");
+            return new ShortcutApplyResult(
+                false,
+                explorerRestarted,
+                altLabel,
+                $"{altLabel} 已被其他程序占用，请在设置中切换其他快捷键");
         }
-
-        ActiveShortcut = string.Empty;
-
-        if (wasHooked)
-            AppLogger.Info("Shortcut", "Experimental Win+V hook uninstalled; native Win+V restored.");
-        if (wasHotkey)
-            AppLogger.Info("Shortcut", "Global Alt+V hotkey unregistered.");
+        finally
+        {
+            _applyGate.Release();
+        }
     }
 
-    private bool RegisterAltVHotkey()
+    private Task<bool> RegisterAlternateHotkeyAsync(string normalizedAlt)
     {
+        var modifiers = normalizedAlt switch
+        {
+            AppSettings.ShortcutCtrlAltV => ModControl | ModAlt | ModNoRepeat,
+            AppSettings.ShortcutCtrlShiftV => ModControl | ModShift | ModNoRepeat,
+            _ => ModAlt | ModNoRepeat
+        };
+        return _dispatcher.InvokeAsync(() => RegisterHotkeyInternal(modifiers, VkV)).Task;
+    }
+
+    private bool RegisterHotkeyInternal(uint modifiers, uint vk)
+    {
+        UnregisterCurrentHotkeyInternal();
+
         var parameters = new HwndSourceParameters("ClipSyncQuickShortcutHost")
         {
             Width = 0,
@@ -145,7 +194,7 @@ public sealed class GlobalShortcutHost : IDisposable
         _hotkeyHwndSource = new HwndSource(parameters);
         _hotkeyHwndSource.AddHook(HotkeyWndProc);
 
-        if (!RegisterHotKey(_hotkeyHwndSource.Handle, HotkeyIdAltV, ModAlt | ModNoRepeat, VkV))
+        if (!RegisterHotKey(_hotkeyHwndSource.Handle, HotkeyIdQuickPopup, modifiers, vk))
         {
             _hotkeyHwndSource.RemoveHook(HotkeyWndProc);
             _hotkeyHwndSource.Dispose();
@@ -153,13 +202,26 @@ public sealed class GlobalShortcutHost : IDisposable
             return false;
         }
 
-        _altVRegistered = true;
+        _hotkeyRegistered = true;
         return true;
+    }
+
+    private void UnregisterCurrentHotkeyInternal()
+    {
+        if (_hotkeyHwndSource is null) return;
+        if (_hotkeyRegistered)
+        {
+            _ = UnregisterHotKey(_hotkeyHwndSource.Handle, HotkeyIdQuickPopup);
+            _hotkeyRegistered = false;
+        }
+        _hotkeyHwndSource.RemoveHook(HotkeyWndProc);
+        _hotkeyHwndSource.Dispose();
+        _hotkeyHwndSource = null;
     }
 
     private IntPtr HotkeyWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == WmHotkey && wParam.ToInt32() == HotkeyIdAltV)
+        if (msg == WmHotkey && wParam.ToInt32() == HotkeyIdQuickPopup)
         {
             handled = true;
             _dispatcher.BeginInvoke(DispatcherPriority.Send, () => Triggered?.Invoke());
@@ -167,72 +229,134 @@ public sealed class GlobalShortcutHost : IDisposable
         return IntPtr.Zero;
     }
 
-    private bool InstallWinVHook()
+    /// <summary>
+    /// Computes the updated DisabledHotkeys registry string without losing any other disabled letters.
+    /// Returns null when the registry value should be deleted cleanly.
+    /// </summary>
+    public static string? ComputeDisabledHotkeysValue(string? existing, bool disableWinV)
     {
-        using var proc = Process.GetCurrentProcess();
-        using var mod = proc.MainModule;
-        var hMod = mod is not null ? GetModuleHandle(mod.ModuleName) : IntPtr.Zero;
-        _keyboardHook = SetWindowsHookEx(WhKeyboardLl, _hookProcDelegate, hMod, 0);
-        return _keyboardHook != IntPtr.Zero;
+        var raw = existing ?? string.Empty;
+        var filtered = new string(raw.Where(c => !char.IsWhiteSpace(c) && char.ToUpperInvariant(c) != 'V').ToArray());
+        if (disableWinV)
+            return filtered + "V";
+        return filtered.Length == 0 ? null : filtered;
     }
 
-    private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    public static bool IsWinVDisabledInRegistry()
     {
-        if (nCode >= 0)
+        try
         {
-            var msg = wParam.ToInt32();
-            var kb = Marshal.PtrToStructure<KbdLlHookStruct>(lParam);
+            using var key = Registry.CurrentUser.OpenSubKey(ExplorerAdvancedKeyPath, writable: false);
+            var existing = key?.GetValue(DisabledHotkeysValueName) as string;
+            return !string.IsNullOrEmpty(existing) && existing.Contains('V', StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
-            if ((kb.Flags & LlkhfInjected) == 0)
+    private static bool SetWinVDisabledInRegistry(bool disableWinV)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(ExplorerAdvancedKeyPath, writable: true);
+            if (key is null) return false;
+
+            var current = key.GetValue(DisabledHotkeysValueName) as string;
+            var next = ComputeDisabledHotkeysValue(current, disableWinV);
+
+            if (string.Equals(current, next, StringComparison.Ordinal))
+                return false;
+
+            if (next is null)
+                key.DeleteValue(DisabledHotkeysValueName, throwOnMissingValue: false);
+            else
+                key.SetValue(DisabledHotkeysValueName, next, RegistryValueKind.String);
+
+            AppLogger.Info("Shortcut", $"Updated DisabledHotkeys registry: '{current ?? "(none)"}' -> '{next ?? "(deleted)"}'");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Shortcut", "Failed to update DisabledHotkeys registry", ex);
+            return false;
+        }
+    }
+
+    private static async Task RestartExplorerAsync()
+    {
+        try
+        {
+            var currentSessionId = Process.GetCurrentProcess().SessionId;
+            var explorers = Process.GetProcessesByName("explorer")
+                .Where(p =>
+                {
+                    try { return p.SessionId == currentSessionId; }
+                    catch { return false; }
+                })
+                .ToList();
+
+            foreach (var proc in explorers)
             {
-                var vk = (int)kb.VkCode;
-
-                if ((msg == WmKeyDown || msg == WmSysKeyDown) && vk == VkV)
+                try
                 {
-                    var winDown = IsKeyDown(VkLWin) || IsKeyDown(VkRWin);
-                    var otherModsDown = IsKeyDown(VkControl) || IsKeyDown(VkMenu) || IsKeyDown(VkShift);
-
-                    if (winDown && !otherModsDown)
-                    {
-                        if (!_suppressNextVKeyUp)
-                        {
-                            _suppressNextVKeyUp = true;
-                            SendStartMenuMaskKey();
-                            _dispatcher.BeginInvoke(DispatcherPriority.Send, () => Triggered?.Invoke());
-                        }
-                        return (IntPtr)1; // Swallow V so native Win+V does not trigger
-                    }
+                    proc.Kill(entireProcessTree: false);
                 }
-                else if ((msg == WmKeyUp || msg == WmSysKeyUp) && vk == VkV && _suppressNextVKeyUp)
+                catch
                 {
-                    _suppressNextVKeyUp = false;
-                    return (IntPtr)1;
+                    // Ignore already-exited explorer processes.
                 }
             }
+
+            foreach (var proc in explorers)
+            {
+                try { proc.WaitForExit(3000); } catch { }
+                proc.Dispose();
+            }
+
+            // Wait briefly to see if Windows Shell auto-restarts explorer.exe
+            await Task.Delay(500).ConfigureAwait(false);
+
+            var hasExplorer = Process.GetProcessesByName("explorer").Any(p =>
+            {
+                try { return p.SessionId == currentSessionId && !p.HasExited; }
+                catch { return false; }
+                finally { p.Dispose(); }
+            });
+
+            if (!hasExplorer)
+            {
+                var explorerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                Process.Start(new ProcessStartInfo(explorerPath) { UseShellExecute = false });
+            }
+
+            // Wait for taskbar window to reappear so tray icon & hotkeys settle cleanly
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 4500)
+            {
+                if (FindWindow("Shell_TrayWnd", null) != IntPtr.Zero)
+                    break;
+                await Task.Delay(150).ConfigureAwait(false);
+            }
+
+            await Task.Delay(350).ConfigureAwait(false);
         }
-
-        return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
-    }
-
-    private static void SendStartMenuMaskKey()
-    {
-        var inputs = new INPUT[2];
-        inputs[0] = CreateKeyInput(VkMaskKey, keyUp: false);
-        inputs[1] = CreateKeyInput(VkMaskKey, keyUp: true);
-        _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Shortcut", $"Restart explorer encountered error: {ex.Message}", ex);
+        }
     }
 
     public static async Task PasteIntoWindowAsync(IntPtr targetHwnd)
     {
         if (targetHwnd != IntPtr.Zero && IsWindow(targetHwnd))
-        {
             _ = SetForegroundWindow(targetHwnd);
-        }
 
-        // Wait briefly for user to release Alt/Win if they hit Enter rapidly after hotkey
+        // Wait briefly for user to release hotkey modifiers if they pressed Enter rapidly
         var sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < 200 &&
-               (IsKeyDown(VkMenu) || IsKeyDown(VkLWin) || IsKeyDown(VkRWin)))
+        while (sw.ElapsedMilliseconds < 220 &&
+               (IsKeyDown(VkMenu) || IsKeyDown(VkLWin) || IsKeyDown(VkRWin) || IsKeyDown(VkControl) || IsKeyDown(VkShift)))
         {
             await Task.Delay(15).ConfigureAwait(false);
         }
@@ -240,9 +364,7 @@ public sealed class GlobalShortcutHost : IDisposable
         await Task.Delay(65).ConfigureAwait(false);
 
         if (targetHwnd != IntPtr.Zero && IsWindow(targetHwnd))
-        {
             _ = SetForegroundWindow(targetHwnd);
-        }
 
         var inputs = new INPUT[4];
         inputs[0] = CreateKeyInput(VkControl, keyUp: false);
@@ -329,31 +451,15 @@ public sealed class GlobalShortcutHost : IDisposable
         try
         {
             if (_dispatcher.CheckAccess())
-                DeactivateInternal();
+                UnregisterCurrentHotkeyInternal();
             else
-                _dispatcher.Invoke(DeactivateInternal);
+                _dispatcher.Invoke(UnregisterCurrentHotkeyInternal);
         }
         catch
         {
-            // Dispatcher may already be shutting down; ensure native hook is unhooked anyway.
-            if (_keyboardHook != IntPtr.Zero)
-            {
-                _ = UnhookWindowsHookEx(_keyboardHook);
-                _keyboardHook = IntPtr.Zero;
-            }
+            // Ignore shutdown dispatcher errors.
         }
-    }
-
-    private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KbdLlHookStruct
-    {
-        public uint VkCode;
-        public uint ScanCode;
-        public uint Flags;
-        public uint Time;
-        public IntPtr DwExtraInfo;
+        _applyGate.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -436,18 +542,6 @@ public sealed class GlobalShortcutHost : IDisposable
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr GetModuleHandle(string? lpModuleName);
-
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
 
@@ -465,6 +559,9 @@ public sealed class GlobalShortcutHost : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
