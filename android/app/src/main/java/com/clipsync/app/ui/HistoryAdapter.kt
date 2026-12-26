@@ -59,9 +59,15 @@ class HistoryAdapter(
                 item.isError -> R.color.rose_soft to R.color.rose_text
                 else -> R.color.canvas_bg to R.color.slate_text
             }
+            val badgeText = when {
+                item.isPendingBackfill -> "待补发"
+                item.isError -> if (item.statusLabel == "失败") "失败" else "未同步"
+                item.statusLabel == "发送中" || item.statusLabel == "发送中..." -> "发送中"
+                else -> item.transportLabel.ifBlank { "已同步" }
+            }
             val statusBg = ContextCompat.getColor(ctx, statusBgRes)
             val statusFg = ContextCompat.getColor(ctx, statusFgRes)
-            tvTransportStatus.text = "${item.transportLabel} · ${item.statusLabel}"
+            tvTransportStatus.text = badgeText
             tvTransportStatus.backgroundTintList = ColorStateList.valueOf(statusBg)
             tvTransportStatus.setTextColor(statusFg)
 

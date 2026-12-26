@@ -453,10 +453,17 @@
                                                            VerticalAlignment="Center"
                                                            Margin="0,0,8,0"
                                                            Visibility="Collapsed"/>
-                                                <Border x:Name="TransportPill" Background="#F1F5FB" CornerRadius="6" Padding="6,2">
-                                                    <TextBlock x:Name="TransportTxt" Text="{Binding TransportLabel}" FontSize="10.5" FontWeight="Medium" Foreground="#475569"/>
+                                                <Border x:Name="TransportPill"
+                                                        Background="#F1F5FB"
+                                                        CornerRadius="6"
+                                                        Padding="8,2.5"
+                                                        ToolTip="{Binding StatusLabel}">
+                                                    <TextBlock x:Name="TransportTxt"
+                                                               Text="{Binding DisplayBadgeText}"
+                                                               FontSize="11"
+                                                               FontWeight="Medium"
+                                                               Foreground="#475569"/>
                                                 </Border>
-                                                <TextBlock x:Name="StatusTxt" Text="{Binding StatusLabel}" FontSize="11" Foreground="#64748B" VerticalAlignment="Center" Margin="6,0,0,0"/>
                                             </StackPanel>
                                         </Grid>
 
@@ -514,12 +521,10 @@
                                     <DataTrigger Binding="{Binding IsError}" Value="True">
                                         <Setter TargetName="TransportPill" Property="Background" Value="#FEF2F2"/>
                                         <Setter TargetName="TransportTxt" Property="Foreground" Value="#DC2626"/>
-                                        <Setter TargetName="StatusTxt" Property="Foreground" Value="#DC2626"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding IsPendingBackfill}" Value="True">
                                         <Setter TargetName="TransportPill" Property="Background" Value="#FEF3C7"/>
                                         <Setter TargetName="TransportTxt" Property="Foreground" Value="#B45309"/>
-                                        <Setter TargetName="StatusTxt" Property="Foreground" Value="#B45309"/>
                                     </DataTrigger>
                                     <Trigger SourceName="ItemCard" Property="IsMouseOver" Value="True">
                                         <Setter TargetName="ItemCard" Property="Background" Value="#FCFDFE"/>
@@ -1323,7 +1328,7 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- Category 3: Security & Encryption -->
+                            <!-- Category 3: Relay Service Toggle -->
                             <Border Background="{StaticResource SurfaceBrush}"
                                     BorderBrush="{StaticResource BorderSubtleBrush}"
                                     BorderThickness="1"
@@ -1332,109 +1337,166 @@
                                     Margin="0,0,0,12"
                                     Effect="{StaticResource CardShadow}">
                                 <StackPanel>
-                                    <TextBlock Text="安全与加密"
+                                    <TextBlock Text="跨网中转"
                                                FontSize="14"
                                                FontWeight="SemiBold"
                                                Foreground="{StaticResource TextPrimaryBrush}"
                                                Margin="0,0,0,12"/>
 
-                                    <TextBlock Text="同步密钥（同组设备保持一致，AES-256-GCM 端到端加密）" Style="{StaticResource FieldLabel}"/>
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="SyncKeyBox"
-                                                 Grid.Column="0"
+                                    <Border Background="#F8FAFC"
+                                            BorderBrush="#E8EDF5"
+                                            BorderThickness="1"
+                                            CornerRadius="11"
+                                            Padding="12,10">
+                                        <CheckBox x:Name="RelayEnabledCheck"
+                                                  Style="{StaticResource ToggleSwitch}"
+                                                  Checked="OnRelayEnabledChanged"
+                                                  Unchecked="OnRelayEnabledChanged">
+                                            <StackPanel>
+                                                <TextBlock Text="启用跨网中转服务" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
+                                                <TextBlock Text="关闭时仅使用局域网直连；开启后可在移动网络或跨局域网下经中转站加密同步" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                        </CheckBox>
+                                    </Border>
+
+                                    <StackPanel x:Name="RelayConfigPanel" Visibility="Collapsed" Margin="0,12,0,0">
+                                        <TextBlock Text="中转服务地址" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox x:Name="RelayUrlBox"
                                                  Style="{StaticResource ModernTextBox}"
-                                                 Tag="至少 8 位同步密钥"
-                                                 FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"/>
-                                        <Button Grid.Column="1"
-                                                Content="随机生成"
-                                                Style="{StaticResource PillButton}"
-                                                Height="38"
-                                                Margin="8,0,0,0"
-                                                Click="OnRegenerateKeyClick"/>
-                                    </Grid>
+                                                 Tag="如 wss://clip.example.com/ws"
+                                                 Margin="0,0,0,12"/>
+
+                                        <TextBlock Text="中转访问令牌（可选）" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox x:Name="RelayTokenBox"
+                                                 Style="{StaticResource ModernTextBox}"
+                                                 Tag="仅 VPS 设置了 CLIPSYNC_ACCESS_TOKEN 时填写"/>
+                                    </StackPanel>
                                 </StackPanel>
                             </Border>
 
-                            <!-- Category 4: Network & Relay -->
+                            <!-- Category 4: Collapsible Advanced Settings -->
                             <Border Background="{StaticResource SurfaceBrush}"
                                     BorderBrush="{StaticResource BorderSubtleBrush}"
                                     BorderThickness="1"
                                     CornerRadius="14"
-                                    Padding="18,15"
                                     Effect="{StaticResource CardShadow}">
                                 <StackPanel>
-                                    <TextBlock Text="网络与中转"
-                                               FontSize="14"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource TextPrimaryBrush}"
-                                               Margin="0,0,0,12"/>
+                                    <Button Background="Transparent"
+                                            BorderThickness="0"
+                                            Padding="18,15"
+                                            HorizontalContentAlignment="Stretch"
+                                            Cursor="Hand"
+                                            Click="OnToggleAdvancedSettingsClick">
+                                        <Button.Template>
+                                            <ControlTemplate TargetType="Button">
+                                                <Border x:Name="AdvHeaderBg"
+                                                        Background="{TemplateBinding Background}"
+                                                        CornerRadius="14"
+                                                        Padding="{TemplateBinding Padding}">
+                                                    <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="AdvHeaderBg" Property="Background" Value="#F8FAFC"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Button.Template>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="高级选项"
+                                                           FontSize="14"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{StaticResource TextPrimaryBrush}"/>
+                                                <TextBlock Text="同步密钥、局域网端口与运行日志"
+                                                           FontSize="11.5"
+                                                           Foreground="{StaticResource TextMutedBrush}"
+                                                           Margin="0,3,0,0"/>
+                                            </StackPanel>
+                                            <TextBlock x:Name="AdvancedChevronIcon"
+                                                       Grid.Column="1"
+                                                       Text="&#xE70D;"
+                                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                       FontSize="12"
+                                                       Foreground="#64748B"
+                                                       VerticalAlignment="Center"/>
+                                        </Grid>
+                                    </Button>
 
-                                    <TextBlock Text="中转服务地址（可选，跨网或 5G 时使用）" Style="{StaticResource FieldLabel}"/>
-                                    <TextBox x:Name="RelayUrlBox"
-                                             Style="{StaticResource ModernTextBox}"
-                                             Tag="如 wss://clip.example.com/ws（留空仅局域网直连）"
-                                             Margin="0,0,0,12"/>
+                                    <StackPanel x:Name="AdvancedSettingsPanel" Visibility="Collapsed" Margin="18,0,18,16">
+                                        <Border Height="1" Background="#E8EDF5" Margin="0,0,0,14"/>
 
-                                    <TextBlock Text="中转访问令牌（可选）" Style="{StaticResource FieldLabel}"/>
-                                    <TextBox x:Name="RelayTokenBox"
-                                             Style="{StaticResource ModernTextBox}"
-                                             Tag="仅 VPS 设置了 CLIPSYNC_ACCESS_TOKEN 时填写"
-                                             Margin="0,0,0,12"/>
+                                        <TextBlock Text="同步密钥（同组设备保持一致，AES-256-GCM 端到端加密）" Style="{StaticResource FieldLabel}"/>
+                                        <Grid Margin="0,0,0,14">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox x:Name="SyncKeyBox"
+                                                     Grid.Column="0"
+                                                     Style="{StaticResource ModernTextBox}"
+                                                     Tag="至少 8 位同步密钥"
+                                                     FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"/>
+                                            <Button Grid.Column="1"
+                                                    Content="随机生成"
+                                                    Style="{StaticResource PillButton}"
+                                                    Height="38"
+                                                    Margin="8,0,0,0"
+                                                    Click="OnRegenerateKeyClick"/>
+                                        </Grid>
 
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="12"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0">
-                                            <TextBlock Text="局域网 WS 端口" Style="{StaticResource FieldLabel}"/>
-                                            <TextBox x:Name="LanWsPortBox" Style="{StaticResource ModernTextBox}" Tag="19527"/>
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="2">
-                                            <TextBlock Text="局域网 UDP 发现端口" Style="{StaticResource FieldLabel}"/>
-                                            <TextBox x:Name="LanUdpPortBox" Style="{StaticResource ModernTextBox}" Tag="19528"/>
-                                        </StackPanel>
-                                    </Grid>
-                                </StackPanel>
-                            </Border>
+                                        <Grid Margin="0,0,0,14">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="12"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="局域网 WS 端口" Style="{StaticResource FieldLabel}"/>
+                                                <TextBox x:Name="LanWsPortBox" Style="{StaticResource ModernTextBox}" Tag="19527"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="局域网 UDP 发现端口" Style="{StaticResource FieldLabel}"/>
+                                                <TextBox x:Name="LanUdpPortBox" Style="{StaticResource ModernTextBox}" Tag="19528"/>
+                                            </StackPanel>
+                                        </Grid>
 
-                            <!-- Category 5: Diagnostics & Daily Logs -->
-                            <Border Background="{StaticResource SurfaceBrush}"
-                                    BorderBrush="{StaticResource BorderSubtleBrush}"
-                                    BorderThickness="1"
-                                    CornerRadius="14"
-                                    Padding="18,15"
-                                    Margin="0,12,0,0"
-                                    Effect="{StaticResource CardShadow}">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
-                                        <TextBlock Text="运行日志"
-                                                   FontSize="14"
-                                                   FontWeight="SemiBold"
-                                                   Foreground="{StaticResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="按天记录连接、传输与异常堆栈（不记录密钥与剪贴板明文），每日自动清理旧日志。"
-                                                   FontSize="11.5"
-                                                   Foreground="{StaticResource TextMutedBrush}"
-                                                   TextWrapping="Wrap"
-                                                   Margin="0,4,0,0"/>
+                                        <Border Background="#F8FAFC"
+                                                BorderBrush="#E8EDF5"
+                                                BorderThickness="1"
+                                                CornerRadius="11"
+                                                Padding="12,10">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                                    <TextBlock Text="运行日志"
+                                                               FontSize="12.5"
+                                                               FontWeight="Medium"
+                                                               Foreground="#1E293B"/>
+                                                    <TextBlock Text="按天记录连接、传输与异常堆栈（不记录密钥与剪贴板明文），每日自动清理旧日志。"
+                                                               FontSize="11"
+                                                               Foreground="#8A94A6"
+                                                               TextWrapping="Wrap"
+                                                               Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                                <Button Grid.Column="1"
+                                                        Content="打开日志目录"
+                                                        Style="{StaticResource PillButton}"
+                                                        Height="32"
+                                                        Padding="11,0"
+                                                        VerticalAlignment="Center"
+                                                        Click="OnOpenLogDirClick"/>
+                                            </Grid>
+                                        </Border>
                                     </StackPanel>
-                                    <Button Grid.Column="1"
-                                            Content="打开日志目录"
-                                            Style="{StaticResource PillButton}"
-                                            Height="34"
-                                            Padding="12,0"
-                                            VerticalAlignment="Center"
-                                            Click="OnOpenLogDirClick"/>
-                                </Grid>
+                                </StackPanel>
                             </Border>
                         </StackPanel>
                     </ScrollViewer>

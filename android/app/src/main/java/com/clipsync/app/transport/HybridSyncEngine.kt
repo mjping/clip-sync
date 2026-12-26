@@ -52,6 +52,7 @@ enum class StatusLevel {
     LanDirect,
     RelayOnline,
     Connecting,
+    Idle,
     Paused,
     Error
 }
@@ -104,7 +105,6 @@ class HybridSyncEngine(
     @Volatile
     private var relayClient: ManagedWsClient? = null
 
-    private var discoveryJob: Job? = null
     private var networkCallbackRegistered = false
 
     private val _status = MutableStateFlow(
@@ -130,7 +130,8 @@ class HybridSyncEngine(
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                scope.launch { probeLanPeersNow() }
+                lanClients.values.forEach { it.triggerImmediateReconnect() }
+                emitStatus()
             }
         }
 
@@ -161,12 +162,13 @@ class HybridSyncEngine(
         }
         keys = derived
 
-        // Start Relay client if configured
-        if (config.relayUrl.startsWith("ws://", ignoreCase = true) ||
-            config.relayUrl.startsWith("wss://", ignoreCase = true)
+        // Start Relay client only when relay switch is enabled and URL is valid
+        val effectiveRelayUrl = config.effectiveRelayUrl
+        if (effectiveRelayUrl.startsWith("ws://", ignoreCase = true) ||
+            effectiveRelayUrl.startsWith("wss://", ignoreCase = true)
         ) {
             val client = createManagedClient(
-                endpointUrl = config.relayUrl.trim(),
+                endpointUrl = effectiveRelayUrl,
                 derived = derived,
                 config = config,
                 isLanDirect = false
@@ -181,16 +183,6 @@ class HybridSyncEngine(
             ensureLanClient(preferredEndpoint, derived, config)
         }
 
-        // Periodic lightweight LAN scan (populates device list without blindly connecting to unselected PCs)
-        discoveryJob = scope.launch {
-            while (isActive) {
-                if (isOnWifi() && !hasReadyLanClient()) {
-                    probeLanPeersNow()
-                }
-                delay(15_000L)
-            }
-        }
-
         emitStatus()
         emitDiscoveredDevices()
     }
@@ -199,6 +191,7 @@ class HybridSyncEngine(
         scope.launch {
             if (_isScanningLan.value) return@launch
             _isScanningLan.value = true
+            emitStatus()
             try {
                 val config = configStore.current
                 val localGroupId = keys?.groupId ?: ""
@@ -215,6 +208,7 @@ class HybridSyncEngine(
                 emitDiscoveredDevices()
             } finally {
                 _isScanningLan.value = false
+                emitStatus()
             }
         }
     }
@@ -286,9 +280,11 @@ class HybridSyncEngine(
                 localDeviceName = config.deviceName,
                 onSasCodeReady = onSasCodeReady
             )
+            val incomingRelayUrl = secrets.relayUrl.trim()
             val updated = config.copy(
                 syncKey = secrets.syncKey.trim(),
-                relayUrl = secrets.relayUrl.trim().ifBlank { config.relayUrl },
+                relayEnabled = incomingRelayUrl.isNotBlank(),
+                relayUrl = incomingRelayUrl.ifBlank { config.relayUrl },
                 relayToken = secrets.relayToken.trim().ifBlank { config.relayToken },
                 lanHint = device.endpoint
             )
@@ -314,10 +310,7 @@ class HybridSyncEngine(
     fun triggerReconnectAndProbe() {
         relayClient?.triggerImmediateReconnect()
         lanClients.values.forEach { it.triggerImmediateReconnect() }
-        scope.launch {
-            if (isOnWifi()) probeLanPeersNow()
-            emitStatus()
-        }
+        emitStatus()
     }
 
     fun publishLocalCapture(captured: LocalCapturedClip) {
@@ -473,7 +466,7 @@ class HybridSyncEngine(
                 imageFilePath = savedFile?.absolutePath,
                 byteSize = payload.data.size,
                 transportLabel = "发送中",
-                statusLabel = "发送中..."
+                statusLabel = "发送中"
             )
         )
 
@@ -481,43 +474,24 @@ class HybridSyncEngine(
         val isStillLatest = synchronized(latestGate) { latestEnvelope?.eventId == eventId }
         when {
             delivery.ackedLanCount > 0 && delivery.sentToRelay ->
-                historyStore.updateStatus(eventId, "局域网+中转", "已同步")
+                historyStore.updateStatus(eventId, "局域网", "已同步")
             delivery.ackedLanCount > 0 ->
-                historyStore.updateStatus(eventId, "局域网", "已直连送达")
+                historyStore.updateStatus(eventId, "局域网", "已同步")
             delivery.sentToRelay && delivery.relayPeerCount > 0 ->
-                historyStore.updateStatus(eventId, "中转", "已中转发送")
+                historyStore.updateStatus(eventId, "中转", "已同步")
             delivery.sentToRelay ->
                 if (isStillLatest) {
-                    historyStore.updateStatus(eventId, "中转", "已缓存(待补发)", isError = false, isPendingBackfill = true)
+                    historyStore.updateStatus(eventId, "中转", "待补发", isError = false, isPendingBackfill = true)
                 } else {
-                    historyStore.updateStatus(eventId, "中转", HistoryStore.supersededStatusFor("中转"), isError = true)
+                    historyStore.updateStatus(eventId, "中转", "未同步", isError = true)
                 }
             else ->
                 if (isStillLatest) {
-                    historyStore.updateStatus(eventId, "离线", "待重连补发", isError = false, isPendingBackfill = true)
+                    historyStore.updateStatus(eventId, "离线", "待补发", isError = false, isPendingBackfill = true)
                 } else {
-                    historyStore.updateStatus(eventId, "离线", HistoryStore.supersededStatusFor("离线"), isError = true)
+                    historyStore.updateStatus(eventId, "离线", "未同步", isError = true)
                 }
         }
-    }
-
-    private suspend fun probeLanPeersNow() {
-        val config = configStore.current
-        if (!isOnWifi()) return
-
-        val localGroupId = keys?.groupId ?: ""
-        val scanned = lanDiscovery.scanOpenLanDevices(
-            deviceId = config.deviceId,
-            deviceName = config.deviceName,
-            localGroupId = localGroupId,
-            udpPort = config.lanUdpPort,
-            timeoutMs = 1_800L
-        )
-        for (d in scanned) {
-            rawScannedDevices[d.deviceId] = d
-        }
-        emitDiscoveredDevices()
-        emitStatus()
     }
 
     private fun emitDiscoveredDevices() {
@@ -591,7 +565,7 @@ class HybridSyncEngine(
             deviceId = config.deviceId,
             deviceName = config.deviceName,
             isLanDirect = isLanDirect,
-            relayToken = if (isLanDirect) null else config.relayToken,
+            relayToken = if (isLanDirect) null else config.effectiveRelayToken.ifBlank { null },
             getLatestLocalMeta = {
                 synchronized(latestGate) { Pair(latestEnvelope?.eventId, latestEnvelope?.ts ?: 0L) }
             },
@@ -696,7 +670,7 @@ class HybridSyncEngine(
                         historyStore.resolvePendingBackfill(
                             eventId = localLatest.eventId,
                             transportLabel = transportLabel,
-                            statusLabel = "重连已补发",
+                            statusLabel = "已同步",
                             isError = false,
                             keepPendingBackfill = false
                         )
@@ -704,7 +678,7 @@ class HybridSyncEngine(
                         historyStore.resolvePendingBackfill(
                             eventId = localLatest.eventId,
                             transportLabel = "中转",
-                            statusLabel = "已缓存(待补发)",
+                            statusLabel = "待补发",
                             isError = false,
                             keepPendingBackfill = true
                         )
@@ -714,7 +688,7 @@ class HybridSyncEngine(
                 historyStore.resolvePendingBackfill(
                     eventId = localLatest.eventId,
                     transportLabel = null,
-                    statusLabel = "已过期未补发",
+                    statusLabel = "未同步",
                     isError = true,
                     keepPendingBackfill = false
                 )
@@ -792,7 +766,7 @@ class HybridSyncEngine(
                     imageFilePath = savedFile?.absolutePath,
                     byteSize = payload.data.size,
                     transportLabel = transportLabel,
-                    statusLabel = "已静默写入剪贴板"
+                    statusLabel = "已同步"
                 )
             )
         } catch (t: Throwable) {
@@ -842,7 +816,7 @@ class HybridSyncEngine(
         historyStore.resolvePendingBackfill(
             eventId = ack.eventId,
             transportLabel = transportLabel,
-            statusLabel = "已补发送达",
+            statusLabel = "已同步",
             isError = false,
             keepPendingBackfill = false
         )
@@ -899,15 +873,57 @@ class HybridSyncEngine(
             return
         }
 
+        if (_isScanningLan.value) {
+            _status.value = SyncStatusSnapshot(
+                StatusLevel.Connecting,
+                "扫描局域网中...",
+                "正在扫描同局域网设备",
+                derived.groupId
+            )
+            return
+        }
+
+        if (lanClients.isNotEmpty()) {
+            if (!isOnWifi()) {
+                _status.value = SyncStatusSnapshot(
+                    StatusLevel.Idle,
+                    "未连接",
+                    "当前未连接 Wi-Fi，可在设置中开启跨网中转",
+                    derived.groupId
+                )
+            } else {
+                _status.value = SyncStatusSnapshot(
+                    StatusLevel.Connecting,
+                    "重连中...",
+                    "正在连接上次选择的电脑，也可到「配对」页切换设备",
+                    derived.groupId
+                )
+            }
+            return
+        }
+
+        if (!isOnWifi()) {
+            _status.value = SyncStatusSnapshot(
+                StatusLevel.Idle,
+                "未连接",
+                "当前未连接 Wi-Fi，可在设置中开启跨网中转",
+                derived.groupId
+            )
+            return
+        }
+
+        val discoveredCount = rawScannedDevices.size
         _status.value = SyncStatusSnapshot(
-            StatusLevel.Connecting,
-            "搜索局域网电脑中...",
-            if (isOnWifi()) "当前未配置中转，正在探测局域网 Windows 端" else "当前不在 Wi-Fi，请配置中转地址支持 5G 同步",
+            StatusLevel.Idle,
+            if (discoveredCount > 0) "未连接" else "局域网待机",
+            if (discoveredCount > 0) {
+                "已发现 $discoveredCount 台局域网设备，请在「配对」页选择连接"
+            } else {
+                "当前未连接电脑，可在「配对」页扫描并选择设备"
+            },
             derived.groupId
         )
     }
-
-    private fun hasReadyLanClient(): Boolean = lanClients.values.any { it.isReady }
 
     private fun isOnWifi(): Boolean {
         return runCatching {
@@ -944,8 +960,6 @@ class HybridSyncEngine(
 
     private fun stopClientsOnly() {
         fileStreamManager.cancelAllAndCleanup()
-        discoveryJob?.cancel()
-        discoveryJob = null
         relayClient?.stop()
         relayClient = null
         for (c in lanClients.values) c.stop()

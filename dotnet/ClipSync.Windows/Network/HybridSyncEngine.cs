@@ -115,7 +115,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _settings.DeviceName,
             _keys,
             GetLatestEnvelope,
-            () => new PairSecretsPayload(_settings.SyncKey, _settings.RelayUrl, _settings.RelayToken),
+            () => new PairSecretsPayload(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken),
             _pairApprovalHandler);
         _lanServer.PeersChanged += () =>
         {
@@ -157,8 +157,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         _udpDiscovery.OpenPeerDiscovered += OnLanPeerDiscovered;
         _udpDiscovery.Start();
 
-        if (!string.IsNullOrWhiteSpace(_settings.RelayUrl) &&
-            Uri.TryCreate(_settings.RelayUrl.Trim(), UriKind.Absolute, out var relayUri) &&
+        if (!string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl) &&
+            Uri.TryCreate(_settings.EffectiveRelayUrl, UriKind.Absolute, out var relayUri) &&
             relayUri.Scheme is "ws" or "wss")
         {
             _relayClient = new ManagedWsClient(
@@ -167,7 +167,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 _settings.DeviceId,
                 _settings.DeviceName,
                 isLanDirect: false,
-                _settings.RelayToken,
+                _settings.EffectiveRelayToken,
                 GetLatestMetaTuple);
             _relayClient.StateChanged += (_, _) => EmitStatus();
             _relayClient.PeersChanged += peers =>
@@ -262,7 +262,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         return new SyncStatusSnapshot(
             TrayStatusLevel.Idle,
             "局域网待机",
-            lanEndpoint is not null ? $"监听 {lanEndpoint}，等待手机扫码/自动发现" : "未配置中转，等待局域网设备接入",
+            lanEndpoint is not null ? $"监听 {lanEndpoint}，等待设备配对或接入" : "未开启中转，等待局域网设备接入",
             _keys.GroupId,
             lanEndpoint);
     }
@@ -301,39 +301,34 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             cachedImgPath,
             payload.Data.Length,
             "发送中",
-            "发送中...");
+            "发送中");
         HistoryAdded?.Invoke(historyItem);
 
         // 1~3. Deliver over LAN with fast Relay failover
         var delivery = await DeliverEnvelopeAsync(envelope, payload.Kind).ConfigureAwait(false);
 
         // 4. Update history status cleanly (only the latest envelope can be backfilled on reconnect)
-        if (delivery.AckedLanCount > 0 && delivery.SentToRelay)
-        {
-            historyItem.TransportLabel = "局域网+中转";
-            historyItem.StatusLabel = "已同步";
-        }
-        else if (delivery.AckedLanCount > 0)
+        if (delivery.AckedLanCount > 0)
         {
             historyItem.TransportLabel = "局域网";
-            historyItem.StatusLabel = "已直连送达";
+            historyItem.StatusLabel = "已同步";
         }
         else if (delivery.SentToRelay && delivery.RelayPeerCount > 0)
         {
             historyItem.TransportLabel = "中转";
-            historyItem.StatusLabel = "已中转发送";
+            historyItem.StatusLabel = "已同步";
         }
         else if (delivery.SentToRelay)
         {
-            ApplyPendingOrSupersededStatus(historyItem, "中转", "已缓存(待补发)");
+            ApplyPendingOrSupersededStatus(historyItem, "中转", "待补发");
         }
         else if (delivery.LanTargetCount == 0 && _relayClient is null)
         {
-            ApplyPendingOrSupersededStatus(historyItem, "本地", "待接入补发");
+            ApplyPendingOrSupersededStatus(historyItem, "本地", "待补发");
         }
         else
         {
-            ApplyPendingOrSupersededStatus(historyItem, "离线", "待重连补发");
+            ApplyPendingOrSupersededStatus(historyItem, "离线", "待补发");
         }
     }
 
@@ -501,7 +496,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 cachedImgPath,
                 payload.Data.Length,
                 transportLabel,
-                "已写入剪贴板"));
+                "已同步"));
 
             RemoteClipboardArrived?.Invoke(payload, transportLabel);
         }
@@ -569,14 +564,14 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 {
                     var hasOnlinePeer = isLanDirect || (authOk.Peers?.Count ?? 0) > 0;
                     if (hasOnlinePeer)
-                        ResolvePendingBackfill(localLatest.EventId, transportLabel, "重连已补发", isError: false, keepPending: false);
+                        ResolvePendingBackfill(localLatest.EventId, transportLabel, "已同步", isError: false, keepPending: false);
                     else
-                        ResolvePendingBackfill(localLatest.EventId, "中转", "已缓存(待补发)", isError: false, keepPending: true);
+                        ResolvePendingBackfill(localLatest.EventId, "中转", "待补发", isError: false, keepPending: true);
                 }
             }
             else
             {
-                ResolvePendingBackfill(localLatest.EventId, null, "已过期未补发", isError: true, keepPending: false);
+                ResolvePendingBackfill(localLatest.EventId, null, "未同步", isError: true, keepPending: false);
             }
         }
     }
@@ -756,7 +751,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var key = $"{ack.EventId}|{ack.ReceiverId}";
         if (_pendingAcks.TryRemove(key, out var tcs))
             tcs.TrySetResult(true);
-        ResolvePendingBackfill(ack.EventId, transportLabel, "已补发送达", isError: false, keepPending: false);
+        ResolvePendingBackfill(ack.EventId, transportLabel, "已同步", isError: false, keepPending: false);
     }
 
     private HashSet<string> GetConnectedLanPeerIds()
@@ -867,8 +862,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         lock (_latestGate) return (_latestEnvelope?.EventId, _latestEnvelope?.Ts ?? 0);
     }
 
-    private static string SupersededStatusFor(string transportLabel) =>
-        transportLabel == "中转" ? "未送达(已覆盖)" : "未发送(已覆盖)";
+    private static string SupersededStatusFor(string transportLabel) => "未同步";
 
     private void ApplyPendingOrSupersededStatus(SyncHistoryItem item, string transportLabel, string pendingStatus)
     {

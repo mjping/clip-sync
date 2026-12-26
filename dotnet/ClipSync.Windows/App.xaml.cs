@@ -198,12 +198,14 @@ public partial class App : System.Windows.Application
 
             _mainWindow?.ShowOutboundPairBanner(null);
 
+            var incomingRelayUrl = secrets.RelayUrl?.Trim() ?? string.Empty;
             var updated = new AppSettings
             {
                 DeviceId = _settings.DeviceId,
                 DeviceName = _settings.DeviceName,
                 SyncKey = secrets.SyncKey,
-                RelayUrl = string.IsNullOrWhiteSpace(secrets.RelayUrl) ? _settings.RelayUrl : secrets.RelayUrl,
+                RelayEnabled = !string.IsNullOrWhiteSpace(incomingRelayUrl),
+                RelayUrl = string.IsNullOrWhiteSpace(incomingRelayUrl) ? _settings.RelayUrl : incomingRelayUrl,
                 RelayToken = string.IsNullOrWhiteSpace(secrets.RelayToken) ? _settings.RelayToken : secrets.RelayToken,
                 LanWsPort = _settings.LanWsPort,
                 LanUdpPort = _settings.LanUdpPort,
@@ -248,7 +250,7 @@ public partial class App : System.Windows.Application
 
     private async void OnSettingsSaved(AppSettings updated)
     {
-        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayConfigured={!string.IsNullOrWhiteSpace(updated.RelayUrl)}");
+        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}");
         _settings = updated;
         AutoStartHelper.SetEnabled(_settings.AutoStart);
         AppSettingsStore.Save(_settings);

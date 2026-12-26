@@ -876,8 +876,9 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- Battery Keep-Alive Card -->
+                <!-- Battery Keep-Alive Card (auto-hidden once battery optimization is ignored) -->
                 <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardBatteryWhitelist"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     app:cardBackgroundColor="@color/surface_card"
@@ -1113,7 +1114,7 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- Category 2: Security & Network -->
+                <!-- Category 2: Relay Switch -->
                 <com.google.android.material.card.MaterialCardView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -1133,177 +1134,243 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginBottom="12dp"
-                            android:text="安全与网络配置"
+                            android:layout_marginBottom="10dp"
+                            android:text="跨网中转"
                             android:textColor="@color/text_primary"
                             android:textSize="14.5sp"
                             android:textStyle="bold" />
 
-                        <com.google.android.material.textfield.TextInputLayout
-                            style="@style/Widget.ClipSync.TextInputLayout"
+                        <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginBottom="10dp"
-                            android:hint="同步密钥（端到端加密）">
+                            android:background="@drawable/bg_soft_container"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="14dp"
+                            android:paddingVertical="4dp">
 
-                            <com.google.android.material.textfield.TextInputEditText
-                                android:id="@+id/etSyncKey"
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switchRelayEnabled"
+                                style="@style/Widget.ClipSync.Switch"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:fontFamily="monospace"
-                                android:singleLine="true"
-                                android:textColor="@color/text_primary"
-                                android:textSize="13.5sp" />
-                        </com.google.android.material.textfield.TextInputLayout>
-
-                        <com.google.android.material.textfield.TextInputLayout
-                            style="@style/Widget.ClipSync.TextInputLayout"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginBottom="10dp"
-                            android:hint="中转服务地址（可选，如 wss://clip.example.com/ws）">
-
-                            <com.google.android.material.textfield.TextInputEditText
-                                android:id="@+id/etRelayUrl"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:singleLine="true"
-                                android:textColor="@color/text_primary"
-                                android:textSize="13.5sp" />
-                        </com.google.android.material.textfield.TextInputLayout>
-
-                        <com.google.android.material.textfield.TextInputLayout
-                            style="@style/Widget.ClipSync.TextInputLayout"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginBottom="10dp"
-                            android:hint="中转访问令牌（可选）">
-
-                            <com.google.android.material.textfield.TextInputEditText
-                                android:id="@+id/etRelayToken"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:singleLine="true"
-                                android:textColor="@color/text_primary"
-                                android:textSize="13.5sp" />
-                        </com.google.android.material.textfield.TextInputLayout>
-
-                        <com.google.android.material.textfield.TextInputLayout
-                            style="@style/Widget.ClipSync.TextInputLayout"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginBottom="14dp"
-                            android:hint="局域网电脑地址（可选，如 192.168.1.10:19527）">
-
-                            <com.google.android.material.textfield.TextInputEditText
-                                android:id="@+id/etLanHint"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:singleLine="true"
-                                android:textColor="@color/text_primary"
-                                android:textSize="13.5sp" />
-                        </com.google.android.material.textfield.TextInputLayout>
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnSaveSettings"
-                            style="@style/Widget.Material3.Button.UnelevatedButton"
-                            android:layout_width="match_parent"
-                            android:layout_height="46dp"
-                            android:insetTop="0dp"
-                            android:insetBottom="0dp"
-                            android:text="保存设置并重连"
-                            android:textColor="#FFFFFF"
-                            android:textSize="14sp"
-                            android:textStyle="bold"
-                            app:backgroundTint="@color/accent_emerald"
-                            app:cornerRadius="12dp" />
-                    </LinearLayout>
-                </com.google.android.material.card.MaterialCardView>
-
-                <!-- Category 3: File Receive Info -->
-                <com.google.android.material.card.MaterialCardView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    app:cardBackgroundColor="@color/surface_card"
-                    app:cardCornerRadius="18dp"
-                    app:cardElevation="0.5dp"
-                    app:strokeColor="@color/border_subtle"
-                    app:strokeWidth="1dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:padding="16dp">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="文件接收说明"
-                            android:textColor="@color/text_primary"
-                            android:textSize="14sp"
-                            android:textStyle="bold" />
+                                android:checked="false"
+                                android:text="启用跨网中转服务" />
+                        </LinearLayout>
 
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:text="电脑端发来的文件会自动保存至系统公共目录 Download/ClipSync，可在手机文件管理中直接查看；支持流式大文件传输（无大小上限）。"
+                            android:layout_marginTop="6dp"
+                            android:text="关闭时仅使用局域网直连；开启后可在移动网络或不同局域网下经中转站加密同步。"
                             android:textColor="@color/text_muted"
-                            android:textSize="12sp" />
-                    </LinearLayout>
-                </com.google.android.material.card.MaterialCardView>
+                            android:textSize="11.5sp" />
 
-                <!-- Category 4: Diagnostics & Daily Logs -->
-                <com.google.android.material.card.MaterialCardView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    app:cardBackgroundColor="@color/surface_card"
-                    app:cardCornerRadius="18dp"
-                    app:cardElevation="0.5dp"
-                    app:strokeColor="@color/border_subtle"
-                    app:strokeWidth="1dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:padding="16dp">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="运行日志"
-                            android:textColor="@color/text_primary"
-                            android:textSize="14sp"
-                            android:textStyle="bold" />
-
-                        <TextView
+                        <LinearLayout
+                            android:id="@+id/layoutRelayFields"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:text="按天记录连接、传输与异常堆栈（不记录密钥与剪贴板明文），每日自动清理旧日志。"
-                            android:textColor="@color/text_muted"
-                            android:textSize="12sp" />
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnShareTodayLog"
-                            style="@style/Widget.Material3.Button.OutlinedButton"
-                            android:layout_width="match_parent"
-                            android:layout_height="40dp"
                             android:layout_marginTop="12dp"
-                            android:insetTop="0dp"
-                            android:insetBottom="0dp"
-                            android:text="导出 / 分享今日日志"
-                            android:textColor="@color/text_primary"
-                            android:textSize="13sp"
-                            app:backgroundTint="@color/surface_card"
-                            app:cornerRadius="11dp"
-                            app:strokeColor="@color/border_subtle"
-                            app:strokeWidth="1dp" />
+                            android:orientation="vertical"
+                            android:visibility="gone">
+
+                            <com.google.android.material.textfield.TextInputLayout
+                                style="@style/Widget.ClipSync.TextInputLayout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="10dp"
+                                android:hint="中转服务地址（如 wss://clip.example.com/ws）">
+
+                                <com.google.android.material.textfield.TextInputEditText
+                                    android:id="@+id/etRelayUrl"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:singleLine="true"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="13.5sp" />
+                            </com.google.android.material.textfield.TextInputLayout>
+
+                            <com.google.android.material.textfield.TextInputLayout
+                                style="@style/Widget.ClipSync.TextInputLayout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:hint="中转访问令牌（可选）">
+
+                                <com.google.android.material.textfield.TextInputEditText
+                                    android:id="@+id/etRelayToken"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:singleLine="true"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="13.5sp" />
+                            </com.google.android.material.textfield.TextInputLayout>
+                        </LinearLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
+
+                <!-- Category 3: Collapsible Advanced Settings -->
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="14dp"
+                    app:cardBackgroundColor="@color/surface_card"
+                    app:cardCornerRadius="18dp"
+                    app:cardElevation="0.5dp"
+                    app:strokeColor="@color/border_subtle"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical">
+
+                        <LinearLayout
+                            android:id="@+id/headerAdvancedSettings"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:background="?attr/selectableItemBackground"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:padding="16dp">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="高级选项"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14.5sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="2dp"
+                                    android:text="同步密钥、局域网地址、文件目录说明与运行日志"
+                                    android:textColor="@color/text_muted"
+                                    android:textSize="11.5sp" />
+                            </LinearLayout>
+
+                            <ImageView
+                                android:id="@+id/ivAdvancedChevron"
+                                android:layout_width="20dp"
+                                android:layout_height="20dp"
+                                android:contentDescription="展开或收起高级选项"
+                                android:src="@drawable/ic_chevron_down" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:id="@+id/layoutAdvancedSettings"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="16dp"
+                            android:paddingBottom="16dp"
+                            android:visibility="gone">
+
+                            <View
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:layout_marginBottom="14dp"
+                                android:background="@color/border_subtle" />
+
+                            <com.google.android.material.textfield.TextInputLayout
+                                style="@style/Widget.ClipSync.TextInputLayout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="10dp"
+                                android:hint="同步密钥（端到端加密）">
+
+                                <com.google.android.material.textfield.TextInputEditText
+                                    android:id="@+id/etSyncKey"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:fontFamily="monospace"
+                                    android:singleLine="true"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="13.5sp" />
+                            </com.google.android.material.textfield.TextInputLayout>
+
+                            <com.google.android.material.textfield.TextInputLayout
+                                style="@style/Widget.ClipSync.TextInputLayout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="12dp"
+                                android:hint="指定局域网电脑地址（可选，如 192.168.1.10:19527）">
+
+                                <com.google.android.material.textfield.TextInputEditText
+                                    android:id="@+id/etLanHint"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:singleLine="true"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="13.5sp" />
+                            </com.google.android.material.textfield.TextInputLayout>
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="12dp"
+                                android:background="@drawable/bg_soft_container"
+                                android:padding="11dp"
+                                android:text="文件接收目录：Download/ClipSync（流式传输，无文件大小上限）"
+                                android:textColor="@color/text_secondary"
+                                android:textSize="11.5sp" />
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="运行日志"
+                                android:textColor="@color/text_secondary"
+                                android:textSize="12.5sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:text="按天记录连接、传输与异常堆栈（不记录密钥与剪贴板明文），每日自动清理旧日志。"
+                                android:textColor="@color/text_muted"
+                                android:textSize="11.5sp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnShareTodayLog"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="match_parent"
+                                android:layout_height="40dp"
+                                android:layout_marginTop="10dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="导出 / 分享今日日志"
+                                android:textColor="@color/text_primary"
+                                android:textSize="13sp"
+                                app:backgroundTint="@color/surface_card"
+                                app:cornerRadius="11dp"
+                                app:strokeColor="@color/border_subtle"
+                                app:strokeWidth="1dp" />
+                        </LinearLayout>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSaveSettings"
+                    style="@style/Widget.Material3.Button.UnelevatedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="46dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="保存设置并重连"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    app:backgroundTint="@color/accent_emerald"
+                    app:cornerRadius="12dp" />
             </LinearLayout>
         </ScrollView>
     </FrameLayout>

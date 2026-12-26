@@ -430,34 +430,34 @@ class ProtocolVectorsTest {
             )
 
             store.add(makeItem("e1"))
-            store.updateStatus("e1", "离线", "待重连补发", isError = false, isPendingBackfill = true)
+            store.updateStatus("e1", "离线", "待补发", isError = false, isPendingBackfill = true)
 
             store.add(makeItem("e2"))
             store.supersedePendingBackfill(exceptEventId = "e2")
-            store.updateStatus("e2", "离线", "待重连补发", isError = false, isPendingBackfill = true)
+            store.updateStatus("e2", "离线", "待补发", isError = false, isPendingBackfill = true)
 
             val afterSecond = store.items.value.associateBy { it.eventId }
-            assertEquals("未发送(已覆盖)", afterSecond["e1"]!!.statusLabel)
+            assertEquals("未同步", afterSecond["e1"]!!.statusLabel)
             assertTrue(afterSecond["e1"]!!.isError)
             assertFalse(afterSecond["e1"]!!.isPendingBackfill)
-            assertEquals("待重连补发", afterSecond["e2"]!!.statusLabel)
+            assertEquals("待补发", afterSecond["e2"]!!.statusLabel)
             assertFalse(afterSecond["e2"]!!.isError)
             assertTrue(afterSecond["e2"]!!.isPendingBackfill)
 
             // Reconnect backfill succeeds for e2
-            store.resolvePendingBackfill("e2", "局域网", "重连已补发", isError = false, keepPendingBackfill = false)
+            store.resolvePendingBackfill("e2", "局域网", "已同步", isError = false, keepPendingBackfill = false)
             val afterDeliver = store.items.value.associateBy { it.eventId }
             assertEquals("局域网", afterDeliver["e2"]!!.transportLabel)
-            assertEquals("重连已补发", afterDeliver["e2"]!!.statusLabel)
+            assertEquals("已同步", afterDeliver["e2"]!!.statusLabel)
             assertFalse(afterDeliver["e2"]!!.isError)
             assertFalse(afterDeliver["e2"]!!.isPendingBackfill)
 
             // Relay-cached item superseded by newer remote clip
             store.add(makeItem("e3"))
-            store.updateStatus("e3", "中转", "已缓存(待补发)", isError = false, isPendingBackfill = true)
+            store.updateStatus("e3", "中转", "待补发", isError = false, isPendingBackfill = true)
             store.supersedePendingBackfill(exceptEventId = "e4")
             val afterRemote = store.items.value.associateBy { it.eventId }
-            assertEquals("未送达(已覆盖)", afterRemote["e3"]!!.statusLabel)
+            assertEquals("未同步", afterRemote["e3"]!!.statusLabel)
             assertTrue(afterRemote["e3"]!!.isError)
             assertFalse(afterRemote["e3"]!!.isPendingBackfill)
 
@@ -477,7 +477,7 @@ class ProtocolVectorsTest {
 
             // Persistence & cold-reload normalizes stale pending backfill
             store.add(makeItem("stale-pending", ts = nowMs))
-            store.updateStatus("stale-pending", "离线", "待重连补发", isError = false, isPendingBackfill = true)
+            store.updateStatus("stale-pending", "离线", "待补发", isError = false, isPendingBackfill = true)
             val reloaded = HistoryStore(
                 imageDir = imageDir,
                 historyFile = historyFile,
@@ -488,7 +488,7 @@ class ProtocolVectorsTest {
             val reloadedPending = reloaded.items.value.first { it.eventId == "stale-pending" }
             assertFalse(reloadedPending.isPendingBackfill)
             assertTrue(reloadedPending.isError)
-            assertEquals("未发送", reloadedPending.statusLabel)
+            assertEquals("未同步", reloadedPending.statusLabel)
 
             // Retention 0 (forever) retains ancient records
             nowMs += 365L * 24L * 3_600_000L

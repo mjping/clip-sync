@@ -17,6 +17,7 @@ data class AppConfig(
     val deviceId: String,
     val deviceName: String,
     val syncKey: String,
+    val relayEnabled: Boolean = false,
     val relayUrl: String,
     val relayToken: String,
     val lanHint: String,
@@ -25,6 +26,9 @@ data class AppConfig(
     val syncEnabled: Boolean,
     val historyRetentionHours: Int = DEFAULT_HISTORY_RETENTION_HOURS
 ) {
+    val effectiveRelayUrl: String get() = if (relayEnabled) relayUrl.trim() else ""
+    val effectiveRelayToken: String get() = if (relayEnabled) relayToken.trim() else ""
+
     companion object {
         const val DEFAULT_HISTORY_RETENTION_HOURS = 168 // 7 days; 0 = forever
 
@@ -61,6 +65,11 @@ class AppConfigStore(context: Context) {
         val deviceName = prefs.getString("device_name", null)?.takeIf { it.isNotBlank() } ?: defaultName
         val syncKey = prefs.getString("sync_key", "") ?: ""
         val relayUrl = prefs.getString("relay_url", "") ?: ""
+        val relayEnabled = if (prefs.contains("relay_enabled")) {
+            prefs.getBoolean("relay_enabled", false)
+        } else {
+            relayUrl.isNotBlank()
+        }
         val relayToken = prefs.getString("relay_token", "") ?: ""
         val lanHint = prefs.getString("lan_hint", "") ?: ""
         val lanUdpPort = prefs.getInt("lan_udp_port", ProtocolConstants.DEFAULT_LAN_UDP_PORT)
@@ -74,6 +83,7 @@ class AppConfigStore(context: Context) {
             deviceId = deviceId,
             deviceName = deviceName,
             syncKey = syncKey,
+            relayEnabled = relayEnabled,
             relayUrl = relayUrl,
             relayToken = relayToken,
             lanHint = lanHint,
@@ -91,6 +101,7 @@ class AppConfigStore(context: Context) {
             .putString("device_id", normalized.deviceId)
             .putString("device_name", normalized.deviceName.trim())
             .putString("sync_key", normalized.syncKey.trim())
+            .putBoolean("relay_enabled", normalized.relayEnabled)
             .putString("relay_url", normalized.relayUrl.trim())
             .putString("relay_token", normalized.relayToken.trim())
             .putString("lan_hint", normalized.lanHint.trim())
@@ -149,8 +160,7 @@ class HistoryStore internal constructor(
     )
 
     companion object {
-        internal fun supersededStatusFor(transportLabel: String): String =
-            if (transportLabel == "中转") "未送达(已覆盖)" else "未发送(已覆盖)"
+        internal fun supersededStatusFor(transportLabel: String): String = "未同步"
     }
 
     private val gate = Any()
@@ -322,9 +332,9 @@ class HistoryStore internal constructor(
             val raw = file.readText()
             if (raw.isBlank()) return emptyList()
             ProtocolJson.json.decodeFromString<List<SyncHistoryItem>>(raw).map { item ->
-                if (item.isPendingBackfill || item.statusLabel == "发送中...") {
+                if (item.isPendingBackfill || item.statusLabel == "发送中..." || item.statusLabel == "发送中") {
                     item.copy(
-                        statusLabel = if (item.transportLabel == "中转") "未送达(已过期)" else "未发送",
+                        statusLabel = "未同步",
                         isError = true,
                         isPendingBackfill = false
                     )

@@ -1,6 +1,7 @@
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Wire;
 
@@ -13,6 +14,7 @@ public sealed class AppSettings
     public string DeviceId { get; set; } = string.Empty;
     public string DeviceName { get; set; } = string.Empty;
     public string SyncKey { get; set; } = string.Empty;
+    public bool RelayEnabled { get; set; }
     public string RelayUrl { get; set; } = string.Empty;
     public string RelayToken { get; set; } = string.Empty;
     public int LanWsPort { get; set; } = ProtocolConstants.DefaultLanWsPort;
@@ -21,6 +23,12 @@ public sealed class AppSettings
     public bool AutoStart { get; set; }
     public bool SyncEnabled { get; set; } = true;
     public int HistoryRetentionHours { get; set; } = DefaultHistoryRetentionHours;
+
+    [JsonIgnore]
+    public string EffectiveRelayUrl => RelayEnabled ? RelayUrl.Trim() : string.Empty;
+
+    [JsonIgnore]
+    public string EffectiveRelayToken => RelayEnabled ? RelayToken.Trim() : string.Empty;
 
     public static int NormalizeRetentionHours(int hours) =>
         hours < 0 ? DefaultHistoryRetentionHours : hours;
@@ -58,12 +66,13 @@ public static class AppSettingsStore
         Directory.CreateDirectory(ImageCacheDir);
 
         AppSettings? settings = null;
+        string? rawJson = null;
         if (File.Exists(SettingsPath))
         {
             try
             {
-                var json = File.ReadAllText(SettingsPath);
-                settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOpts);
+                rawJson = File.ReadAllText(SettingsPath);
+                settings = JsonSerializer.Deserialize<AppSettings>(rawJson, JsonOpts);
             }
             catch
             {
@@ -75,6 +84,13 @@ public static class AppSettingsStore
         if (settings is null)
         {
             settings = new AppSettings();
+            changed = true;
+        }
+        else if (rawJson is not null &&
+                 !rawJson.Contains("\"RelayEnabled\"", StringComparison.OrdinalIgnoreCase) &&
+                 !string.IsNullOrWhiteSpace(settings.RelayUrl))
+        {
+            settings.RelayEnabled = true;
             changed = true;
         }
 

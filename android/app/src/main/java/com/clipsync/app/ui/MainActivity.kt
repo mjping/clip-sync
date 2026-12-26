@@ -66,6 +66,7 @@ class MainActivity : AppCompatActivity() {
     private var currentTab: MainTab = MainTab.CLIPBOARD
     private var activePairJob: Job? = null
     private var selectedRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
+    private var advancedSettingsExpanded: Boolean = false
     private val historySearchQuery = MutableStateFlow("")
     private val historyFilter = MutableStateFlow(HistoryFilter.ALL)
 
@@ -83,7 +84,10 @@ class MainActivity : AppCompatActivity() {
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@registerForActivityResult
         PairingUri.parse(raw).onSuccess { info ->
+            val hasRelay = !info.relayUrl.isNullOrBlank()
             binding.etSyncKey.setText(info.syncKey)
+            binding.switchRelayEnabled.isChecked = hasRelay
+            binding.layoutRelayFields.visibility = if (hasRelay) View.VISIBLE else View.GONE
             binding.etRelayUrl.setText(info.relayUrl.orEmpty())
             binding.etRelayToken.setText(info.relayToken.orEmpty())
             binding.etLanHint.setText(info.lanEndpoint.orEmpty())
@@ -113,7 +117,13 @@ class MainActivity : AppCompatActivity() {
         setupLists()
         loadConfigIntoUi(app.configStore.current)
         setupButtons()
+        refreshBatteryWhitelistVisibility()
         observeState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshBatteryWhitelistVisibility()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -321,6 +331,19 @@ class MainActivity : AppCompatActivity() {
             saveSettingsFromUi()
         }
 
+        binding.switchRelayEnabled.setOnCheckedChangeListener { _, isChecked ->
+            binding.layoutRelayFields.visibility = if (isChecked) View.VISIBLE else View.GONE
+        }
+
+        binding.headerAdvancedSettings.setOnClickListener {
+            advancedSettingsExpanded = !advancedSettingsExpanded
+            binding.layoutAdvancedSettings.visibility = if (advancedSettingsExpanded) View.VISIBLE else View.GONE
+            binding.ivAdvancedChevron.animate()
+                .rotation(if (advancedSettingsExpanded) 180f else 0f)
+                .setDuration(150L)
+                .start()
+        }
+
         binding.btnBatteryWhitelist.setOnClickListener {
             requestBatteryOptimizationWhitelist()
         }
@@ -466,8 +489,7 @@ class MainActivity : AppCompatActivity() {
                 binding.tvGroupId.text = if (snap.groupId.isBlank()) "组 ID: 未配置" else "组 ID: ${snap.groupId}"
 
                 val showReconnect = snap.level == StatusLevel.Connecting ||
-                    snap.level == StatusLevel.Error ||
-                    snap.level == StatusLevel.Unconfigured
+                    snap.level == StatusLevel.Error
                 binding.btnReconnect.visibility = if (showReconnect) View.VISIBLE else View.GONE
                 val pillLp = binding.statusPill.layoutParams as? android.view.ViewGroup.MarginLayoutParams
                 if (pillLp != null) {
@@ -617,6 +639,8 @@ class MainActivity : AppCompatActivity() {
     private fun loadConfigIntoUi(config: AppConfig) {
         binding.etDeviceName.setText(config.deviceName)
         binding.etSyncKey.setText(config.syncKey)
+        binding.switchRelayEnabled.isChecked = config.relayEnabled
+        binding.layoutRelayFields.visibility = if (config.relayEnabled) View.VISIBLE else View.GONE
         binding.etRelayUrl.setText(config.relayUrl)
         binding.etRelayToken.setText(config.relayToken)
         binding.etLanHint.setText(config.lanHint)
@@ -632,12 +656,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val relayEnabled = binding.switchRelayEnabled.isChecked
         val relayUrl = binding.etRelayUrl.text.toString().trim()
-        if (relayUrl.isNotEmpty() &&
+        if (relayEnabled &&
             !relayUrl.startsWith("ws://", ignoreCase = true) &&
             !relayUrl.startsWith("wss://", ignoreCase = true)
         ) {
-            Toast.makeText(this, "中转地址需以 ws:// 或 wss:// 开头（或留空）", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已开启中转服务，请填写以 ws:// 或 wss:// 开头的中转地址", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -645,6 +670,7 @@ class MainActivity : AppCompatActivity() {
         val updated = cur.copy(
             deviceName = binding.etDeviceName.text.toString().trim().ifBlank { cur.deviceName },
             syncKey = syncKey,
+            relayEnabled = relayEnabled,
             relayUrl = relayUrl,
             relayToken = binding.etRelayToken.text.toString().trim(),
             lanHint = binding.etLanHint.text.toString().trim(),
@@ -657,6 +683,12 @@ class MainActivity : AppCompatActivity() {
         app.historyStore.setRetentionHours(updated.historyRetentionHours)
         app.syncEngine.applyConfigAndRestart(updated)
         Toast.makeText(this, "设置已保存并重新连接", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun refreshBatteryWhitelistVisibility() {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        val ignoring = pm.isIgnoringBatteryOptimizations(packageName)
+        binding.cardBatteryWhitelist.visibility = if (ignoring) View.GONE else View.VISIBLE
     }
 
     private fun requestNotificationPermissionIfNeeded() {

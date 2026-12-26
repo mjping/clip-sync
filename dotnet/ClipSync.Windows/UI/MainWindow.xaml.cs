@@ -295,6 +295,8 @@ public partial class MainWindow : Window
         {
             DeviceNameBox.Text = settings.DeviceName;
             SyncKeyBox.Text = settings.SyncKey;
+            RelayEnabledCheck.IsChecked = settings.RelayEnabled;
+            RelayConfigPanel.Visibility = settings.RelayEnabled ? Visibility.Visible : Visibility.Collapsed;
             RelayUrlBox.Text = settings.RelayUrl;
             RelayTokenBox.Text = settings.RelayToken;
             LanWsPortBox.Text = settings.LanWsPort.ToString();
@@ -304,9 +306,9 @@ public partial class MainWindow : Window
             ApplyRetentionSelection(settings.HistoryRetentionHours);
 
             PairingDeviceNameText.Text = settings.DeviceName;
-            PairingRelaySummaryText.Text = string.IsNullOrWhiteSpace(settings.RelayUrl)
-                ? "未配置（仅局域网直连）"
-                : settings.RelayUrl;
+            PairingRelaySummaryText.Text = string.IsNullOrWhiteSpace(settings.EffectiveRelayUrl)
+                ? "未开启（仅局域网直连）"
+                : settings.EffectiveRelayUrl;
             FileDirHintText.Text = $"接收文件自动保存至 {settings.FileDownloadDir}（最多显示 50 条记录）";
 
             PruneExpiredHistory();
@@ -742,7 +744,7 @@ public partial class MainWindow : Window
         try
         {
             if (string.IsNullOrWhiteSpace(_settings.SyncKey)) return;
-            var nextUri = PairingUri.Encode(_settings.SyncKey, _settings.RelayUrl, _settings.RelayToken, lanEndpoint);
+            var nextUri = PairingUri.Encode(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken, lanEndpoint);
             if (string.Equals(nextUri, _currentPairingUri, StringComparison.Ordinal) && QrCodeImage.Source is not null)
                 return;
             _currentPairingUri = nextUri;
@@ -995,6 +997,21 @@ public partial class MainWindow : Window
         ShowNotice("已复制配对链接");
     }
 
+    private void OnRelayEnabledChanged(object sender, RoutedEventArgs e)
+    {
+        if (RelayConfigPanel is null) return;
+        RelayConfigPanel.Visibility = RelayEnabledCheck.IsChecked == true
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void OnToggleAdvancedSettingsClick(object sender, RoutedEventArgs e)
+    {
+        var show = AdvancedSettingsPanel.Visibility != Visibility.Visible;
+        AdvancedSettingsPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        AdvancedChevronIcon.Text = show ? "\uE70E" : "\uE70D";
+    }
+
     private void OnSaveSettingsClick(object sender, RoutedEventArgs e)
     {
         var syncKey = SyncKeyBox.Text.Trim();
@@ -1004,11 +1021,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        var relayEnabled = RelayEnabledCheck.IsChecked == true;
         var relayUrl = RelayUrlBox.Text.Trim();
-        if (!string.IsNullOrEmpty(relayUrl) &&
+        if (relayEnabled &&
             (!Uri.TryCreate(relayUrl, UriKind.Absolute, out var uri) || uri.Scheme is not ("ws" or "wss")))
         {
-            ShowNotice("中转地址需以 ws:// 或 wss:// 开头（或留空仅用局域网）");
+            ShowNotice("已开启中转服务，请填写以 ws:// 或 wss:// 开头的中转地址");
             return;
         }
 
@@ -1033,6 +1051,7 @@ public partial class MainWindow : Window
             DeviceId = _settings.DeviceId,
             DeviceName = string.IsNullOrWhiteSpace(DeviceNameBox.Text) ? Environment.MachineName : DeviceNameBox.Text.Trim(),
             SyncKey = syncKey,
+            RelayEnabled = relayEnabled,
             RelayUrl = relayUrl,
             RelayToken = RelayTokenBox.Text.Trim(),
             LanWsPort = wsPort,

@@ -79,26 +79,64 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
     public string TransportLabel
     {
         get => _transportLabel;
-        set { if (_transportLabel != value) { _transportLabel = value; OnPropertyChanged(); } }
+        set
+        {
+            if (_transportLabel != value)
+            {
+                _transportLabel = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(DisplayBadgeText));
+            }
+        }
     }
 
     public string StatusLabel
     {
         get => _statusLabel;
-        set { if (_statusLabel != value) { _statusLabel = value; OnPropertyChanged(); } }
+        set
+        {
+            if (_statusLabel != value)
+            {
+                _statusLabel = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(DisplayBadgeText));
+            }
+        }
     }
 
     public bool IsError
     {
         get => _isError;
-        set { if (_isError != value) { _isError = value; OnPropertyChanged(); } }
+        set
+        {
+            if (_isError != value)
+            {
+                _isError = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(DisplayBadgeText));
+            }
+        }
     }
 
     public bool IsPendingBackfill
     {
         get => _isPendingBackfill;
-        set { if (_isPendingBackfill != value) { _isPendingBackfill = value; OnPropertyChanged(); } }
+        set
+        {
+            if (_isPendingBackfill != value)
+            {
+                _isPendingBackfill = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(DisplayBadgeText));
+            }
+        }
     }
+
+    public string DisplayBadgeText =>
+        _isPendingBackfill ? "待补发" :
+        _isError ? (_statusLabel == "失败" ? "失败" : "未同步") :
+        _statusLabel is "发送中" or "发送中..." ? "发送中" :
+        string.IsNullOrWhiteSpace(_transportLabel) ? "已同步" : _transportLabel;
 
     public SyncHistoryItem(
         string eventId,
@@ -186,9 +224,9 @@ public static class HistoryPersistenceHelper
 
                 var statusLabel = r.StatusLabel;
                 var isError = r.IsError;
-                if (r.IsPendingBackfill || statusLabel == "发送中...")
+                if (r.IsPendingBackfill || statusLabel is "发送中..." or "发送中")
                 {
-                    statusLabel = r.TransportLabel == "中转" ? "未送达(已过期)" : "未发送";
+                    statusLabel = "未同步";
                     isError = true;
                     normalizedOrPruned = true;
                 }
