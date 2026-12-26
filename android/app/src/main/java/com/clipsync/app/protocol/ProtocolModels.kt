@@ -124,6 +124,48 @@ data class PullLatestMessage(
 )
 
 @Serializable
+data class PairRequestMessage(
+    val t: String = "pair_req",
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String,
+    val pubKey: String
+)
+
+@Serializable
+data class PairVerifyMessage(
+    val t: String = "pair_verify",
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val serverDeviceId: String,
+    val serverDeviceName: String,
+    val pubKey: String
+)
+
+@Serializable
+data class PairOkMessage(
+    val t: String = "pair_ok",
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val nonce: String,
+    val encryptedPayload: String
+)
+
+@Serializable
+data class PairErrorMessage(
+    val t: String = "pair_err",
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val code: String,
+    val message: String
+)
+
+@Serializable
+data class PairSecretsPayload(
+    val syncKey: String,
+    val relayUrl: String = "",
+    val relayToken: String = ""
+)
+
+@Serializable
 data class FileStreamMeta(
     val transferId: String,
     val senderId: String,

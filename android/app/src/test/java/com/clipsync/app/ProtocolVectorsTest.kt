@@ -2,6 +2,7 @@ package com.clipsync.app
 
 import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.crypto.SyncCrypto
+import com.clipsync.app.data.DailyFileLogger
 import com.clipsync.app.protocol.BinaryChunkCodec
 import com.clipsync.app.protocol.ChunkReassembler
 import com.clipsync.app.protocol.FileChunkHeader
@@ -12,6 +13,7 @@ import com.clipsync.app.protocol.FileStreamFinal
 import com.clipsync.app.protocol.FileStreamMeta
 import com.clipsync.app.protocol.LanDiscoveryPacket
 import com.clipsync.app.protocol.LoopGuard
+import com.clipsync.app.protocol.PairSecretsPayload
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
@@ -30,7 +32,10 @@ import java.io.File
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.LocalDate
+import java.time.ZoneOffset
 import java.util.Base64
+import java.util.UUID
 
 class ProtocolVectorsTest {
 
@@ -292,11 +297,98 @@ class ProtocolVectorsTest {
         assertNotNull(LanDiscoveryPacket.decodeAndVerify(bytes, bytes.size, keys, 1735100003000L))
         assertNull(LanDiscoveryPacket.decodeAndVerify(bytes, bytes.size, keys, 1735100500000L))
 
+        val openBytes = LanDiscoveryPacket.encodeOpenDiscovery(
+            LanDiscoveryPacket.TYPE_DISCOVER_ANNOUNCE, keys.groupId, "win-1", "PC", "windows", 19527, 1735100000000L
+        )
+        val openPkt = LanDiscoveryPacket.decodeOpenDiscovery(openBytes, openBytes.size, 1735100003000L)
+        assertNotNull(openPkt)
+        assertEquals("PC", openPkt!!.deviceName)
+        assertEquals(19527, openPkt.wsPort)
+        assertNull(LanDiscoveryPacket.decodeOpenDiscovery(openBytes, openBytes.size, 1735100500000L))
+
+        // ECDH P-256 LAN pairing agreement + secrets AEAD round-trip
+        val clientKp = SyncCrypto.createPairingKeyPair()
+        val serverKp = SyncCrypto.createPairingKeyPair()
+        val clientPub = SyncCrypto.exportPairingPublicKey(clientKp)
+        val serverPub = SyncCrypto.exportPairingPublicKey(serverKp)
+        val challengeNonce = "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="
+
+        val clientSecret = SyncCrypto.derivePairingSharedSecret(clientKp, serverPub)
+        val serverSecret = SyncCrypto.derivePairingSharedSecret(serverKp, clientPub)
+        assertArrayEquals(clientSecret, serverSecret)
+
+        val clientSas = SyncCrypto.computePairingSasCode(clientSecret, challengeNonce, clientPub, serverPub)
+        val serverSas = SyncCrypto.computePairingSasCode(serverSecret, challengeNonce, clientPub, serverPub)
+        assertEquals(6, clientSas.length)
+        assertEquals(clientSas, serverSas)
+
+        val secrets = PairSecretsPayload("sync-key-secret-value-123", "wss://clip.example.com/ws", "tok-99")
+        val (pNonce, pCipher) = SyncCrypto.encryptPairSecrets(
+            serverSecret, challengeNonce, clientPub, serverPub, "and-1", "win-1", secrets
+        )
+        val decryptedSecrets = SyncCrypto.decryptPairSecrets(
+            clientSecret, challengeNonce, clientPub, serverPub, "and-1", "win-1", pNonce, pCipher
+        )
+        assertEquals(secrets, decryptedSecrets)
+        assertTrue(runCatching {
+            SyncCrypto.decryptPairSecrets(clientSecret, challengeNonce, clientPub, serverPub, "and-1", "win-other", pNonce, pCipher)
+        }.isFailure)
+
         val guard = LoopGuard(5_000)
         guard.recordRemoteApply("e1", "hash1", 1000L)
         assertTrue(guard.shouldSuppress("e1", null, 2000L))
         assertTrue(guard.shouldSuppress(null, "hash1", 3000L))
         assertFalse(guard.shouldSuppress("e1", "hash1", 7000L))
+    }
+
+    @Test
+    fun dailyFileLoggerCleansOldDaysOnStartupRolloverAndCapsSize() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "clipsync-and-log-${UUID.randomUUID()}")
+        tempDir.mkdirs()
+        try {
+            val old1 = File(tempDir, "clipsync-2026-12-24.log").apply { writeText("old1") }
+            val old2 = File(tempDir, "clipsync-2026-12-25.log").apply { writeText("old2") }
+
+            var nowMs = LocalDate.of(2026, 12, 26).atTime(10, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+            val logger = DailyFileLogger(
+                logDirectory = tempDir,
+                filePrefix = "clipsync",
+                maxDailyBytes = 64L * 1024L,
+                enablePeriodicCleanup = false,
+                nowMillisProvider = { nowMs },
+                zoneId = ZoneOffset.UTC
+            )
+
+            assertFalse(old1.exists())
+            assertFalse(old2.exists())
+
+            logger.info("App", "started ok")
+            logger.error("Net", "connect failed", IllegalStateException("boom"))
+
+            val day1File = logger.getLogFile(LocalDate.of(2026, 12, 26))
+            assertTrue(day1File.exists())
+            val content = day1File.readText()
+            assertTrue(content.contains("[INFO] [App] started ok"))
+            assertTrue(content.contains("IllegalStateException: boom"))
+
+            val filler = "x".repeat(2000)
+            for (i in 0 until 45) {
+                logger.info("Stress", "line-$i $filler")
+            }
+            assertTrue(day1File.length() <= 64L * 1024L)
+
+            // Rollover to next day deletes yesterday's log
+            nowMs = LocalDate.of(2026, 12, 27).atTime(0, 1).toInstant(ZoneOffset.UTC).toEpochMilli()
+            logger.info("App", "next day entry")
+
+            val day2File = logger.getLogFile(LocalDate.of(2026, 12, 27))
+            assertFalse(day1File.exists())
+            assertTrue(day2File.exists())
+            assertTrue(day2File.readText().contains("next day entry"))
+            logger.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     private fun findVectorFile(): File {

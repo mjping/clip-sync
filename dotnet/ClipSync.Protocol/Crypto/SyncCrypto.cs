@@ -94,6 +94,8 @@ public static class SyncCrypto
     private static readonly byte[] InfoGroup = Encoding.UTF8.GetBytes("clipsync-v1-group");
     private static readonly byte[] InfoAuth = Encoding.UTF8.GetBytes("clipsync-v1-auth");
     private static readonly byte[] InfoEnc = Encoding.UTF8.GetBytes("clipsync-v1-enc");
+    private static readonly byte[] InfoPairEnc = Encoding.UTF8.GetBytes("clipsync-v1-pair-enc");
+    private static readonly byte[] PairSasPrefix = Encoding.UTF8.GetBytes("clipsync-pair-sas-v1|");
 
     public static string GenerateSyncKey()
     {
@@ -430,6 +432,94 @@ public static class SyncCrypto
 
     public static string Sha256Hex(string utf8Text) =>
         Sha256Hex(Encoding.UTF8.GetBytes(utf8Text));
+
+    public static ECDiffieHellman CreatePairingKeyPair() =>
+        ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+
+    public static byte[] ExportPairingPublicKey(ECDiffieHellman ecdh) =>
+        ecdh.PublicKey.ExportSubjectPublicKeyInfo();
+
+    public static byte[] DerivePairingSharedSecret(ECDiffieHellman myKeyPair, byte[] peerPublicKeySpki)
+    {
+        using var peer = ECDiffieHellman.Create();
+        peer.ImportSubjectPublicKeyInfo(peerPublicKeySpki, out _);
+        return myKeyPair.DeriveRawSecretAgreement(peer.PublicKey);
+    }
+
+    public static string ComputePairingSasCode(
+        byte[] sharedSecret,
+        string challengeNonce,
+        byte[] clientPubSpki,
+        byte[] serverPubSpki)
+    {
+        var transcript = BuildPairTranscript(challengeNonce, clientPubSpki, serverPubSpki);
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hasher.AppendData(PairSasPrefix);
+        hasher.AppendData(sharedSecret);
+        hasher.AppendData(transcript);
+        var hash = hasher.GetHashAndReset();
+        var num = ((hash[0] & 0x7F) << 24) | (hash[1] << 16) | (hash[2] << 8) | hash[3];
+        return (num % 1_000_000).ToString("D6");
+    }
+
+    public static (byte[] Nonce, byte[] CiphertextAndTag) EncryptPairSecrets(
+        byte[] sharedSecret,
+        string challengeNonce,
+        byte[] clientPubSpki,
+        byte[] serverPubSpki,
+        string clientDeviceId,
+        string serverDeviceId,
+        PairSecretsPayload secrets,
+        byte[]? deterministicNonce = null)
+    {
+        var key = DerivePairEncryptionKey(sharedSecret, challengeNonce, clientPubSpki, serverPubSpki);
+        var nonce = deterministicNonce is not null
+            ? (deterministicNonce.Length == 12 ? deterministicNonce.ToArray() : throw new ArgumentException("Nonce must be 12 bytes.", nameof(deterministicNonce)))
+            : RandomNumberGenerator.GetBytes(12);
+        var aad = Encoding.UTF8.GetBytes($"v1|pair|{challengeNonce}|{clientDeviceId}|{serverDeviceId}");
+        var plaintext = JsonSerializer.SerializeToUtf8Bytes(secrets, ProtocolJson.Options);
+        var cipher = EncryptAead(key, nonce, plaintext, aad);
+        return (nonce, cipher);
+    }
+
+    public static PairSecretsPayload DecryptPairSecrets(
+        byte[] sharedSecret,
+        string challengeNonce,
+        byte[] clientPubSpki,
+        byte[] serverPubSpki,
+        string clientDeviceId,
+        string serverDeviceId,
+        byte[] nonce,
+        byte[] ciphertextAndTag)
+    {
+        if (nonce.Length != 12)
+            throw new CryptographicException("Invalid pairing nonce length.");
+        var key = DerivePairEncryptionKey(sharedSecret, challengeNonce, clientPubSpki, serverPubSpki);
+        var aad = Encoding.UTF8.GetBytes($"v1|pair|{challengeNonce}|{clientDeviceId}|{serverDeviceId}");
+        var plaintext = DecryptAead(key, nonce, ciphertextAndTag, aad);
+        return JsonSerializer.Deserialize<PairSecretsPayload>(plaintext, ProtocolJson.Options)
+               ?? throw new CryptographicException("Null pairing secrets payload.");
+    }
+
+    private static byte[] DerivePairEncryptionKey(
+        byte[] sharedSecret,
+        string challengeNonce,
+        byte[] clientPubSpki,
+        byte[] serverPubSpki)
+    {
+        var transcriptSalt = SHA256.HashData(BuildPairTranscript(challengeNonce, clientPubSpki, serverPubSpki));
+        return HKDF.DeriveKey(HashAlgorithmName.SHA256, sharedSecret, 32, transcriptSalt, InfoPairEnc);
+    }
+
+    private static byte[] BuildPairTranscript(string challengeNonce, byte[] clientPubSpki, byte[] serverPubSpki)
+    {
+        var nonceBytes = Encoding.UTF8.GetBytes(challengeNonce);
+        var combined = new byte[nonceBytes.Length + clientPubSpki.Length + serverPubSpki.Length];
+        Buffer.BlockCopy(nonceBytes, 0, combined, 0, nonceBytes.Length);
+        Buffer.BlockCopy(clientPubSpki, 0, combined, nonceBytes.Length, clientPubSpki.Length);
+        Buffer.BlockCopy(serverPubSpki, 0, combined, nonceBytes.Length + clientPubSpki.Length, serverPubSpki.Length);
+        return combined;
+    }
 
     private static string ComputeHmacHex(byte[] key, string message)
     {

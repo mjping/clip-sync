@@ -5,16 +5,23 @@ import com.clipsync.app.protocol.FileDoneMessage
 import com.clipsync.app.protocol.FileOfferMessage
 import com.clipsync.app.protocol.FileStreamFinal
 import com.clipsync.app.protocol.FileStreamMeta
+import com.clipsync.app.protocol.PairSecretsPayload
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import kotlinx.serialization.Serializable
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -131,6 +138,8 @@ object SyncCrypto {
     private val infoGroup = "clipsync-v1-group".toByteArray(StandardCharsets.UTF_8)
     private val infoAuth = "clipsync-v1-auth".toByteArray(StandardCharsets.UTF_8)
     private val infoEnc = "clipsync-v1-enc".toByteArray(StandardCharsets.UTF_8)
+    private val infoPairEnc = "clipsync-v1-pair-enc".toByteArray(StandardCharsets.UTF_8)
+    private val pairSasPrefix = "clipsync-pair-sas-v1|".toByteArray(StandardCharsets.UTF_8)
 
     @Serializable
     private data class PayloadMeta(
@@ -470,6 +479,105 @@ object SyncCrypto {
 
     fun sha256Hex(utf8Text: String): String =
         sha256Hex(utf8Text.toByteArray(StandardCharsets.UTF_8))
+
+    fun createPairingKeyPair(): KeyPair {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"), rng)
+        return kpg.generateKeyPair()
+    }
+
+    fun exportPairingPublicKey(keyPair: KeyPair): ByteArray = keyPair.public.encoded
+
+    fun derivePairingSharedSecret(myKeyPair: KeyPair, peerPublicKeySpki: ByteArray): ByteArray {
+        val peerPub = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(peerPublicKeySpki))
+        val ka = KeyAgreement.getInstance("ECDH")
+        ka.init(myKeyPair.private)
+        ka.doPhase(peerPub, true)
+        return ka.generateSecret()
+    }
+
+    fun computePairingSasCode(
+        sharedSecret: ByteArray,
+        challengeNonce: String,
+        clientPubSpki: ByteArray,
+        serverPubSpki: ByteArray
+    ): String {
+        val transcript = buildPairTranscript(challengeNonce, clientPubSpki, serverPubSpki)
+        val digest = MessageDigest.getInstance("SHA-256").apply {
+            update(pairSasPrefix)
+            update(sharedSecret)
+            update(transcript)
+        }.digest()
+        val num = ((digest[0].toInt() and 0x7F) shl 24) or
+            ((digest[1].toInt() and 0xFF) shl 16) or
+            ((digest[2].toInt() and 0xFF) shl 8) or
+            (digest[3].toInt() and 0xFF)
+        return String.format(java.util.Locale.US, "%06d", num % 1_000_000)
+    }
+
+    fun encryptPairSecrets(
+        sharedSecret: ByteArray,
+        challengeNonce: String,
+        clientPubSpki: ByteArray,
+        serverPubSpki: ByteArray,
+        clientDeviceId: String,
+        serverDeviceId: String,
+        secrets: PairSecretsPayload,
+        deterministicNonce: ByteArray? = null
+    ): Pair<ByteArray, ByteArray> {
+        val key = derivePairEncryptionKey(sharedSecret, challengeNonce, clientPubSpki, serverPubSpki)
+        val nonce = if (deterministicNonce != null) {
+            require(deterministicNonce.size == 12) { "Nonce must be 12 bytes." }
+            deterministicNonce.copyOf()
+        } else {
+            ByteArray(12).also { rng.nextBytes(it) }
+        }
+        val aad = "v1|pair|$challengeNonce|$clientDeviceId|$serverDeviceId".toByteArray(StandardCharsets.UTF_8)
+        val plaintext = ProtocolJson.encode(secrets).toByteArray(StandardCharsets.UTF_8)
+        val cipher = encryptAead(key, nonce, plaintext, 0, plaintext.size, aad)
+        return Pair(nonce, cipher)
+    }
+
+    fun decryptPairSecrets(
+        sharedSecret: ByteArray,
+        challengeNonce: String,
+        clientPubSpki: ByteArray,
+        serverPubSpki: ByteArray,
+        clientDeviceId: String,
+        serverDeviceId: String,
+        nonce: ByteArray,
+        ciphertextAndTag: ByteArray
+    ): PairSecretsPayload {
+        if (nonce.size != 12) throw GeneralSecurityException("Invalid pairing nonce length.")
+        val key = derivePairEncryptionKey(sharedSecret, challengeNonce, clientPubSpki, serverPubSpki)
+        val aad = "v1|pair|$challengeNonce|$clientDeviceId|$serverDeviceId".toByteArray(StandardCharsets.UTF_8)
+        val plaintext = decryptAead(key, nonce, ciphertextAndTag, aad)
+        return ProtocolJson.decode(String(plaintext, StandardCharsets.UTF_8))
+    }
+
+    private fun derivePairEncryptionKey(
+        sharedSecret: ByteArray,
+        challengeNonce: String,
+        clientPubSpki: ByteArray,
+        serverPubSpki: ByteArray
+    ): ByteArray {
+        val transcriptSalt = MessageDigest.getInstance("SHA-256")
+            .digest(buildPairTranscript(challengeNonce, clientPubSpki, serverPubSpki))
+        return hkdfSha256(sharedSecret, transcriptSalt, infoPairEnc, 32)
+    }
+
+    private fun buildPairTranscript(
+        challengeNonce: String,
+        clientPubSpki: ByteArray,
+        serverPubSpki: ByteArray
+    ): ByteArray {
+        val nonceBytes = challengeNonce.toByteArray(StandardCharsets.UTF_8)
+        val out = ByteArray(nonceBytes.size + clientPubSpki.size + serverPubSpki.size)
+        System.arraycopy(nonceBytes, 0, out, 0, nonceBytes.size)
+        System.arraycopy(clientPubSpki, 0, out, nonceBytes.size, clientPubSpki.size)
+        System.arraycopy(serverPubSpki, 0, out, nonceBytes.size + clientPubSpki.size, serverPubSpki.size)
+        return out
+    }
 
     private fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
         val prk = hmacSha256(salt, ikm)

@@ -124,7 +124,9 @@ JSON UTF-8 datagram:
 ```
 - `t` is `"announce"` (Windows server broadcasts & responds) or `"probe"` (Android/Windows searches for peers).
 - Reject packets with `|now - ts| > 300000` ms or invalid HMAC.
+- Open LAN discovery uses `"discover_probe"` / `"discover_announce"` (without HMAC or secrets; broadcasts only `deviceId`, `deviceName`, `platform`, `wsPort`, and one-way `groupId`) so users can list all LAN ClipSync devices before pairing and manually choose which peer to connect or pair with.
 
-## 5. QR Pairing URI
+## 5. QR & LAN ECDH Pairing
 
-`clipsync://pair?v=1&k=<urlEncodedSyncKey>&r=<urlEncodedRelayUrl>&lan=<urlEncodedLanHostPort>`
+- QR Pairing URI: `clipsync://pair?v=1&k=<urlEncodedSyncKey>&r=<urlEncodedRelayUrl>&lan=<urlEncodedLanHostPort>`
+- Interactive LAN Pairing (over `ws://<lan-ip>:19527/ws`): after server `challenge`, client sends `pair_req` (with ephemeral P-256 X.509 SPKI public key), server replies `pair_verify` (with its ephemeral P-256 public key), both derive a 6-digit SAS code and HKDF-SHA256 `pairKey`; upon explicit user confirmation on the server, server sends `pair_ok` with AES-256-GCM encrypted `PairSecretsPayload(syncKey, relayUrl, relayToken)`.

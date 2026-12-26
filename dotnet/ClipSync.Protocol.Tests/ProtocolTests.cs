@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ClipSync.Protocol.Crypto;
+using ClipSync.Protocol.Diagnostics;
 using ClipSync.Protocol.Discovery;
 using ClipSync.Protocol.Sync;
 using ClipSync.Protocol.Wire;
@@ -275,6 +276,47 @@ public class ProtocolTests
         Assert.Equal("WorkPC", pkt!.DeviceName);
         Assert.False(LanDiscoveryPacket.TryDecodeAndVerify(bytes, otherKeys, out _, now + 5000));
         Assert.False(LanDiscoveryPacket.TryDecodeAndVerify(bytes, keys, out _, now + 600_000)); // replay expired
+
+        // Open discovery packet works without shared key
+        var openBytes = LanDiscoveryPacket.EncodeOpenDiscovery(
+            LanDiscoveryPacket.TypeDiscoverAnnounce, keys.GroupId, "win-1", "WorkPC", "windows", 19527, now);
+        Assert.True(LanDiscoveryPacket.TryDecodeOpenDiscovery(openBytes, out var openPkt, now + 5000));
+        Assert.Equal("WorkPC", openPkt!.DeviceName);
+        Assert.Equal(19527, openPkt.WsPort);
+        Assert.False(LanDiscoveryPacket.TryDecodeOpenDiscovery(openBytes, out _, now + 600_000));
+    }
+
+    [Fact]
+    public void EcdhLanPairing_SasAgreementAndSecretsEncryptDecrypt_Works()
+    {
+        using var clientKp = SyncCrypto.CreatePairingKeyPair();
+        using var serverKp = SyncCrypto.CreatePairingKeyPair();
+        var clientPub = SyncCrypto.ExportPairingPublicKey(clientKp);
+        var serverPub = SyncCrypto.ExportPairingPublicKey(serverKp);
+        var challengeNonce = "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=";
+
+        var clientSecret = SyncCrypto.DerivePairingSharedSecret(clientKp, serverPub);
+        var serverSecret = SyncCrypto.DerivePairingSharedSecret(serverKp, clientPub);
+        Assert.Equal(clientSecret, serverSecret);
+
+        var clientSas = SyncCrypto.ComputePairingSasCode(clientSecret, challengeNonce, clientPub, serverPub);
+        var serverSas = SyncCrypto.ComputePairingSasCode(serverSecret, challengeNonce, clientPub, serverPub);
+        Assert.Equal(6, clientSas.Length);
+        Assert.Equal(clientSas, serverSas);
+
+        var secrets = new PairSecretsPayload("sync-key-secret-value-123", "wss://clip.example.com/ws", "tok-99");
+        var (nonce, cipher) = SyncCrypto.EncryptPairSecrets(
+            serverSecret, challengeNonce, clientPub, serverPub, "and-1", "win-1", secrets);
+        var decrypted = SyncCrypto.DecryptPairSecrets(
+            clientSecret, challengeNonce, clientPub, serverPub, "and-1", "win-1", nonce, cipher);
+
+        Assert.Equal(secrets.SyncKey, decrypted.SyncKey);
+        Assert.Equal(secrets.RelayUrl, decrypted.RelayUrl);
+        Assert.Equal(secrets.RelayToken, decrypted.RelayToken);
+
+        // Wrong serverDeviceId in AAD must fail
+        Assert.ThrowsAny<CryptographicException>(() =>
+            SyncCrypto.DecryptPairSecrets(clientSecret, challengeNonce, clientPub, serverPub, "and-1", "win-other", nonce, cipher));
     }
 
     [Fact]
@@ -293,6 +335,61 @@ public class ProtocolTests
         Assert.True(guard.ShouldSuppress(null, "abc123", t0.AddSeconds(2)));
         Assert.False(guard.ShouldSuppress("e2", "other", t0.AddSeconds(2)));
         Assert.False(guard.ShouldSuppress("e1", "abc123", t0.AddSeconds(10))); // expired
+    }
+
+    [Fact]
+    public void DailyFileLogger_WritesTodayDeletesPreviousDaysOnRolloverAndEnforcesSizeCap()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "clipsync-log-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var oldLog1 = Path.Combine(tempDir, "clipsync-2026-12-24.log");
+            var oldLog2 = Path.Combine(tempDir, "clipsync-2026-12-25.log");
+            File.WriteAllText(oldLog1, "old day 1");
+            File.WriteAllText(oldLog2, "old day 2");
+
+            var now = new DateTime(2026, 12, 26, 10, 0, 0);
+            using var logger = new DailyFileLogger(
+                tempDir,
+                filePrefix: "clipsync",
+                maxDailyBytes: 64 * 1024,
+                enablePeriodicCleanup: false,
+                nowProvider: () => now);
+
+            // Startup cleanup removes previous days' logs
+            Assert.False(File.Exists(oldLog1));
+            Assert.False(File.Exists(oldLog2));
+
+            logger.Info("App", "started ok");
+            logger.Error("Net", "connect failed", new InvalidOperationException("boom"));
+
+            var day1File = logger.GetLogFilePath(new DateOnly(2026, 12, 26));
+            Assert.True(File.Exists(day1File));
+            var content = File.ReadAllText(day1File);
+            Assert.Contains("[INFO] [App] started ok", content);
+            Assert.Contains("[ERROR] [Net] connect failed | InvalidOperationException: boom", content);
+
+            // Exceed 64 KiB cap -> file should be trimmed cleanly
+            var filler = new string('x', 2000);
+            for (var i = 0; i < 45; i++)
+                logger.Info("Stress", $"line-{i} {filler}");
+            Assert.True(new FileInfo(day1File).Length <= 64 * 1024);
+
+            // Rollover to next day -> automatically deletes 2026-12-26 log and creates 2026-12-27 log
+            now = new DateTime(2026, 12, 27, 0, 1, 0);
+            logger.Info("App", "new day log");
+
+            var day2File = logger.GetLogFilePath(new DateOnly(2026, 12, 27));
+            Assert.False(File.Exists(day1File));
+            Assert.True(File.Exists(day2File));
+            Assert.Contains("new day log", File.ReadAllText(day2File));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
     }
 
     private static string FindRepoFile(string relativePath)

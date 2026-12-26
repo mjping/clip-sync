@@ -131,6 +131,54 @@ public sealed record PullLatestMessage(
     public static PullLatestMessage Create(string eventId) => new("pull_latest", eventId);
 }
 
+public sealed record PairRequestMessage(
+    string T,
+    int V,
+    string DeviceId,
+    string DeviceName,
+    string Platform,
+    string PubKey)
+{
+    public static PairRequestMessage Create(string deviceId, string deviceName, string platform, string pubKeyB64) =>
+        new("pair_req", ProtocolConstants.ProtocolVersion, deviceId, deviceName, platform, pubKeyB64);
+}
+
+public sealed record PairVerifyMessage(
+    string T,
+    int V,
+    string ServerDeviceId,
+    string ServerDeviceName,
+    string PubKey)
+{
+    public static PairVerifyMessage Create(string serverDeviceId, string serverDeviceName, string pubKeyB64) =>
+        new("pair_verify", ProtocolConstants.ProtocolVersion, serverDeviceId, serverDeviceName, pubKeyB64);
+}
+
+public sealed record PairOkMessage(
+    string T,
+    int V,
+    string Nonce,
+    string EncryptedPayload)
+{
+    public static PairOkMessage Create(string nonceB64, string encryptedPayloadB64) =>
+        new("pair_ok", ProtocolConstants.ProtocolVersion, nonceB64, encryptedPayloadB64);
+}
+
+public sealed record PairErrorMessage(
+    string T,
+    int V,
+    string Code,
+    string Message)
+{
+    public static PairErrorMessage Create(string code, string message) =>
+        new("pair_err", ProtocolConstants.ProtocolVersion, code, message);
+}
+
+public sealed record PairSecretsPayload(
+    string SyncKey,
+    string RelayUrl,
+    string RelayToken);
+
 public sealed record FileStreamMeta(
     string TransferId,
     string SenderId,

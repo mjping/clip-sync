@@ -18,6 +18,70 @@ public sealed record LanDiscoveryPacket(
 {
     public const string TypeAnnounce = "announce";
     public const string TypeProbe = "probe";
+    public const string TypeDiscoverProbe = "discover_probe";
+    public const string TypeDiscoverAnnounce = "discover_announce";
+
+    public static byte[] EncodeOpenDiscovery(
+        string type,
+        string groupId,
+        string deviceId,
+        string deviceName,
+        string platform,
+        int wsPort,
+        long? tsMs = null)
+    {
+        if (type is not (TypeDiscoverProbe or TypeDiscoverAnnounce))
+            throw new ArgumentException($"Unsupported open discovery type: {type}", nameof(type));
+
+        var ts = tsMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var pkt = new LanDiscoveryPacket(
+            type,
+            ProtocolConstants.ProtocolVersion,
+            groupId ?? string.Empty,
+            deviceId,
+            deviceName,
+            platform,
+            wsPort,
+            ts,
+            string.Empty);
+        return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pkt, ProtocolJson.Options));
+    }
+
+    public static bool TryDecodeOpenDiscovery(
+        ReadOnlySpan<byte> datagram,
+        out LanDiscoveryPacket? packet,
+        long? nowMs = null)
+    {
+        packet = null;
+        if (datagram.Length == 0 || datagram.Length > 4096)
+            return false;
+
+        try
+        {
+            var decoded = JsonSerializer.Deserialize<LanDiscoveryPacket>(datagram, ProtocolJson.Options);
+            if (decoded is null)
+                return false;
+            if (decoded.V != ProtocolConstants.ProtocolVersion)
+                return false;
+            if (decoded.T is not (TypeDiscoverProbe or TypeDiscoverAnnounce))
+                return false;
+            if (string.IsNullOrWhiteSpace(decoded.DeviceId))
+                return false;
+            if (decoded.WsPort is < 0 or > 65535)
+                return false;
+
+            var now = nowMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (Math.Abs(now - decoded.Ts) > ProtocolConstants.DiscoveryReplayWindowMs)
+                return false;
+
+            packet = decoded;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public static byte[] EncodeSigned(
         DerivedKeys keys,
