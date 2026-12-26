@@ -29,9 +29,19 @@ class ShizukuClipboardUserService(private val context: Context) : IClipboardMoni
     private val tag = "ClipSyncUserSvc"
     private val worker = Executors.newSingleThreadExecutor()
     private val monitoring = AtomicBoolean(false)
+    private val destroying = AtomicBoolean(false)
+    private val callbackGate = Any()
 
     @Volatile
     private var callback: IClipboardEventCallback? = null
+
+    @Volatile
+    private var linkedCallbackBinder: IBinder? = null
+
+    private val clientDeathRecipient = IBinder.DeathRecipient {
+        Log.i(tag, "Host app process died; terminating Shizuku clipboard user service.")
+        terminateProcess()
+    }
 
     @Volatile
     private var clipboardService: Any? = null
@@ -50,7 +60,7 @@ class ShizukuClipboardUserService(private val context: Context) : IClipboardMoni
     }
 
     override fun startMonitoring(callback: IClipboardEventCallback?) {
-        this.callback = callback
+        updateCallbackLink(callback)
         if (callback == null) return
 
         worker.execute {
@@ -90,11 +100,48 @@ class ShizukuClipboardUserService(private val context: Context) : IClipboardMoni
     }
 
     override fun destroy() {
-        worker.execute {
-            unregisterInternal()
+        terminateProcess()
+    }
+
+    private fun updateCallbackLink(newCallback: IClipboardEventCallback?) {
+        var alreadyDead = false
+        synchronized(callbackGate) {
+            linkedCallbackBinder?.let { old ->
+                runCatching { old.unlinkToDeath(clientDeathRecipient, 0) }
+            }
+            linkedCallbackBinder = null
+            callback = newCallback
+            val newBinder = newCallback?.asBinder()
+            if (newBinder != null) {
+                try {
+                    newBinder.linkToDeath(clientDeathRecipient, 0)
+                    linkedCallbackBinder = newBinder
+                } catch (_: Throwable) {
+                    alreadyDead = true
+                }
+            }
+        }
+        if (alreadyDead) {
+            terminateProcess()
+        }
+    }
+
+    private fun terminateProcess() {
+        if (!destroying.compareAndSet(false, true)) return
+        synchronized(callbackGate) {
+            linkedCallbackBinder?.let { old ->
+                runCatching { old.unlinkToDeath(clientDeathRecipient, 0) }
+            }
+            linkedCallbackBinder = null
             callback = null
-            worker.shutdownNow()
+        }
+        Thread {
+            runCatching { unregisterInternal() }
+            runCatching { worker.shutdownNow() }
             exitProcess(0)
+        }.apply {
+            isDaemon = true
+            start()
         }
     }
 
