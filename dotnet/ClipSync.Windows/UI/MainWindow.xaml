@@ -1638,6 +1638,55 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- Category 2.5: Sync Group Passphrase (determines LAN & Relay group + E2EE) -->
+                            <Border Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="14"
+                                    Padding="18,15"
+                                    Margin="0,0,0,12"
+                                    Effect="{StaticResource CardShadow}">
+                                <StackPanel>
+                                    <TextBlock Text="同步分组口令"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                               Margin="0,0,0,4"/>
+                                    <TextBlock Text="多台电脑和手机填写完全相同的口令，即自动归入同一分组并端到端加密（局域网直连与跨网中转均按此口令分组；扫码配对会自动同步）。"
+                                               FontSize="11.5"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="0,0,0,12"/>
+
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="SyncKeyBox"
+                                                 Grid.Column="0"
+                                                 Style="{StaticResource ModernTextBox}"
+                                                 Tag="至少 8 位同步分组口令（同组设备需一致）"
+                                                 FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"/>
+                                        <Button Grid.Column="1"
+                                                Content="复制口令"
+                                                Style="{StaticResource PillButton}"
+                                                Height="38"
+                                                Margin="8,0,0,0"
+                                                ToolTip="复制口令，粘贴到另一台电脑或手机即可自动归入同一分组"
+                                                Click="OnCopySyncKeyClick"/>
+                                        <Button Grid.Column="2"
+                                                Content="随机生成"
+                                                Style="{StaticResource SubtleActionButton}"
+                                                Height="38"
+                                                Padding="12,0"
+                                                Margin="6,0,0,0"
+                                                Click="OnRegenerateKeyClick"/>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
                             <!-- Category 3: Relay Service Toggle -->
                             <Border Background="{StaticResource SurfaceBrush}"
                                     BorderBrush="{StaticResource BorderSubtleBrush}"
@@ -1772,7 +1821,7 @@
                                                            FontSize="14"
                                                            FontWeight="SemiBold"
                                                            Foreground="{StaticResource TextPrimaryBrush}"/>
-                                                <TextBlock Text="同步密钥、局域网端口与运行日志"
+                                                <TextBlock Text="局域网端口与运行日志"
                                                            FontSize="11.5"
                                                            Foreground="{StaticResource TextMutedBrush}"
                                                            Margin="0,3,0,0"/>
@@ -1789,25 +1838,6 @@
 
                                     <StackPanel x:Name="AdvancedSettingsPanel" Visibility="Collapsed" Margin="18,0,18,16">
                                         <Border Height="1" Background="#E8EDF5" Margin="0,0,0,14"/>
-
-                                        <TextBlock Text="同步密钥（同组设备保持一致，AES-256-GCM 端到端加密）" Style="{StaticResource FieldLabel}"/>
-                                        <Grid Margin="0,0,0,14">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBox x:Name="SyncKeyBox"
-                                                     Grid.Column="0"
-                                                     Style="{StaticResource ModernTextBox}"
-                                                     Tag="至少 8 位同步密钥"
-                                                     FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"/>
-                                            <Button Grid.Column="1"
-                                                    Content="随机生成"
-                                                    Style="{StaticResource PillButton}"
-                                                    Height="38"
-                                                    Margin="8,0,0,0"
-                                                    Click="OnRegenerateKeyClick"/>
-                                        </Grid>
 
                                         <Grid Margin="0,0,0,14">
                                             <Grid.ColumnDefinitions>

@@ -1215,10 +1215,18 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnCopySyncKeyClick(object sender, RoutedEventArgs e)
+    {
+        var key = SyncKeyBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(key)) return;
+        System.Windows.Clipboard.SetText(key);
+        ShowNotice("已复制同步分组口令，粘贴到其他设备保存即可自动同组");
+    }
+
     private void OnRegenerateKeyClick(object sender, RoutedEventArgs e)
     {
         SyncKeyBox.Text = SyncCrypto.GenerateSyncKey();
-        ShowNotice("已生成新同步密钥，点击“保存设置并重连”后生效");
+        ShowNotice("已生成新同步分组口令，点击「保存设置并重连」后生效（其他设备需同步更新或重新扫码）");
     }
 
     private void OnCopyGroupIdClick(object sender, RoutedEventArgs e)
@@ -1318,7 +1326,7 @@ public partial class MainWindow : Window
         var syncKey = SyncKeyBox.Text.Trim();
         if (syncKey.Length < 8)
         {
-            ShowNotice("同步密钥长度至少 8 位");
+            ShowNotice("同步分组口令长度至少 8 位（同组设备需填写一致）");
             return;
         }
 

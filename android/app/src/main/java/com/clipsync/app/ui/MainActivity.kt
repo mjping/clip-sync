@@ -445,6 +445,22 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
 
+        binding.btnCopySyncKey.setOnClickListener {
+            val key = binding.etSyncKey.text?.toString()?.trim().orEmpty()
+            if (key.isNotBlank()) {
+                app.clipboardController.copyFromHistoryLocally(
+                    ProtocolConstants.KIND_TEXT,
+                    ProtocolConstants.MIME_TEXT_PLAIN,
+                    key,
+                    null,
+                    null
+                )
+                Toast.makeText(this, "已复制同步分组口令，粘贴到其他设备即可自动同组", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "当前尚未填写同步分组口令", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         binding.btnShareTodayLog.setOnClickListener {
             shareTodayLogFile()
         }
@@ -872,7 +888,6 @@ class MainActivity : AppCompatActivity() {
             updateRelayUrlPreview(config.relayUrl)
             binding.etRelayToken.setText(config.relayToken)
             binding.etLanHint.setText(config.lanHint)
-            binding.switchAutoStart.isChecked = config.autoStartOnBoot
             binding.switchExcludeFromRecents.isChecked = config.excludeFromRecents
             binding.switchSyncEnabled.isChecked = config.syncEnabled
             selectRetentionHours(config.historyRetentionHours)
@@ -884,7 +899,7 @@ class MainActivity : AppCompatActivity() {
     private fun saveSettingsFromUi() {
         val syncKey = binding.etSyncKey.text.toString().trim()
         if (syncKey.length < 8) {
-            Toast.makeText(this, "同步密钥至少 8 位（推荐直接扫码导入）", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "同步分组口令至少 8 位（同组设备需填写一致，或直接扫码导入）", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -908,7 +923,7 @@ class MainActivity : AppCompatActivity() {
             relayToken = binding.etRelayToken.text.toString().trim(),
             lanHint = binding.etLanHint.text.toString().trim(),
             lanUdpPort = ProtocolConstants.DEFAULT_LAN_UDP_PORT,
-            autoStartOnBoot = binding.switchAutoStart.isChecked,
+            autoStartOnBoot = true,
             syncEnabled = binding.switchSyncEnabled.isChecked,
             historyRetentionHours = selectedRetentionHours,
             excludeFromRecents = binding.switchExcludeFromRecents.isChecked

@@ -874,7 +874,7 @@ class HybridSyncEngine(
                 RelayStatusLevel.Connected,
                 if (peerCount > 0) "已连接 · ${peerCount}台" else "已连接",
                 if (peerCount > 0) "已连上中转服务（在线：$names）"
-                else "已连上中转服务（当前无其他同组设备经中转在线）"
+                else "已连上中转服务（暂无其他同组设备在线，请确认各端「同步分组口令」一致）"
             )
             WsClientState.AuthFailed -> Triple(
                 RelayStatusLevel.Error,

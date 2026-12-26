@@ -1311,19 +1311,6 @@
                             android:paddingVertical="4dp">
 
                             <com.google.android.material.materialswitch.MaterialSwitch
-                                android:id="@+id/switchAutoStart"
-                                style="@style/Widget.ClipSync.Switch"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:checked="true"
-                                android:text="开机自动启动同步服务" />
-
-                            <View
-                                android:layout_width="match_parent"
-                                android:layout_height="1dp"
-                                android:background="@color/border_subtle" />
-
-                            <com.google.android.material.materialswitch.MaterialSwitch
                                 android:id="@+id/switchExcludeFromRecents"
                                 style="@style/Widget.ClipSync.Switch"
                                 android:layout_width="match_parent"
@@ -1445,6 +1432,81 @@
                                 android:textSize="11.5sp"
                                 android:textStyle="bold" />
                         </LinearLayout>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Category 1.8: Sync Group Passphrase (determines LAN & Relay group + E2EE) -->
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="@color/surface_card"
+                    app:cardCornerRadius="18dp"
+                    app:cardElevation="0.5dp"
+                    app:strokeColor="@color/border_subtle"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="同步分组口令"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14.5sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/btnCopySyncKey"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:background="@drawable/bg_pill_badge"
+                                android:backgroundTint="@color/accent_emerald_soft"
+                                android:clickable="true"
+                                android:focusable="true"
+                                android:paddingHorizontal="10dp"
+                                android:paddingVertical="4dp"
+                                android:text="复制口令"
+                                android:textColor="@color/accent_emerald_text"
+                                android:textSize="11.5sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:layout_marginBottom="10dp"
+                            android:text="多台电脑和手机填写完全相同的口令，就会自动归入同一分组（局域网与跨网中转均按此口令分组并端到端加密）；扫码配对会自动导入。"
+                            android:textColor="@color/text_muted"
+                            android:textSize="11.5sp" />
+
+                        <com.google.android.material.textfield.TextInputLayout
+                            style="@style/Widget.ClipSync.TextInputLayout"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:hint="至少 8 位分组口令（同组设备需完全一致）">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/etSyncKey"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:fontFamily="monospace"
+                                android:singleLine="true"
+                                android:textColor="@color/text_primary"
+                                android:textSize="13.5sp" />
+                        </com.google.android.material.textfield.TextInputLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
@@ -1623,7 +1685,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_marginTop="2dp"
-                                    android:text="进阶后台同步（Shizuku）、同步密钥、局域网地址与运行日志"
+                                    android:text="进阶后台同步（Shizuku）、局域网地址与运行日志"
                                     android:textColor="@color/text_muted"
                                     android:textSize="11.5sp" />
                             </LinearLayout>
@@ -1708,23 +1770,6 @@
                                     app:backgroundTint="@color/accent_emerald_soft"
                                     app:cornerRadius="10dp" />
                             </LinearLayout>
-
-                            <com.google.android.material.textfield.TextInputLayout
-                                style="@style/Widget.ClipSync.TextInputLayout"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginBottom="10dp"
-                                android:hint="同步密钥（端到端加密）">
-
-                                <com.google.android.material.textfield.TextInputEditText
-                                    android:id="@+id/etSyncKey"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:fontFamily="monospace"
-                                    android:singleLine="true"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="13.5sp" />
-                            </com.google.android.material.textfield.TextInputLayout>
 
                             <com.google.android.material.textfield.TextInputLayout
                                 style="@style/Widget.ClipSync.TextInputLayout"
