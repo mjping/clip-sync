@@ -1,6 +1,6 @@
-# ClipSync V1
+# ClipSync
 
-轻量、高可靠的 **Android ↔ Windows** 剪贴板同步工具（替代 `aa2013/ClipShare` 的精简稳定版）。
+轻量、高可靠的 **Android ↔ Windows** 剪贴板与文件跨端加密同步工具。
 
 ## 核心特性
 

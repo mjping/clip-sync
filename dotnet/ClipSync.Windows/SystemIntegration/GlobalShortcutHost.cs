@@ -11,7 +11,7 @@ namespace ClipSync.Windows.SystemIntegration;
 /// <summary>
 /// Manages global quick-clipboard shortcut registration using official Win32 RegisterHotKey
 /// (no low-level keyboard hook).
-/// When Win+V takeover is enabled, follows the ClipShare approach: appends 'V' to
+/// When Win+V takeover is enabled, appends 'V' to
 /// HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced\DisabledHotkeys,
 /// restarts explorer.exe to release native Win+V, and registers official Win+V hotkey.
 /// When disabled, removes 'V' cleanly (deleting the value if empty) and restarts explorer.exe
