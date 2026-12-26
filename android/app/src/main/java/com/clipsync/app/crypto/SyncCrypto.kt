@@ -1,6 +1,10 @@
 package com.clipsync.app.crypto
 
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
+import com.clipsync.app.protocol.FileDoneMessage
+import com.clipsync.app.protocol.FileOfferMessage
+import com.clipsync.app.protocol.FileStreamFinal
+import com.clipsync.app.protocol.FileStreamMeta
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import kotlinx.serialization.Serializable
@@ -200,6 +204,173 @@ object SyncCrypto {
 
     fun buildPayloadAad(groupId: String, eventId: String, senderId: String, kind: String): ByteArray =
         "v1|$groupId|$eventId|$senderId|$kind".toByteArray(StandardCharsets.UTF_8)
+
+    fun buildFileOfferAad(groupId: String, transferId: String, senderId: String): ByteArray =
+        "v1|file-offer|$groupId|$transferId|$senderId".toByteArray(StandardCharsets.UTF_8)
+
+    fun buildFileChunkAad(
+        groupId: String,
+        transferId: String,
+        senderId: String,
+        chunkIndex: Long,
+        isFinal: Boolean
+    ): ByteArray =
+        "v1|file-chunk|$groupId|$transferId|$senderId|$chunkIndex|${if (isFinal) 1 else 0}".toByteArray(StandardCharsets.UTF_8)
+
+    fun buildFileDoneAad(
+        groupId: String,
+        transferId: String,
+        senderId: String,
+        totalBytes: Long,
+        totalChunks: Long
+    ): ByteArray =
+        "v1|file-done|$groupId|$transferId|$senderId|$totalBytes|$totalChunks".toByteArray(StandardCharsets.UTF_8)
+
+    fun generateStreamBaseNonce(): ByteArray = ByteArray(12).also { rng.nextBytes(it) }
+
+    fun deriveStreamNonce(baseNonce: ByteArray, domain: Byte, sequence: Long): ByteArray {
+        require(baseNonce.size == 12) { "Base nonce must be 12 bytes." }
+        require(sequence >= 0L) { "Sequence must be non-negative." }
+        val nonce = baseNonce.copyOf()
+        nonce[3] = (nonce[3].toInt() xor domain.toInt()).toByte()
+        nonce[4] = (nonce[4].toInt() xor ((sequence ushr 56) and 0xFFL).toInt()).toByte()
+        nonce[5] = (nonce[5].toInt() xor ((sequence ushr 48) and 0xFFL).toInt()).toByte()
+        nonce[6] = (nonce[6].toInt() xor ((sequence ushr 40) and 0xFFL).toInt()).toByte()
+        nonce[7] = (nonce[7].toInt() xor ((sequence ushr 32) and 0xFFL).toInt()).toByte()
+        nonce[8] = (nonce[8].toInt() xor ((sequence ushr 24) and 0xFFL).toInt()).toByte()
+        nonce[9] = (nonce[9].toInt() xor ((sequence ushr 16) and 0xFFL).toInt()).toByte()
+        nonce[10] = (nonce[10].toInt() xor ((sequence ushr 8) and 0xFFL).toInt()).toByte()
+        nonce[11] = (nonce[11].toInt() xor (sequence and 0xFFL).toInt()).toByte()
+        return nonce
+    }
+
+    fun decodeStreamBaseNonce(baseNonceB64: String): ByteArray {
+        val bytes = Base64.getDecoder().decode(baseNonceB64)
+        if (bytes.size != 12) throw GeneralSecurityException("Invalid stream base nonce length: ${bytes.size}")
+        return bytes
+    }
+
+    fun encryptFileMeta(keys: DerivedKeys, baseNonce: ByteArray, meta: FileStreamMeta): ByteArray {
+        val plaintext = ProtocolJson.encode(meta).toByteArray(StandardCharsets.UTF_8)
+        val nonce = deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_OFFER, 0L)
+        val aad = buildFileOfferAad(keys.groupId, meta.transferId, meta.senderId)
+        return encryptAead(keys.encKey, nonce, plaintext, 0, plaintext.size, aad)
+    }
+
+    fun decryptFileMeta(keys: DerivedKeys, offer: FileOfferMessage): FileStreamMeta {
+        val baseNonce = decodeStreamBaseNonce(offer.baseNonce)
+        val ciphertextAndTag = Base64.getDecoder().decode(offer.encryptedMeta)
+        val nonce = deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_OFFER, 0L)
+        val aad = buildFileOfferAad(keys.groupId, offer.transferId, offer.senderId)
+        val plaintext = decryptAead(keys.encKey, nonce, ciphertextAndTag, aad)
+        val meta = ProtocolJson.decode<FileStreamMeta>(String(plaintext, StandardCharsets.UTF_8))
+
+        if (meta.transferId != offer.transferId ||
+            meta.senderId != offer.senderId ||
+            meta.totalBytes != offer.totalBytes ||
+            meta.chunkSize != offer.chunkSize ||
+            meta.totalChunks != offer.totalChunks
+        ) {
+            throw GeneralSecurityException("File offer envelope does not match authenticated metadata.")
+        }
+
+        return meta.copy(
+            fileName = ClipboardPayload.sanitizeFileName(meta.fileName),
+            mime = meta.mime.trim().ifBlank { ProtocolConstants.MIME_OCTET_STREAM }
+        )
+    }
+
+    fun encryptFileChunk(
+        keys: DerivedKeys,
+        baseNonce: ByteArray,
+        transferId: String,
+        senderId: String,
+        chunkIndex: Long,
+        isFinal: Boolean,
+        plaintext: ByteArray,
+        offset: Int = 0,
+        length: Int = plaintext.size
+    ): ByteArray {
+        require(length in 1..ProtocolConstants.FILE_STREAM_CHUNK_SIZE_BYTES) {
+            "Invalid plaintext chunk length: $length"
+        }
+        val nonce = deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_CHUNK, chunkIndex)
+        val aad = buildFileChunkAad(keys.groupId, transferId, senderId, chunkIndex, isFinal)
+        return encryptAead(keys.encKey, nonce, plaintext, offset, length, aad)
+    }
+
+    fun decryptFileChunk(
+        keys: DerivedKeys,
+        baseNonce: ByteArray,
+        transferId: String,
+        senderId: String,
+        chunkIndex: Long,
+        isFinal: Boolean,
+        ciphertextAndTag: ByteArray
+    ): ByteArray {
+        if (ciphertextAndTag.size < 17) throw GeneralSecurityException("Encrypted file chunk too short.")
+        val nonce = deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_CHUNK, chunkIndex)
+        val aad = buildFileChunkAad(keys.groupId, transferId, senderId, chunkIndex, isFinal)
+        return decryptAead(keys.encKey, nonce, ciphertextAndTag, aad)
+    }
+
+    fun encryptFileFinal(
+        keys: DerivedKeys,
+        baseNonce: ByteArray,
+        senderId: String,
+        finalMeta: FileStreamFinal
+    ): ByteArray {
+        val plaintext = ProtocolJson.encode(finalMeta).toByteArray(StandardCharsets.UTF_8)
+        val nonce = deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_DONE, finalMeta.totalChunks)
+        val aad = buildFileDoneAad(keys.groupId, finalMeta.transferId, senderId, finalMeta.totalBytes, finalMeta.totalChunks)
+        return encryptAead(keys.encKey, nonce, plaintext, 0, plaintext.size, aad)
+    }
+
+    fun decryptFileFinal(
+        keys: DerivedKeys,
+        baseNonce: ByteArray,
+        done: FileDoneMessage
+    ): FileStreamFinal {
+        val ciphertextAndTag = Base64.getDecoder().decode(done.encryptedFinal)
+        val nonce = deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_DONE, done.totalChunks)
+        val aad = buildFileDoneAad(keys.groupId, done.transferId, done.senderId, done.totalBytes, done.totalChunks)
+        val plaintext = decryptAead(keys.encKey, nonce, ciphertextAndTag, aad)
+        val finalMeta = ProtocolJson.decode<FileStreamFinal>(String(plaintext, StandardCharsets.UTF_8))
+        if (finalMeta.transferId != done.transferId ||
+            finalMeta.totalBytes != done.totalBytes ||
+            finalMeta.totalChunks != done.totalChunks
+        ) {
+            throw GeneralSecurityException("File done envelope does not match authenticated digest.")
+        }
+        return finalMeta
+    }
+
+    private fun encryptAead(
+        key: ByteArray,
+        nonce: ByteArray,
+        plaintext: ByteArray,
+        offset: Int,
+        length: Int,
+        aad: ByteArray
+    ): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(aad)
+        return cipher.doFinal(plaintext, offset, length)
+    }
+
+    private fun decryptAead(
+        key: ByteArray,
+        nonce: ByteArray,
+        ciphertextAndTag: ByteArray,
+        aad: ByteArray
+    ): ByteArray {
+        if (ciphertextAndTag.size < 16) throw GeneralSecurityException("Ciphertext too short.")
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(aad)
+        return cipher.doFinal(ciphertextAndTag)
+    }
 
     fun encryptPayload(
         keys: DerivedKeys,

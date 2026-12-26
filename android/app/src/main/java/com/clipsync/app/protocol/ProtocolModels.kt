@@ -124,6 +124,81 @@ data class PullLatestMessage(
 )
 
 @Serializable
+data class FileStreamMeta(
+    val transferId: String,
+    val senderId: String,
+    val senderName: String,
+    val ts: Long,
+    val fileName: String,
+    val mime: String,
+    val totalBytes: Long,
+    val chunkSize: Int,
+    val totalChunks: Long
+)
+
+@Serializable
+data class FileStreamFinal(
+    val transferId: String,
+    val totalBytes: Long,
+    val totalChunks: Long,
+    val sha256: String
+)
+
+@Serializable
+data class FileOfferMessage(
+    val t: String = "file_offer",
+    val transferId: String,
+    val senderId: String,
+    val ts: Long,
+    val totalBytes: Long,
+    val chunkSize: Int,
+    val totalChunks: Long,
+    val baseNonce: String,
+    val encryptedMeta: String,
+    val excludeDeviceIds: List<String>? = null
+)
+
+@Serializable
+data class FileAckMessage(
+    val t: String = "file_ack",
+    val transferId: String,
+    val senderId: String,
+    val receiverId: String,
+    val ackedChunk: Long,
+    val accepted: Boolean = true,
+    val completed: Boolean = false,
+    val reason: String? = null
+)
+
+@Serializable
+data class FileDoneMessage(
+    val t: String = "file_done",
+    val transferId: String,
+    val senderId: String,
+    val totalBytes: Long,
+    val totalChunks: Long,
+    val encryptedFinal: String
+)
+
+@Serializable
+data class FileCancelMessage(
+    val t: String = "file_cancel",
+    val transferId: String,
+    val senderId: String,
+    val actorId: String,
+    val targetDeviceId: String? = null,
+    val reason: String? = null
+)
+
+@Serializable
+data class FileChunkHeader(
+    val transferId: String,
+    val senderId: String,
+    val chunkIndex: Long,
+    val isFinal: Boolean
+)
+
+@Serializable
 data class ChunkHeader(
     val eventId: String,
     val senderId: String,

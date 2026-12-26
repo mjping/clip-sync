@@ -5,15 +5,23 @@ public static class ProtocolConstants
     public const int ProtocolVersion = 1;
     public const byte PlaintextFormatVersion = 1;
     public const byte BinaryFrameTypeClipChunk = 0x01;
+    public const byte BinaryFrameTypeFileChunk = 0x02;
+
+    public const byte FileStreamNonceDomainOffer = 0x01;
+    public const byte FileStreamNonceDomainChunk = 0x02;
+    public const byte FileStreamNonceDomainDone = 0x03;
 
     public const int DefaultLanWsPort = 19527;
     public const int DefaultLanUdpPort = 19528;
 
     public const int MaxTextBytes = 2 * 1024 * 1024;          // 2 MiB
     public const int MaxImageBytes = 10 * 1024 * 1024;        // 10 MiB
-    public const int MaxFileBytes = 50 * 1024 * 1024;         // 50 MiB
+    public const int MaxFileBytes = 50 * 1024 * 1024;         // Legacy 0x01 compatibility ceiling
     public const int MaxEncryptedBlobBytes = MaxFileBytes + 64 * 1024;
     public const int ChunkSizeBytes = 256 * 1024;             // 256 KiB
+    public const int FileStreamChunkSizeBytes = 256 * 1024;   // 256 KiB plaintext per streaming chunk
+    public const int FileStreamWindowChunks = 8;              // 2 MiB max in-flight window
+    public const int FileStreamAckStride = 4;                 // ACK every 4 chunks (1 MiB) + final
     public const int MaxTotalChunks = 256;
     public const int MaxWsFrameBytes = 512 * 1024;            // 512 KiB
 
@@ -24,6 +32,10 @@ public static class ProtocolConstants
     public const int LanAckFallbackTextTimeoutMs = 2_000;
     public const int LanAckFallbackImageTimeoutMs = 8_000;
     public const int LanAckFallbackFileTimeoutMs = 20_000;
+    public const int FileOfferLanTimeoutMs = 5_000;
+    public const int FileOfferRelayTimeoutMs = 15_000;
+    public const int FileStreamAckTimeoutMs = 30_000;
+    public const int FileStreamReceiveIdleTimeoutMs = 45_000;
     public const int DiscoveryReplayWindowMs = 300_000;       // 5 min clock skew tolerance
     public const int ReassemblyTimeoutMs = 60_000;
 

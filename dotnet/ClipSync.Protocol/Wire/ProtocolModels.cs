@@ -131,6 +131,109 @@ public sealed record PullLatestMessage(
     public static PullLatestMessage Create(string eventId) => new("pull_latest", eventId);
 }
 
+public sealed record FileStreamMeta(
+    string TransferId,
+    string SenderId,
+    string SenderName,
+    long Ts,
+    string FileName,
+    string Mime,
+    long TotalBytes,
+    int ChunkSize,
+    long TotalChunks);
+
+public sealed record FileStreamFinal(
+    string TransferId,
+    long TotalBytes,
+    long TotalChunks,
+    string Sha256);
+
+public sealed record FileOfferMessage(
+    string T,
+    string TransferId,
+    string SenderId,
+    long Ts,
+    long TotalBytes,
+    int ChunkSize,
+    long TotalChunks,
+    string BaseNonce,
+    string EncryptedMeta,
+    List<string>? ExcludeDeviceIds = null)
+{
+    public static FileOfferMessage Create(
+        string transferId,
+        string senderId,
+        long ts,
+        long totalBytes,
+        int chunkSize,
+        long totalChunks,
+        string baseNonce,
+        string encryptedMeta,
+        List<string>? excludeDeviceIds = null) =>
+        new("file_offer", transferId, senderId, ts, totalBytes, chunkSize, totalChunks, baseNonce, encryptedMeta, excludeDeviceIds);
+}
+
+public sealed record FileAckMessage(
+    string T,
+    string TransferId,
+    string SenderId,
+    string ReceiverId,
+    long AckedChunk,
+    bool Accepted = true,
+    bool Completed = false,
+    string? Reason = null)
+{
+    public static FileAckMessage Create(
+        string transferId,
+        string senderId,
+        string receiverId,
+        long ackedChunk,
+        bool accepted = true,
+        bool completed = false,
+        string? reason = null) =>
+        new("file_ack", transferId, senderId, receiverId, ackedChunk, accepted, completed, reason);
+}
+
+public sealed record FileDoneMessage(
+    string T,
+    string TransferId,
+    string SenderId,
+    long TotalBytes,
+    long TotalChunks,
+    string EncryptedFinal)
+{
+    public static FileDoneMessage Create(
+        string transferId,
+        string senderId,
+        long totalBytes,
+        long totalChunks,
+        string encryptedFinal) =>
+        new("file_done", transferId, senderId, totalBytes, totalChunks, encryptedFinal);
+}
+
+public sealed record FileCancelMessage(
+    string T,
+    string TransferId,
+    string SenderId,
+    string ActorId,
+    string? TargetDeviceId = null,
+    string? Reason = null)
+{
+    public static FileCancelMessage Create(
+        string transferId,
+        string senderId,
+        string actorId,
+        string? targetDeviceId = null,
+        string? reason = null) =>
+        new("file_cancel", transferId, senderId, actorId, targetDeviceId, reason);
+}
+
+public sealed record FileChunkHeader(
+    string TransferId,
+    string SenderId,
+    long ChunkIndex,
+    bool IsFinal);
+
 public sealed record ChunkHeader(
     string EventId,
     string SenderId,

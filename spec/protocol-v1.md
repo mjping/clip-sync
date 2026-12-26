@@ -86,6 +86,26 @@ Format:
 - Chunk payload size: max 256 KiB (262,144 bytes).
 - Receiver reassembles all chunks for `eventId`, validates `totalSize <= 10,551,296`, decrypts via AES-256-GCM, checks `sha256`, applies clipboard, and replies `ack`.
 
+### 3.3 Streaming File Transfer (Unlimited Size, Frame `0x02`)
+
+Files are streamed chunk-by-chunk with per-chunk AES-256-GCM authentication and sliding-window backpressure (constant memory, no size cap, zero relay buffering):
+
+1. **Per-transfer Base Nonce & Nonce Derivation**:
+   - Sender generates random 12-byte `baseNonce` per `transferId`.
+   - `deriveStreamNonce(baseNonce, domainByte, seq64)` XORs `domainByte` into `baseNonce[3]` and big-endian unsigned 64-bit `seq64` into `baseNonce[4..11]`:
+     - `domainByte = 0x01, seq = 0`: encrypts `FileStreamMeta` JSON inside `file_offer` (`AAD = "v1|file-offer|" + groupId + "|" + transferId + "|" + senderId`).
+     - `domainByte = 0x02, seq = chunkIndex`: encrypts each 256 KiB plaintext chunk in binary frame `0x02` (`AAD = "v1|file-chunk|" + groupId + "|" + transferId + "|" + senderId + "|" + chunkIndex + "|" + (isFinal ? 1 : 0)`).
+     - `domainByte = 0x03, seq = totalChunks`: encrypts `FileStreamFinal` JSON (`sha256`, `totalBytes`, `totalChunks`) inside `file_done` (`AAD = "v1|file-done|" + groupId + "|" + transferId + "|" + senderId + "|" + totalBytes + "|" + totalChunks`).
+2. **Control Frames**:
+   - `file_offer`: `{"t":"file_offer","transferId":"...","senderId":"...","ts":...,"totalBytes":...,"chunkSize":262144,"totalChunks":...,"baseNonce":"<b64>","encryptedMeta":"<b64>","excludeDeviceIds":[...]}`
+   - `file_ack`: `{"t":"file_ack","transferId":"...","senderId":"...","receiverId":"...","ackedChunk":-1,"accepted":true,"completed":false}` (`ackedChunk=-1` accepts offer; receiver ACKs every 4 chunks and sets `completed=true` after committing file on `file_done`).
+   - `file_done`: `{"t":"file_done","transferId":"...","senderId":"...","totalBytes":...,"totalChunks":...,"encryptedFinal":"<b64>"}`
+   - `file_cancel`: `{"t":"file_cancel","transferId":"...","senderId":"...","actorId":"...","targetDeviceId":"...","reason":"..."}`
+3. **Binary Frame `0x02`**:
+   - `[1 byte frameType = 0x02][2 bytes big-endian uint16 headerJsonLen][headerJson UTF-8][chunkCiphertextAndTag]`
+   - `headerJson`: `{"transferId":"...","senderId":"...","chunkIndex":0,"isFinal":false}`
+   - Sliding window: max 8 unacked chunks (2 MiB) in flight. Relay forwards `0x02` and `file_*` directly without buffering or modifying `LatestMeta`.
+
 ## 4. LAN UDP Discovery (Port 19528)
 
 JSON UTF-8 datagram:

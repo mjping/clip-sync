@@ -140,7 +140,171 @@ public sealed class GroupRoomManager
 
         if (removed)
         {
+            session.EventExcludes.Clear();
             await BroadcastPeersAsync(room, excludeDeviceId: null, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    public async Task HandleFileOfferAsync(
+        GroupRoom room,
+        RelayPeerSession sender,
+        string rawJson,
+        FileOfferMessage offer,
+        CancellationToken ct)
+    {
+        if (offer.ExcludeDeviceIds is { Count: > 0 })
+            sender.EventExcludes[offer.TransferId] = new HashSet<string>(offer.ExcludeDeviceIds, StringComparer.Ordinal);
+        else
+            sender.EventExcludes.TryRemove(offer.TransferId, out _);
+
+        sender.EventExcludes.TryGetValue(offer.TransferId, out var excludes);
+        var targets = GetForwardTargets(room, sender.DeviceId, excludes);
+
+        foreach (var target in targets)
+        {
+            try
+            {
+                if (target.Connection.IsOpen)
+                    await target.Connection.SendTextAsync(rawJson, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed forwarding file_offer {TransferId} to {Target}", offer.TransferId, target.DeviceId);
+            }
+        }
+    }
+
+    public async Task HandleIncomingFileChunkAsync(
+        GroupRoom room,
+        RelayPeerSession sender,
+        byte[] rawFrame,
+        FileChunkHeader header,
+        CancellationToken ct)
+    {
+        sender.EventExcludes.TryGetValue(header.TransferId, out var excludes);
+        var targets = GetForwardTargets(room, sender.DeviceId, excludes);
+
+        foreach (var target in targets)
+        {
+            try
+            {
+                if (target.Connection.IsOpen)
+                    await target.Connection.SendBinaryAsync(rawFrame, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed forwarding file chunk {TransferId}#{Idx} to {Target}",
+                    header.TransferId, header.ChunkIndex, target.DeviceId);
+            }
+        }
+    }
+
+    public async Task HandleFileDoneAsync(
+        GroupRoom room,
+        RelayPeerSession sender,
+        string rawJson,
+        FileDoneMessage done,
+        CancellationToken ct)
+    {
+        sender.EventExcludes.TryRemove(done.TransferId, out var excludes);
+        var targets = GetForwardTargets(room, sender.DeviceId, excludes);
+
+        foreach (var target in targets)
+        {
+            try
+            {
+                if (target.Connection.IsOpen)
+                    await target.Connection.SendTextAsync(rawJson, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed forwarding file_done {TransferId} to {Target}", done.TransferId, target.DeviceId);
+            }
+        }
+    }
+
+    public async Task HandleFileAckAsync(
+        GroupRoom room,
+        RelayPeerSession from,
+        string rawJson,
+        FileAckMessage ack,
+        CancellationToken ct)
+    {
+        RelayPeerSession? senderPeer = null;
+        lock (room.Gate)
+        {
+            room.LastActivityUtc = DateTimeOffset.UtcNow;
+            if (!string.Equals(ack.SenderId, from.DeviceId, StringComparison.Ordinal))
+                room.Peers.TryGetValue(ack.SenderId, out senderPeer);
+        }
+
+        if (senderPeer is null || !senderPeer.Connection.IsOpen)
+            return;
+
+        try
+        {
+            await senderPeer.Connection.SendTextAsync(rawJson, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed forwarding file_ack {TransferId} to {Sender}", ack.TransferId, ack.SenderId);
+        }
+    }
+
+    public async Task HandleFileCancelAsync(
+        GroupRoom room,
+        RelayPeerSession from,
+        string rawJson,
+        FileCancelMessage cancel,
+        CancellationToken ct)
+    {
+        from.EventExcludes.TryRemove(cancel.TransferId, out var excludes);
+
+        List<RelayPeerSession> targets;
+        if (!string.IsNullOrWhiteSpace(cancel.TargetDeviceId))
+        {
+            targets = [];
+            lock (room.Gate)
+            {
+                room.LastActivityUtc = DateTimeOffset.UtcNow;
+                if (!string.Equals(cancel.TargetDeviceId, from.DeviceId, StringComparison.Ordinal) &&
+                    room.Peers.TryGetValue(cancel.TargetDeviceId, out var directTarget))
+                {
+                    targets.Add(directTarget);
+                }
+            }
+        }
+        else
+        {
+            targets = GetForwardTargets(room, from.DeviceId, excludes);
+        }
+
+        foreach (var target in targets)
+        {
+            try
+            {
+                if (target.Connection.IsOpen)
+                    await target.Connection.SendTextAsync(rawJson, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed forwarding file_cancel {TransferId} to {Target}", cancel.TransferId, target.DeviceId);
+            }
+        }
+    }
+
+    private static List<RelayPeerSession> GetForwardTargets(
+        GroupRoom room,
+        string senderDeviceId,
+        HashSet<string>? excludes)
+    {
+        lock (room.Gate)
+        {
+            room.LastActivityUtc = DateTimeOffset.UtcNow;
+            return room.Peers.Values
+                .Where(p => !string.Equals(p.DeviceId, senderDeviceId, StringComparison.Ordinal) &&
+                            (excludes is null || !excludes.Contains(p.DeviceId)))
+                .ToList();
         }
     }
 

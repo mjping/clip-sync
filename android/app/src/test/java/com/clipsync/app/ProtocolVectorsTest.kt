@@ -4,6 +4,12 @@ import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.protocol.BinaryChunkCodec
 import com.clipsync.app.protocol.ChunkReassembler
+import com.clipsync.app.protocol.FileChunkHeader
+import com.clipsync.app.protocol.FileDoneMessage
+import com.clipsync.app.protocol.FileOfferMessage
+import com.clipsync.app.protocol.FileStreamCodec
+import com.clipsync.app.protocol.FileStreamFinal
+import com.clipsync.app.protocol.FileStreamMeta
 import com.clipsync.app.protocol.LanDiscoveryPacket
 import com.clipsync.app.protocol.LoopGuard
 import com.clipsync.app.protocol.PairingUri
@@ -21,7 +27,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.security.GeneralSecurityException
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Base64
 
 class ProtocolVectorsTest {
 
@@ -145,6 +154,128 @@ class ProtocolVectorsTest {
         assertEquals("季度报告 2026.pdf", decrypted.fileName)
         assertEquals("application/pdf", decrypted.mime)
         assertArrayEquals(rawFile, decrypted.data)
+    }
+
+    @Test
+    fun fileStreamProtocolPerChunkEncryptDecodeAndTamperResistanceWorks() {
+        val keys = SyncCrypto.deriveKeys("ClipSync-Test-Vector-Key-2026_v1")
+        val wrongKeys = SyncCrypto.deriveKeys("wrong-stream-key-999999")
+        val baseNonce = SyncCrypto.fromHex("000102030405060708090a0b")
+
+        // Must match C# DeriveStreamNonce outputs byte-for-byte
+        assertEquals(
+            "000102020405060708090a0b",
+            SyncCrypto.toHexLower(SyncCrypto.deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_OFFER, 0L))
+        )
+        assertEquals(
+            "000102010405060708090a0b",
+            SyncCrypto.toHexLower(SyncCrypto.deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_CHUNK, 0L))
+        )
+        assertEquals(
+            "000102010405060708090a0a",
+            SyncCrypto.toHexLower(SyncCrypto.deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_CHUNK, 1L))
+        )
+        assertEquals(
+            "000102000405060708090a09",
+            SyncCrypto.toHexLower(SyncCrypto.deriveStreamNonce(baseNonce, ProtocolConstants.FILE_STREAM_NONCE_DOMAIN_DONE, 2L))
+        )
+
+        val transferId = "01948a12bc34-stream01"
+        val senderId = "win-test-01"
+        val chunk0Plain = ByteArray(ProtocolConstants.FILE_STREAM_CHUNK_SIZE_BYTES).also { SecureRandom().nextBytes(it) }
+        val chunk1Plain = "ClipSync streaming chunk test! 流式分片".toByteArray(Charsets.UTF_8)
+        val totalBytes = chunk0Plain.size.toLong() + chunk1Plain.size.toLong()
+
+        val meta = FileStreamMeta(
+            transferId = transferId,
+            senderId = senderId,
+            senderName = "WorkPC",
+            ts = 1735100005000L,
+            fileName = "../../secret/4k-demo.mp4",
+            mime = "video/mp4",
+            totalBytes = totalBytes,
+            chunkSize = ProtocolConstants.FILE_STREAM_CHUNK_SIZE_BYTES,
+            totalChunks = 2L
+        )
+
+        val offer = FileOfferMessage(
+            transferId = transferId,
+            senderId = senderId,
+            ts = meta.ts,
+            totalBytes = totalBytes,
+            chunkSize = meta.chunkSize,
+            totalChunks = meta.totalChunks,
+            baseNonce = Base64.getEncoder().encodeToString(baseNonce),
+            encryptedMeta = Base64.getEncoder().encodeToString(SyncCrypto.encryptFileMeta(keys, baseNonce, meta))
+        )
+
+        FileStreamCodec.validateOffer(offer)
+        val decryptedMeta = SyncCrypto.decryptFileMeta(keys, offer)
+        assertEquals("4k-demo.mp4", decryptedMeta.fileName)
+        assertEquals(totalBytes, decryptedMeta.totalBytes)
+
+        // Outer totalBytes tamper must fail
+        var outerMismatchFailed = false
+        try {
+            SyncCrypto.decryptFileMeta(keys, offer.copy(totalBytes = totalBytes + 1))
+        } catch (_: GeneralSecurityException) {
+            outerMismatchFailed = true
+        }
+        assertTrue(outerMismatchFailed)
+
+        val c0 = SyncCrypto.encryptFileChunk(keys, baseNonce, transferId, senderId, 0L, false, chunk0Plain)
+        val c1 = SyncCrypto.encryptFileChunk(keys, baseNonce, transferId, senderId, 1L, true, chunk1Plain)
+
+        // Cross-platform OpenSSL/.NET reference ciphertext check from spec/protocol-vectors.json
+        val vecRoot = ProtocolJson.json.parseToJsonElement(findVectorFile().readText()).jsonObject
+        val streamVec = vecRoot["fileStreamChunkVector"]!!.jsonObject
+        assertEquals(streamVec["expectedCiphertextAndTagHex"]!!.jsonPrimitive.content, SyncCrypto.toHexLower(c1))
+
+        val f0 = FileStreamCodec.encodeChunkFrame(FileChunkHeader(transferId, senderId, 0L, false), c0)
+        val f1 = FileStreamCodec.encodeChunkFrame(FileChunkHeader(transferId, senderId, 1L, true), c1)
+
+        assertEquals(ProtocolConstants.BINARY_FRAME_TYPE_FILE_CHUNK, f0[0])
+        val d0 = FileStreamCodec.decodeChunkFrame(f0)
+        val d1 = FileStreamCodec.decodeChunkFrame(f1)
+
+        val p0 = SyncCrypto.decryptFileChunk(keys, baseNonce, transferId, senderId, d0.header.chunkIndex, d0.header.isFinal, d0.ciphertextAndTag)
+        val p1 = SyncCrypto.decryptFileChunk(keys, baseNonce, transferId, senderId, d1.header.chunkIndex, d1.header.isFinal, d1.ciphertextAndTag)
+        assertArrayEquals(chunk0Plain, p0)
+        assertArrayEquals(chunk1Plain, p1)
+
+        // Anti-reorder, anti-truncation, wrong key, and bit-flip must fail
+        assertTrue(runCatching {
+            SyncCrypto.decryptFileChunk(keys, baseNonce, transferId, senderId, 1L, false, d0.ciphertextAndTag)
+        }.isFailure)
+        assertTrue(runCatching {
+            SyncCrypto.decryptFileChunk(keys, baseNonce, transferId, senderId, 0L, true, d0.ciphertextAndTag)
+        }.isFailure)
+        assertTrue(runCatching {
+            SyncCrypto.decryptFileChunk(wrongKeys, baseNonce, transferId, senderId, 1L, true, d1.ciphertextAndTag)
+        }.isFailure)
+
+        val corrupted = d1.ciphertextAndTag.copyOf()
+        corrupted[0] = (corrupted[0].toInt() xor 0x80).toByte()
+        assertTrue(runCatching {
+            SyncCrypto.decryptFileChunk(keys, baseNonce, transferId, senderId, 1L, true, corrupted)
+        }.isFailure)
+
+        val digest = MessageDigest.getInstance("SHA-256").apply {
+            update(p0)
+            update(p1)
+        }
+        val shaHex = SyncCrypto.toHexLower(digest.digest())
+        val finalMeta = FileStreamFinal(transferId, totalBytes, 2L, shaHex)
+        val doneMsg = FileDoneMessage(
+            transferId = transferId,
+            senderId = senderId,
+            totalBytes = totalBytes,
+            totalChunks = 2L,
+            encryptedFinal = Base64.getEncoder().encodeToString(SyncCrypto.encryptFileFinal(keys, baseNonce, senderId, finalMeta))
+        )
+        val decryptedFinal = SyncCrypto.decryptFileFinal(keys, baseNonce, doneMsg)
+        assertEquals(shaHex, decryptedFinal.sha256)
+        assertEquals(totalBytes, decryptedFinal.totalBytes)
     }
 
     @Test

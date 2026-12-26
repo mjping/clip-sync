@@ -159,6 +159,97 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void FileStreamProtocol_PerChunkEncryptDecodeAndTamperResistance_Works()
+    {
+        var keys = SyncCrypto.DeriveKeys("ClipSync-Test-Vector-Key-2026_v1");
+        var wrongKeys = SyncCrypto.DeriveKeys("wrong-stream-key-999999");
+        var baseNonce = Convert.FromHexString("000102030405060708090a0b");
+
+        // Deterministic cross-platform nonce derivation checks
+        Assert.Equal("000102020405060708090a0b",
+            Convert.ToHexString(SyncCrypto.DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainOffer, 0)).ToLowerInvariant());
+        Assert.Equal("000102010405060708090a0b",
+            Convert.ToHexString(SyncCrypto.DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainChunk, 0)).ToLowerInvariant());
+        Assert.Equal("000102010405060708090a0a",
+            Convert.ToHexString(SyncCrypto.DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainChunk, 1)).ToLowerInvariant());
+        Assert.Equal("000102000405060708090a09",
+            Convert.ToHexString(SyncCrypto.DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainDone, 2)).ToLowerInvariant());
+
+        var transferId = "01948a12bc34-stream01";
+        var senderId = "win-test-01";
+        var chunk0Plain = RandomNumberGenerator.GetBytes(ProtocolConstants.FileStreamChunkSizeBytes);
+        var chunk1Plain = Encoding.UTF8.GetBytes("ClipSync streaming chunk test! 流式分片");
+        var totalBytes = (long)chunk0Plain.Length + chunk1Plain.Length;
+
+        var meta = new FileStreamMeta(
+            transferId, senderId, "WorkPC", 1735100005000L,
+            @"..\..\secret\4k-demo.mp4", "video/mp4", totalBytes, ProtocolConstants.FileStreamChunkSizeBytes, 2);
+
+        var offer = FileOfferMessage.Create(
+            transferId, senderId, meta.Ts, totalBytes, meta.ChunkSize, meta.TotalChunks,
+            Convert.ToBase64String(baseNonce),
+            Convert.ToBase64String(SyncCrypto.EncryptFileMeta(keys, baseNonce, meta)));
+
+        FileStreamCodec.ValidateOffer(offer);
+        var decryptedMeta = SyncCrypto.DecryptFileMeta(keys, offer);
+        Assert.Equal("4k-demo.mp4", decryptedMeta.FileName);
+        Assert.Equal(totalBytes, decryptedMeta.TotalBytes);
+
+        // Tampered outer totalBytes must fail authenticated metadata match
+        var tamperedOffer = offer with { TotalBytes = totalBytes + 1 };
+        Assert.ThrowsAny<CryptographicException>(() => SyncCrypto.DecryptFileMeta(keys, tamperedOffer));
+
+        // Encode & decode binary 0x02 frames
+        var c0 = SyncCrypto.EncryptFileChunk(keys, baseNonce, transferId, senderId, 0, isFinal: false, chunk0Plain);
+        var c1 = SyncCrypto.EncryptFileChunk(keys, baseNonce, transferId, senderId, 1, isFinal: true, chunk1Plain);
+
+        // Cross-platform OpenSSL/Kotlin reference ciphertext check from spec/protocol-vectors.json
+        var vectorDoc = JsonDocument.Parse(File.ReadAllText(FindRepoFile(Path.Combine("spec", "protocol-vectors.json"))));
+        var streamVec = vectorDoc.RootElement.GetProperty("fileStreamChunkVector");
+        Assert.Equal(streamVec.GetProperty("expectedCiphertextAndTagHex").GetString(), Convert.ToHexString(c1).ToLowerInvariant());
+
+        var f0 = FileStreamCodec.EncodeChunkFrame(new FileChunkHeader(transferId, senderId, 0, false), c0);
+        var f1 = FileStreamCodec.EncodeChunkFrame(new FileChunkHeader(transferId, senderId, 1, true), c1);
+
+        Assert.Equal(ProtocolConstants.BinaryFrameTypeFileChunk, f0[0]);
+        var d0 = FileStreamCodec.DecodeChunkFrame(f0);
+        var d1 = FileStreamCodec.DecodeChunkFrame(f1);
+
+        var p0 = SyncCrypto.DecryptFileChunk(keys, baseNonce, transferId, senderId, d0.Header.ChunkIndex, d0.Header.IsFinal, d0.CiphertextAndTag);
+        var p1 = SyncCrypto.DecryptFileChunk(keys, baseNonce, transferId, senderId, d1.Header.ChunkIndex, d1.Header.IsFinal, d1.CiphertextAndTag);
+        Assert.Equal(chunk0Plain, p0);
+        Assert.Equal(chunk1Plain, p1);
+
+        // Anti-reorder (wrong chunkIndex), anti-truncation (flipped isFinal), wrong key, and bit flip must all fail
+        Assert.ThrowsAny<CryptographicException>(() =>
+            SyncCrypto.DecryptFileChunk(keys, baseNonce, transferId, senderId, 1, isFinal: false, d0.CiphertextAndTag));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            SyncCrypto.DecryptFileChunk(keys, baseNonce, transferId, senderId, 0, isFinal: true, d0.CiphertextAndTag));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            SyncCrypto.DecryptFileChunk(wrongKeys, baseNonce, transferId, senderId, 1, isFinal: true, d1.CiphertextAndTag));
+
+        var corrupted = d1.CiphertextAndTag.ToArray();
+        corrupted[0] ^= 0x80;
+        Assert.ThrowsAny<CryptographicException>(() =>
+            SyncCrypto.DecryptFileChunk(keys, baseNonce, transferId, senderId, 1, isFinal: true, corrupted));
+
+        // Final digest verification
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hasher.AppendData(p0);
+        hasher.AppendData(p1);
+        var shaHex = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+
+        var finalMeta = new FileStreamFinal(transferId, totalBytes, 2, shaHex);
+        var doneMsg = FileDoneMessage.Create(
+            transferId, senderId, totalBytes, 2,
+            Convert.ToBase64String(SyncCrypto.EncryptFileFinal(keys, baseNonce, senderId, finalMeta)));
+
+        var decryptedFinal = SyncCrypto.DecryptFileFinal(keys, baseNonce, doneMsg);
+        Assert.Equal(shaHex, decryptedFinal.Sha256);
+        Assert.Equal(totalBytes, decryptedFinal.TotalBytes);
+    }
+
+    [Fact]
     public void PairingUri_RoundTrip_PreservesFields()
     {
         var uri = PairingUri.Encode("myKey_123-abc", "wss://relay.example.com/ws", "tok+123", "192.168.1.10:19527");

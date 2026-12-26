@@ -29,5 +29,15 @@
     "nonceHex": "000102030405060708090a0b",
     "expectedSha256Hex": "c2a8c07a9e4d81584ce9d304b732b171c77099744b15311e3b78ff8d242bb06a",
     "expectedCiphertextAndTagHex": "701d345ba1be0bd27f78e4f8c1c390665e42d55e660957e9c590988fbf7953597864d9a5fbf0f5c56dcbf9213b129c3345f16a63d2c54e9086af7430b6a156f60d4748e8db7981a987c582a64a5a08b8df7eb112c8be70092d7782c7a4d3a7076c61bedf350671825d37671a7dd8bace91db788cd758a13dc2a3e54f009d977cd79e325dd654682cd56742ef5596dbf071b91bfadd1269692f477bd180cfeddb9c6426d7eea71564dcfc61270a64b0bf7afda235c073a6a7926ab630190d1a1cd94dce9390046a58e05b974280b2da9fe9a373d9ceea7959f25e1b3317fd1b97c0be0aa90db50d06654d4334aafaade9bd923a1f3fe77479751c3cb0925139362ae24169beac0059d25a76fb021adeb43b2d9045ada54a"
+  },
+  "fileStreamChunkVector": {
+    "transferId": "01948a12bc34-stream01",
+    "senderId": "win-test-01",
+    "baseNonceHex": "000102030405060708090a0b",
+    "chunkIndex": 1,
+    "isFinal": true,
+    "plaintextUtf8": "ClipSync streaming chunk test! 流式分片",
+    "expectedDerivedNonceHex": "000102010405060708090a0a",
+    "expectedCiphertextAndTagHex": "eca18b452e3ea0252c0b04a28ccee821c04d297dec8abe04dc59f56690cd08bfc513bda6f0f5020b82d76bf30682c595a8e44c2bfe7158610619d3"
   }
 }

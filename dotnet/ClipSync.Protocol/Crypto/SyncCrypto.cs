@@ -162,6 +162,170 @@ public static class SyncCrypto
     public static byte[] BuildPayloadAad(string groupId, string eventId, string senderId, string kind) =>
         Encoding.UTF8.GetBytes($"v1|{groupId}|{eventId}|{senderId}|{kind}");
 
+    public static byte[] BuildFileOfferAad(string groupId, string transferId, string senderId) =>
+        Encoding.UTF8.GetBytes($"v1|file-offer|{groupId}|{transferId}|{senderId}");
+
+    public static byte[] BuildFileChunkAad(string groupId, string transferId, string senderId, long chunkIndex, bool isFinal) =>
+        Encoding.UTF8.GetBytes($"v1|file-chunk|{groupId}|{transferId}|{senderId}|{chunkIndex}|{(isFinal ? 1 : 0)}");
+
+    public static byte[] BuildFileDoneAad(string groupId, string transferId, string senderId, long totalBytes, long totalChunks) =>
+        Encoding.UTF8.GetBytes($"v1|file-done|{groupId}|{transferId}|{senderId}|{totalBytes}|{totalChunks}");
+
+    public static byte[] GenerateStreamBaseNonce() => RandomNumberGenerator.GetBytes(12);
+
+    public static byte[] DeriveStreamNonce(ReadOnlySpan<byte> baseNonce, byte domain, long sequence)
+    {
+        if (baseNonce.Length != 12)
+            throw new ArgumentException("Base nonce must be 12 bytes.", nameof(baseNonce));
+        if (sequence < 0)
+            throw new ArgumentOutOfRangeException(nameof(sequence));
+
+        var nonce = baseNonce.ToArray();
+        nonce[3] ^= domain;
+        var u = (ulong)sequence;
+        nonce[4] ^= (byte)(u >> 56);
+        nonce[5] ^= (byte)(u >> 48);
+        nonce[6] ^= (byte)(u >> 40);
+        nonce[7] ^= (byte)(u >> 32);
+        nonce[8] ^= (byte)(u >> 24);
+        nonce[9] ^= (byte)(u >> 16);
+        nonce[10] ^= (byte)(u >> 8);
+        nonce[11] ^= (byte)u;
+        return nonce;
+    }
+
+    public static byte[] EncryptFileMeta(DerivedKeys keys, ReadOnlySpan<byte> baseNonce, FileStreamMeta meta)
+    {
+        var plaintext = JsonSerializer.SerializeToUtf8Bytes(meta, ProtocolJson.Options);
+        var nonce = DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainOffer, 0);
+        var aad = BuildFileOfferAad(keys.GroupId, meta.TransferId, meta.SenderId);
+        return EncryptAead(keys.EncKey, nonce, plaintext, aad);
+    }
+
+    public static FileStreamMeta DecryptFileMeta(DerivedKeys keys, FileOfferMessage offer)
+    {
+        var baseNonce = DecodeStreamBaseNonce(offer.BaseNonce);
+        var ciphertextAndTag = Convert.FromBase64String(offer.EncryptedMeta);
+        var nonce = DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainOffer, 0);
+        var aad = BuildFileOfferAad(keys.GroupId, offer.TransferId, offer.SenderId);
+        var plaintext = DecryptAead(keys.EncKey, nonce, ciphertextAndTag, aad);
+
+        var meta = JsonSerializer.Deserialize<FileStreamMeta>(plaintext, ProtocolJson.Options)
+                   ?? throw new CryptographicException("Null file stream metadata.");
+
+        if (!string.Equals(meta.TransferId, offer.TransferId, StringComparison.Ordinal) ||
+            !string.Equals(meta.SenderId, offer.SenderId, StringComparison.Ordinal) ||
+            meta.TotalBytes != offer.TotalBytes ||
+            meta.ChunkSize != offer.ChunkSize ||
+            meta.TotalChunks != offer.TotalChunks)
+        {
+            throw new CryptographicException("File offer envelope does not match authenticated metadata.");
+        }
+
+        return meta with
+        {
+            FileName = ClipboardPayload.SanitizeFileName(meta.FileName),
+            Mime = string.IsNullOrWhiteSpace(meta.Mime) ? ProtocolConstants.MimeOctetStream : meta.Mime.Trim()
+        };
+    }
+
+    public static byte[] EncryptFileChunk(
+        DerivedKeys keys,
+        ReadOnlySpan<byte> baseNonce,
+        string transferId,
+        string senderId,
+        long chunkIndex,
+        bool isFinal,
+        ReadOnlySpan<byte> plaintextChunk)
+    {
+        if (plaintextChunk.Length == 0 || plaintextChunk.Length > ProtocolConstants.FileStreamChunkSizeBytes)
+            throw new ArgumentOutOfRangeException(nameof(plaintextChunk));
+
+        var nonce = DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainChunk, chunkIndex);
+        var aad = BuildFileChunkAad(keys.GroupId, transferId, senderId, chunkIndex, isFinal);
+        return EncryptAead(keys.EncKey, nonce, plaintextChunk, aad);
+    }
+
+    public static byte[] DecryptFileChunk(
+        DerivedKeys keys,
+        ReadOnlySpan<byte> baseNonce,
+        string transferId,
+        string senderId,
+        long chunkIndex,
+        bool isFinal,
+        ReadOnlySpan<byte> ciphertextAndTag)
+    {
+        if (ciphertextAndTag.Length < 17)
+            throw new CryptographicException("Encrypted file chunk too short.");
+
+        var nonce = DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainChunk, chunkIndex);
+        var aad = BuildFileChunkAad(keys.GroupId, transferId, senderId, chunkIndex, isFinal);
+        return DecryptAead(keys.EncKey, nonce, ciphertextAndTag, aad);
+    }
+
+    public static byte[] EncryptFileFinal(
+        DerivedKeys keys,
+        ReadOnlySpan<byte> baseNonce,
+        string senderId,
+        FileStreamFinal finalMeta)
+    {
+        var plaintext = JsonSerializer.SerializeToUtf8Bytes(finalMeta, ProtocolJson.Options);
+        var nonce = DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainDone, finalMeta.TotalChunks);
+        var aad = BuildFileDoneAad(keys.GroupId, finalMeta.TransferId, senderId, finalMeta.TotalBytes, finalMeta.TotalChunks);
+        return EncryptAead(keys.EncKey, nonce, plaintext, aad);
+    }
+
+    public static FileStreamFinal DecryptFileFinal(
+        DerivedKeys keys,
+        ReadOnlySpan<byte> baseNonce,
+        FileDoneMessage done)
+    {
+        var ciphertextAndTag = Convert.FromBase64String(done.EncryptedFinal);
+        var nonce = DeriveStreamNonce(baseNonce, ProtocolConstants.FileStreamNonceDomainDone, done.TotalChunks);
+        var aad = BuildFileDoneAad(keys.GroupId, done.TransferId, done.SenderId, done.TotalBytes, done.TotalChunks);
+        var plaintext = DecryptAead(keys.EncKey, nonce, ciphertextAndTag, aad);
+
+        var finalMeta = JsonSerializer.Deserialize<FileStreamFinal>(plaintext, ProtocolJson.Options)
+                        ?? throw new CryptographicException("Null file final metadata.");
+
+        if (!string.Equals(finalMeta.TransferId, done.TransferId, StringComparison.Ordinal) ||
+            finalMeta.TotalBytes != done.TotalBytes ||
+            finalMeta.TotalChunks != done.TotalChunks)
+        {
+            throw new CryptographicException("File done envelope does not match authenticated digest.");
+        }
+
+        return finalMeta;
+    }
+
+    public static byte[] DecodeStreamBaseNonce(string baseNonceB64)
+    {
+        var nonce = Convert.FromBase64String(baseNonceB64);
+        if (nonce.Length != 12)
+            throw new CryptographicException($"Invalid stream base nonce length: {nonce.Length}");
+        return nonce;
+    }
+
+    private static byte[] EncryptAead(byte[] key, ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> aad)
+    {
+        var ciphertextAndTag = new byte[plaintext.Length + 16];
+        using var aes = new AesGcm(key, 16);
+        aes.Encrypt(nonce, plaintext, ciphertextAndTag.AsSpan(0, plaintext.Length), ciphertextAndTag.AsSpan(plaintext.Length, 16), aad);
+        return ciphertextAndTag;
+    }
+
+    private static byte[] DecryptAead(byte[] key, ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertextAndTag, ReadOnlySpan<byte> aad)
+    {
+        if (ciphertextAndTag.Length < 16)
+            throw new CryptographicException("Ciphertext too short.");
+
+        var plaintextLen = ciphertextAndTag.Length - 16;
+        var plaintext = new byte[plaintextLen];
+        using var aes = new AesGcm(key, 16);
+        aes.Decrypt(nonce, ciphertextAndTag[..plaintextLen], ciphertextAndTag[plaintextLen..], plaintext, aad);
+        return plaintext;
+    }
+
     public static EncryptedBlobEnvelope EncryptPayload(
         DerivedKeys keys,
         ClipboardPayload payload,

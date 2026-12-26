@@ -89,14 +89,29 @@ public sealed class RelayConnectionHandler
                 }
                 else if (incoming.Value.MessageType == WebSocketMessageType.Binary)
                 {
-                    var decoded = BinaryChunkCodec.DecodeFrame(incoming.Value.Payload);
+                    var payload = incoming.Value.Payload;
+                    if (payload.Length > 0 && payload[0] == ProtocolConstants.BinaryFrameTypeFileChunk)
+                    {
+                        var decodedFile = FileStreamCodec.DecodeChunkFrame(payload);
+                        if (!string.Equals(decodedFile.Header.SenderId, session.DeviceId, StringComparison.Ordinal))
+                        {
+                            _logger.LogWarning("Rejected spoofed file chunk senderId {Claimed} from {Actual}",
+                                decodedFile.Header.SenderId, session.DeviceId);
+                            continue;
+                        }
+
+                        await _rooms.HandleIncomingFileChunkAsync(room, session, payload, decodedFile.Header, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    var decoded = BinaryChunkCodec.DecodeFrame(payload);
                     if (!string.Equals(decoded.Header.SenderId, session.DeviceId, StringComparison.Ordinal))
                     {
                         _logger.LogWarning("Rejected spoofed senderId {Claimed} from {Actual}", decoded.Header.SenderId, session.DeviceId);
                         continue;
                     }
 
-                    await _rooms.HandleIncomingChunkAsync(room, session, incoming.Value.Payload, decoded, ct).ConfigureAwait(false);
+                    await _rooms.HandleIncomingChunkAsync(room, session, payload, decoded, ct).ConfigureAwait(false);
                 }
             }
         }
@@ -144,6 +159,51 @@ public sealed class RelayConnectionHandler
             {
                 var pull = ControlMessageParser.Deserialize<PullLatestMessage>(json);
                 await _rooms.HandlePullLatestAsync(room, session, pull.EventId, ct).ConfigureAwait(false);
+                break;
+            }
+            case "file_offer":
+            {
+                var offer = ControlMessageParser.Deserialize<FileOfferMessage>(json);
+                FileStreamCodec.ValidateOffer(offer);
+                if (!string.Equals(offer.SenderId, session.DeviceId, StringComparison.Ordinal))
+                {
+                    _logger.LogWarning("Rejected spoofed file_offer senderId {Claimed} from {Actual}", offer.SenderId, session.DeviceId);
+                    break;
+                }
+                await _rooms.HandleFileOfferAsync(room, session, json, offer, ct).ConfigureAwait(false);
+                break;
+            }
+            case "file_ack":
+            {
+                var fileAck = ControlMessageParser.Deserialize<FileAckMessage>(json);
+                if (!string.Equals(fileAck.ReceiverId, session.DeviceId, StringComparison.Ordinal))
+                {
+                    _logger.LogWarning("Rejected spoofed file_ack receiverId {Claimed} from {Actual}", fileAck.ReceiverId, session.DeviceId);
+                    break;
+                }
+                await _rooms.HandleFileAckAsync(room, session, json, fileAck, ct).ConfigureAwait(false);
+                break;
+            }
+            case "file_done":
+            {
+                var done = ControlMessageParser.Deserialize<FileDoneMessage>(json);
+                if (!string.Equals(done.SenderId, session.DeviceId, StringComparison.Ordinal))
+                {
+                    _logger.LogWarning("Rejected spoofed file_done senderId {Claimed} from {Actual}", done.SenderId, session.DeviceId);
+                    break;
+                }
+                await _rooms.HandleFileDoneAsync(room, session, json, done, ct).ConfigureAwait(false);
+                break;
+            }
+            case "file_cancel":
+            {
+                var cancel = ControlMessageParser.Deserialize<FileCancelMessage>(json);
+                if (!string.Equals(cancel.ActorId, session.DeviceId, StringComparison.Ordinal))
+                {
+                    _logger.LogWarning("Rejected spoofed file_cancel actorId {Claimed} from {Actual}", cancel.ActorId, session.DeviceId);
+                    break;
+                }
+                await _rooms.HandleFileCancelAsync(room, session, json, cancel, ct).ConfigureAwait(false);
                 break;
             }
         }
