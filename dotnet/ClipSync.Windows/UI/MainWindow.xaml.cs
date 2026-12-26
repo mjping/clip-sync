@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -24,11 +25,13 @@ namespace ClipSync.Windows.UI;
 public partial class MainWindow : Window
 {
     private const int MaxHistoryItems = 50;
+    private const int MaxFileItems = 50;
     private const int DwmwaWindowCornerPreference = 33;
     private const int DwmwaBorderColor = 34;
     private const int DwmwcpRound = 2;
 
     private readonly ObservableCollection<SyncHistoryItem> _history = [];
+    private readonly ObservableCollection<FileTransferItem> _files = [];
     private AppSettings _settings;
     private string _currentGroupId = string.Empty;
     private string _currentPairingUri = string.Empty;
@@ -38,17 +41,23 @@ public partial class MainWindow : Window
     public event Action? TogglePauseClicked;
     public event Action<AppSettings>? SettingsSaved;
     public event Action<SyncHistoryItem>? HistoryRecopyRequested;
+    public event Action<IReadOnlyList<string>>? FilesSendRequested;
 
     public MainWindow(AppSettings initialSettings)
     {
         InitializeComponent();
         Icon = CreateAppWindowIcon();
         _settings = initialSettings;
-        _history.CollectionChanged += OnHistoryCollectionChanged;
+
+        _history.CollectionChanged += (_, _) => UpdateHistoryEmptyState();
+        _files.CollectionChanged += (_, _) => UpdateFilesEmptyState();
         HistoryList.ItemsSource = _history;
+        FileList.ItemsSource = _files;
+
         AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
         LoadSettingsIntoForm(initialSettings);
         UpdateHistoryEmptyState();
+        UpdateFilesEmptyState();
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -92,8 +101,8 @@ public partial class MainWindow : Window
             StatusHalo.Fill = new SolidColorBrush(haloColor);
 
             _currentGroupId = snapshot.GroupId;
-            GroupIdText.Text = $"组 ID: {snapshot.GroupId}";
-            LanEndpointText.Text = $"局域网: {snapshot.LanEndpoint ?? "未检测到局域网 IP"}";
+            GroupIdText.Text = string.IsNullOrWhiteSpace(snapshot.GroupId) ? "-" : snapshot.GroupId;
+            LanEndpointText.Text = snapshot.LanEndpoint ?? "未检测到局域网 IP";
             RefreshQrCode(snapshot.LanEndpoint);
         });
     }
@@ -105,6 +114,16 @@ public partial class MainWindow : Window
             _history.Insert(0, item);
             while (_history.Count > MaxHistoryItems)
                 _history.RemoveAt(_history.Count - 1);
+        });
+    }
+
+    public void AddFileTransferItem(FileTransferItem item)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _files.Insert(0, item);
+            while (_files.Count > MaxFileItems)
+                _files.RemoveAt(_files.Count - 1);
         });
     }
 
@@ -124,14 +143,17 @@ public partial class MainWindow : Window
             RelayTokenBox.Text = settings.RelayToken;
             LanWsPortBox.Text = settings.LanWsPort.ToString();
             LanUdpPortBox.Text = settings.LanUdpPort.ToString();
+            FileDownloadDirBox.Text = settings.FileDownloadDir;
             AutoStartCheck.IsChecked = settings.AutoStart;
+
+            PairingDeviceNameText.Text = settings.DeviceName;
+            PairingRelaySummaryText.Text = string.IsNullOrWhiteSpace(settings.RelayUrl)
+                ? "未配置（仅局域网直连）"
+                : settings.RelayUrl;
+            FileDirHintText.Text = $"接收文件自动保存至 {settings.FileDownloadDir}（最多显示 50 条记录）";
+
             RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
         });
-    }
-
-    private void OnHistoryCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
-    {
-        UpdateHistoryEmptyState();
     }
 
     private void UpdateHistoryEmptyState()
@@ -142,22 +164,196 @@ public partial class MainWindow : Window
         EmptyHistoryState.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void OnNavTabChanged(object sender, RoutedEventArgs e)
+    private void UpdateFilesEmptyState()
     {
-        if (HistoryView is null || SettingsView is null) return;
-        var showHistory = HistoryTabButton.IsChecked == true;
-        HistoryView.Visibility = showHistory ? Visibility.Visible : Visibility.Collapsed;
-        SettingsView.Visibility = showHistory ? Visibility.Collapsed : Visibility.Visible;
+        var hasItems = _files.Count > 0;
+        FileCountText.Text = _files.Count.ToString();
+        FileList.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
+        EmptyFilesState.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void OnMinimizeClick(object sender, RoutedEventArgs e)
+    private void OnSidebarNavChanged(object sender, RoutedEventArgs e)
     {
-        WindowState = WindowState.Minimized;
+        if (ClipboardView is null || FilesView is null || PairingView is null || SettingsView is null)
+            return;
+
+        ClipboardView.Visibility = NavClipboard.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        FilesView.Visibility = NavFiles.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        PairingView.Visibility = NavPairing.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        SettingsView.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+
+        (PageTitleText.Text, PageSubtitleText.Text) = NavClipboard.IsChecked == true
+            ? ("剪贴板同步", "纯文本与图片静默双向加密同步")
+            : NavFiles.IsChecked == true
+                ? ("文件传输", "支持拖拽或多选发送，单文件上限 50 MB")
+                : NavPairing.IsChecked == true
+                    ? ("设备配对", "扫码快速建立端到端加密信任组")
+                    : ("系统设置", "常规、接收路径、安全密钥与中转配置");
     }
 
-    private void OnHideToTrayClick(object sender, RoutedEventArgs e)
+    private void OnGoToSettingsClick(object sender, RoutedEventArgs e)
     {
-        Hide();
+        NavSettings.IsChecked = true;
+    }
+
+    private void OnMinimizeClick(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+    private void OnHideToTrayClick(object sender, RoutedEventArgs e) => Hide();
+
+    private void OnSelectFilesToSendClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "选择要发送到手机的文件（单文件 ≤ 50 MB）",
+            Multiselect = true,
+            CheckFileExists = true
+        };
+        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
+        {
+            DispatchFilesToSend(dlg.FileNames);
+        }
+    }
+
+    private void OnWindowDragOver(object sender, System.Windows.DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop))
+        {
+            e.Effects = System.Windows.DragDropEffects.Copy;
+            e.Handled = true;
+        }
+        else
+        {
+            e.Effects = System.Windows.DragDropEffects.None;
+            e.Handled = true;
+        }
+    }
+
+    private void OnWindowDrop(object sender, System.Windows.DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop)) return;
+        if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is not string[] dropped || dropped.Length == 0) return;
+
+        NavFiles.IsChecked = true;
+        DispatchFilesToSend(dropped);
+        e.Handled = true;
+    }
+
+    private void OnFileDropDragEnter(object sender, System.Windows.DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop)) return;
+        FileDropBg.Background = new SolidColorBrush(MediaColor.FromRgb(230, 248, 243));
+        FileDropDash.Stroke = new SolidColorBrush(MediaColor.FromRgb(0, 179, 134));
+    }
+
+    private void OnFileDropDragLeave(object sender, System.Windows.DragEventArgs e)
+    {
+        ResetFileDropVisual();
+    }
+
+    private void OnFileDropZoneDrop(object sender, System.Windows.DragEventArgs e)
+    {
+        ResetFileDropVisual();
+        if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is string[] dropped && dropped.Length > 0)
+        {
+            DispatchFilesToSend(dropped);
+        }
+        e.Handled = true;
+    }
+
+    private void ResetFileDropVisual()
+    {
+        FileDropBg.Background = new SolidColorBrush(MediaColor.FromRgb(255, 255, 255));
+        FileDropDash.Stroke = new SolidColorBrush(MediaColor.FromRgb(203, 213, 225));
+    }
+
+    private void DispatchFilesToSend(string[] rawPaths)
+    {
+        var filesOnly = rawPaths.Where(File.Exists).ToList();
+        if (filesOnly.Count == 0)
+        {
+            ShowNotice("暂不支持直接发送文件夹，请选择具体文件");
+            return;
+        }
+
+        ShowNotice(filesOnly.Count == 1
+            ? $"正在加密发送 {Path.GetFileName(filesOnly[0])}..."
+            : $"正在加密发送 {filesOnly.Count} 个文件...");
+        FilesSendRequested?.Invoke(filesOnly);
+    }
+
+    private void OnClearFilesClick(object sender, RoutedEventArgs e)
+    {
+        _files.Clear();
+        ShowNotice("已清空文件传输记录（本地已保存文件不受影响）");
+    }
+
+    private void OnOpenFileClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
+        if (string.IsNullOrWhiteSpace(item.LocalFilePath) || !File.Exists(item.LocalFilePath))
+        {
+            ShowNotice("文件不存在或已被移动");
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(item.LocalFilePath) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowNotice($"无法打开文件: {ex.Message}");
+        }
+    }
+
+    private void OnRevealFileClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
+        if (string.IsNullOrWhiteSpace(item.LocalFilePath) || !File.Exists(item.LocalFilePath))
+        {
+            ShowNotice("文件不存在或已被移动");
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{item.LocalFilePath}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowNotice($"无法定位文件: {ex.Message}");
+        }
+    }
+
+    private void OnOpenDownloadDirClick(object sender, RoutedEventArgs e)
+    {
+        var dir = string.IsNullOrWhiteSpace(FileDownloadDirBox.Text)
+            ? _settings.FileDownloadDir
+            : FileDownloadDirBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(dir)) dir = AppSettingsStore.DefaultFileDownloadDir;
+
+        try
+        {
+            Directory.CreateDirectory(dir);
+            Process.Start(new ProcessStartInfo(dir) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowNotice($"无法打开目录: {ex.Message}");
+        }
+    }
+
+    private void OnBrowseDownloadDirClick(object sender, RoutedEventArgs e)
+    {
+        var current = FileDownloadDirBox.Text.Trim();
+        var dlg = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = "选择接收文件的默认保存目录",
+            InitialDirectory = Directory.Exists(current) ? current : AppSettingsStore.DefaultFileDownloadDir
+        };
+        if (dlg.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+        {
+            FileDownloadDirBox.Text = dlg.FolderName;
+        }
     }
 
     private static void OnAnyContextMenuOpening(object sender, ContextMenuEventArgs e)
@@ -314,6 +510,10 @@ public partial class MainWindow : Window
             return;
         }
 
+        var downloadDir = string.IsNullOrWhiteSpace(FileDownloadDirBox.Text)
+            ? AppSettingsStore.DefaultFileDownloadDir
+            : FileDownloadDirBox.Text.Trim();
+
         var updated = new AppSettings
         {
             DeviceId = _settings.DeviceId,
@@ -323,6 +523,7 @@ public partial class MainWindow : Window
             RelayToken = RelayTokenBox.Text.Trim(),
             LanWsPort = wsPort,
             LanUdpPort = udpPort,
+            FileDownloadDir = downloadDir,
             AutoStart = AutoStartCheck.IsChecked == true,
             SyncEnabled = _settings.SyncEnabled
         };
@@ -341,11 +542,9 @@ public partial class MainWindow : Window
             var cornerPreference = DwmwcpRound;
             _ = DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref cornerPreference, sizeof(int));
 
-            // Subtle cool-gray border (#DCE3EE in COLORREF 0x00BBGGRR)
             var borderColor = 0x00EEE3DC;
             _ = DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderColor, sizeof(int));
 
-            // Restore native DWM soft drop shadow around custom chrome window
             var margins = new DwmMargins { Left = 0, Top = 0, Right = 0, Bottom = 1 };
             _ = DwmExtendFrameIntoClientArea(hwnd, ref margins);
         }

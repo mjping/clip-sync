@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using ClipSync.Protocol.Crypto;
@@ -50,6 +51,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<SyncStatusSnapshot>? StatusChanged;
     public event Action<ClipboardPayload, string>? RemoteClipboardArrived;
     public event Action<SyncHistoryItem>? HistoryAdded;
+    public event Action<FileTransferItem>? FileTransferAdded;
+    public event Action<FileTransferItem>? RemoteFileReceived;
 
     public HybridSyncEngine(AppSettings settings)
     {
@@ -214,7 +217,115 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             "发送中...");
         HistoryAdded?.Invoke(historyItem);
 
-        // 1. Send to all connected LAN peers immediately
+        // 1~3. Deliver over LAN with fast Relay failover
+        var delivery = await DeliverEnvelopeAsync(envelope, payload.Kind).ConfigureAwait(false);
+
+        // 4. Update history status cleanly
+        if (delivery.AckedLanCount > 0 && delivery.SentToRelay)
+        {
+            historyItem.TransportLabel = "局域网+中转";
+            historyItem.StatusLabel = "已同步";
+        }
+        else if (delivery.AckedLanCount > 0)
+        {
+            historyItem.TransportLabel = "局域网";
+            historyItem.StatusLabel = "已直连送达";
+        }
+        else if (delivery.SentToRelay)
+        {
+            historyItem.TransportLabel = "中转";
+            historyItem.StatusLabel = delivery.RelayPeerCount > 0 ? "已中转发送" : "已缓存(待重连补发)";
+        }
+        else if (delivery.LanTargetCount == 0 && _relayClient is null)
+        {
+            historyItem.TransportLabel = "本地";
+            historyItem.StatusLabel = "无在线设备(待局域网接入)";
+        }
+        else
+        {
+            historyItem.TransportLabel = "离线";
+            historyItem.StatusLabel = "当前离线(重连后补发)";
+            historyItem.IsError = true;
+        }
+    }
+
+    public async Task<string?> SendFileAsync(string localFilePath)
+    {
+        if (_disposed) return "同步服务已停止";
+        if (string.IsNullOrWhiteSpace(localFilePath) || !File.Exists(localFilePath))
+            return "文件不存在";
+
+        var info = new FileInfo(localFilePath);
+        if (info.Length == 0)
+            return $"无法发送空文件：{info.Name}";
+        if (info.Length > ProtocolConstants.MaxFileBytes)
+            return $"文件超过 50 MB 上限：{info.Name} ({FileSaveHelper.FormatSize(info.Length)})";
+
+        byte[] bytes;
+        try
+        {
+            bytes = await File.ReadAllBytesAsync(localFilePath).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return $"读取文件失败：{ex.Message}";
+        }
+
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var eventId = EventIdGenerator.Next();
+        var mime = FileSaveHelper.GuessMimeFromFileName(info.Name);
+        var payload = ClipboardPayload.CreateFile(eventId, _settings.DeviceId, _settings.DeviceName, nowMs, info.Name, mime, bytes);
+
+        _dedup.TryMarkSeen(eventId);
+        var envelope = SyncCrypto.EncryptPayload(_keys, payload);
+
+        var transferItem = new FileTransferItem(
+            eventId,
+            DateTime.Now,
+            isIncoming: false,
+            payload.FileName ?? info.Name,
+            payload.Mime,
+            _settings.DeviceName,
+            localFilePath,
+            bytes.Length,
+            "发送中",
+            "传输中...");
+        FileTransferAdded?.Invoke(transferItem);
+
+        var delivery = await DeliverEnvelopeAsync(envelope, ProtocolConstants.KindFile).ConfigureAwait(false);
+
+        if (delivery.AckedLanCount > 0 && delivery.SentToRelay)
+        {
+            transferItem.TransportLabel = "局域网+中转";
+            transferItem.StatusLabel = "已送达";
+        }
+        else if (delivery.AckedLanCount > 0)
+        {
+            transferItem.TransportLabel = "局域网";
+            transferItem.StatusLabel = "已直连送达";
+        }
+        else if (delivery.SentToRelay)
+        {
+            transferItem.TransportLabel = "中转";
+            transferItem.StatusLabel = delivery.RelayPeerCount > 0 ? "已通过中转发送" : "中转在线但无对端";
+            transferItem.IsError = delivery.RelayPeerCount == 0;
+        }
+        else
+        {
+            transferItem.TransportLabel = "离线";
+            transferItem.StatusLabel = "无在线设备，发送失败";
+            transferItem.IsError = true;
+            return $"未找到在线设备，未能发送：{info.Name}";
+        }
+
+        return null;
+    }
+
+    private sealed record DeliveryResult(int LanTargetCount, int AckedLanCount, bool SentToRelay, int RelayPeerCount);
+
+    private async Task<DeliveryResult> DeliverEnvelopeAsync(EncryptedBlobEnvelope envelope, string kind)
+    {
+        var eventId = envelope.EventId;
         var lanTargets = GetLanSendTargets();
         var lanPeerIds = lanTargets.Select(t => t.DeviceId).ToHashSet(StringComparer.Ordinal);
         var ackTasks = new Dictionary<string, Task<bool>>(StringComparer.Ordinal);
@@ -234,13 +345,16 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             });
         }
 
-        // 2. Check whether we also need Relay right now (either remote non-LAN peers exist, or zero LAN peers)
         var relayReady = _relayClient is { IsReady: true };
         var relayPeerIds = (_relayClient?.Peers ?? []).Select(p => p.DeviceId).ToHashSet(StringComparer.Ordinal);
         var hasNonLanPeers = relayPeerIds.Any(id => !lanPeerIds.Contains(id));
         var sentToRelay = false;
 
-        if (relayReady && (lanPeerIds.Count == 0 || hasNonLanPeers))
+        var shouldSendRelayNow = kind == ProtocolConstants.KindFile
+            ? relayReady && hasNonLanPeers
+            : relayReady && (lanPeerIds.Count == 0 || hasNonLanPeers);
+
+        if (shouldSendRelayNow)
         {
             sentToRelay = await _relayClient!.SendEnvelopeAsync(
                 envelope,
@@ -249,13 +363,15 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 CancellationToken.None).ConfigureAwait(false);
         }
 
-        // 3. Await LAN ACKs with fast fallback to Relay if any LAN peer silently dropped (e.g. phone walked off Wi-Fi)
         var ackedLanPeers = new HashSet<string>(StringComparer.Ordinal);
         if (ackTasks.Count > 0)
         {
-            var timeoutMs = payload.Kind == ProtocolConstants.KindImage
-                ? ProtocolConstants.LanAckFallbackImageTimeoutMs
-                : ProtocolConstants.LanAckFallbackTextTimeoutMs;
+            var timeoutMs = kind switch
+            {
+                ProtocolConstants.KindFile => ProtocolConstants.LanAckFallbackFileTimeoutMs,
+                ProtocolConstants.KindImage => ProtocolConstants.LanAckFallbackImageTimeoutMs,
+                _ => ProtocolConstants.LanAckFallbackTextTimeoutMs
+            };
 
             using var waitCts = new CancellationTokenSource(timeoutMs);
             var waitAll = Task.WhenAll(ackTasks.Values);
@@ -278,7 +394,6 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             var failedLanPeers = lanPeerIds.Where(id => !ackedLanPeers.Contains(id)).ToList();
             if (failedLanPeers.Count > 0 && _relayClient is { IsReady: true })
             {
-                // Immediate failover to Relay for peers that did not ACK on LAN!
                 var fallbackOk = await _relayClient.SendEnvelopeAsync(
                     envelope,
                     excludeDeviceIds: ackedLanPeers.Count > 0 ? ackedLanPeers.ToList() : null,
@@ -288,33 +403,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             }
         }
 
-        // 4. Update history status cleanly
-        if (ackedLanPeers.Count > 0 && sentToRelay)
-        {
-            historyItem.TransportLabel = "局域网+中转";
-            historyItem.StatusLabel = "已同步";
-        }
-        else if (ackedLanPeers.Count > 0)
-        {
-            historyItem.TransportLabel = "局域网";
-            historyItem.StatusLabel = "已直连送达";
-        }
-        else if (sentToRelay)
-        {
-            historyItem.TransportLabel = "中转";
-            historyItem.StatusLabel = relayPeerIds.Count > 0 ? "已中转发送" : "已缓存(待重连补发)";
-        }
-        else if (lanTargets.Count == 0 && _relayClient is null)
-        {
-            historyItem.TransportLabel = "本地";
-            historyItem.StatusLabel = "无在线设备(待局域网接入)";
-        }
-        else
-        {
-            historyItem.TransportLabel = "离线";
-            historyItem.StatusLabel = "当前离线(重连后补发)";
-            historyItem.IsError = true;
-        }
+        return new DeliveryResult(lanTargets.Count, ackedLanPeers.Count, sentToRelay, relayPeerIds.Count);
     }
 
     private async Task HandleIncomingEnvelopeAsync(
@@ -322,14 +411,15 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         string transportLabel,
         Func<AckMessage, CancellationToken, Task> sendAck)
     {
-        if (!_syncEnabled || _disposed) return;
+        if (_disposed) return;
+        var isFile = string.Equals(envelope.Kind, ProtocolConstants.KindFile, StringComparison.Ordinal);
+        if (!isFile && !_syncEnabled) return;
         if (string.Equals(envelope.SenderId, _settings.DeviceId, StringComparison.Ordinal)) return;
         if (!_dedup.TryMarkSeen(envelope.EventId)) return;
 
         try
         {
             var payload = SyncCrypto.DecryptEnvelope(_keys, envelope);
-            UpdateLatestEnvelope(envelope);
 
             try
             {
@@ -339,8 +429,29 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             }
             catch
             {
-                // ACK send failure should not block applying the clipboard locally.
+                // ACK send failure should not block applying payload locally.
             }
+
+            if (string.Equals(payload.Kind, ProtocolConstants.KindFile, StringComparison.Ordinal))
+            {
+                var savedPath = FileSaveHelper.SaveIncomingFile(_settings.FileDownloadDir, payload.FileName, payload.Data);
+                var fileItem = new FileTransferItem(
+                    payload.EventId,
+                    DateTime.Now,
+                    isIncoming: true,
+                    Path.GetFileName(savedPath),
+                    payload.Mime,
+                    payload.SenderName,
+                    savedPath,
+                    payload.Data.Length,
+                    transportLabel,
+                    "已保存");
+                FileTransferAdded?.Invoke(fileItem);
+                RemoteFileReceived?.Invoke(fileItem);
+                return;
+            }
+
+            UpdateLatestEnvelope(envelope);
 
             string? cachedImgPath = null;
             if (payload.Kind == ProtocolConstants.KindImage)
@@ -368,6 +479,23 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            if (isFile)
+            {
+                FileTransferAdded?.Invoke(new FileTransferItem(
+                    envelope.EventId,
+                    DateTime.Now,
+                    isIncoming: true,
+                    "接收文件失败",
+                    string.Empty,
+                    envelope.SenderId,
+                    string.Empty,
+                    envelope.CiphertextAndTag.Length,
+                    transportLabel,
+                    $"失败: {ex.Message}",
+                    isError: true));
+                return;
+            }
+
             HistoryAdded?.Invoke(new SyncHistoryItem(
                 envelope.EventId,
                 DateTime.Now,

@@ -3,13 +3,16 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         Title="ClipSync"
-        Width="508"
-        Height="700"
-        MinWidth="450"
-        MinHeight="560"
+        Width="780"
+        Height="640"
+        MinWidth="680"
+        MinHeight="540"
         WindowStartupLocation="CenterScreen"
         WindowStyle="SingleBorderWindow"
         ResizeMode="CanResize"
+        AllowDrop="True"
+        DragOver="OnWindowDragOver"
+        Drop="OnWindowDrop"
         Background="{StaticResource CanvasBrush}"
         Foreground="{StaticResource TextPrimaryBrush}"
         FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"
@@ -19,517 +22,1028 @@
         SnapsToDevicePixels="True">
 
     <shell:WindowChrome.WindowChrome>
-        <shell:WindowChrome CaptionHeight="50"
+        <shell:WindowChrome CaptionHeight="52"
                             ResizeBorderThickness="6"
                             GlassFrameThickness="0"
                             UseAeroCaptionButtons="False"/>
     </shell:WindowChrome.WindowChrome>
 
     <Grid x:Name="RootGrid" Background="{StaticResource CanvasBrush}">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="50"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="218"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
 
-        <!-- ==================== Row 0: Integrated Frameless Title Bar ==================== -->
-        <Grid Grid.Row="0" Margin="18,0,12,0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-
-            <!-- Brand Identity -->
-            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                <Border Width="28" Height="28" CornerRadius="8.5" Background="{StaticResource AccentBrush}" Margin="0,0,10,0">
-                    <TextBlock Text="&#xE77F;"
-                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                               FontSize="14"
-                               Foreground="#FFFFFF"
-                               HorizontalAlignment="Center"
-                               VerticalAlignment="Center"/>
-                </Border>
-                <TextBlock Text="ClipSync"
-                           FontSize="14.5"
-                           FontWeight="SemiBold"
-                           Foreground="{StaticResource TextPrimaryBrush}"
-                           VerticalAlignment="Center"/>
-                <Border Background="#E7F6F1" CornerRadius="6" Padding="6,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
-                    <TextBlock Text="E2EE" FontSize="10" FontWeight="SemiBold" Foreground="#047857"/>
-                </Border>
-            </StackPanel>
-
-            <!-- Window Control Buttons -->
-            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
-                <Button Content="&#xE921;"
-                        Style="{StaticResource TitleBarIconButton}"
-                        ToolTip="最小化"
-                        Margin="0,0,4,0"
-                        Click="OnMinimizeClick"/>
-                <Button Content="&#xE8BB;"
-                        Style="{StaticResource TitleBarCloseButton}"
-                        ToolTip="隐藏到系统托盘"
-                        Click="OnHideToTrayClick"/>
-            </StackPanel>
-        </Grid>
-
-        <!-- ==================== Row 1: Connection Status Hero Card ==================== -->
-        <Border Grid.Row="1"
-                Margin="18,2,18,12"
-                Background="{StaticResource SurfaceBrush}"
-                BorderBrush="{StaticResource BorderSubtleBrush}"
-                BorderThickness="1"
-                CornerRadius="14"
-                Padding="16,14"
-                Effect="{StaticResource CardShadow}">
+        <!-- ==================== Left Navigation Sidebar (Termius Style) ==================== -->
+        <Border Grid.Column="0"
+                Background="#EDF1F7"
+                BorderBrush="#E2E8F0"
+                BorderThickness="0,0,1,0">
             <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-
-                <!-- Glowing Status Orb -->
-                <Grid Grid.Column="0" Width="28" Height="28" Margin="0,0,12,0" VerticalAlignment="Center">
-                    <Ellipse x:Name="StatusHalo" Width="26" Height="26" Fill="#E2E8F0"/>
-                    <Ellipse x:Name="StatusDot" Width="10" Height="10" Fill="#64748B"/>
-                </Grid>
-
-                <!-- Status Summary & Detail -->
-                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
-                    <TextBlock x:Name="StatusTitleText"
-                               Text="初始化中..."
-                               FontSize="14.5"
-                               FontWeight="SemiBold"
-                               Foreground="{StaticResource TextPrimaryBrush}"
-                               TextTrimming="CharacterEllipsis"/>
-                    <TextBlock x:Name="StatusDetailText"
-                               Text="正在准备局域网与中转通道"
-                               FontSize="12"
-                               Foreground="{StaticResource TextMutedBrush}"
-                               Margin="0,3,0,0"
-                               TextTrimming="CharacterEllipsis"/>
-                </StackPanel>
-
-                <!-- Quick Action Pills -->
-                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="ReconnectButton"
-                            Style="{StaticResource PillButton}"
-                            Margin="0,0,6,0"
-                            ToolTip="立即重新连接"
-                            Click="OnReconnectClick">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,5,0" Foreground="#475569"/>
-                            <TextBlock Text="重连" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                    <Button x:Name="PauseButton"
-                            Style="{StaticResource PillButton}"
-                            ToolTip="暂停或恢复自动同步"
-                            Click="OnTogglePauseClick">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock x:Name="PauseButtonIcon" Text="&#xE769;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,5,0" Foreground="#475569"/>
-                            <TextBlock x:Name="PauseButtonLabel" Text="暂停" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                </StackPanel>
-            </Grid>
-        </Border>
-
-        <!-- ==================== Row 2: Termius-Style Segmented Navigation ==================== -->
-        <Border Grid.Row="2"
-                Margin="18,0,18,12"
-                Background="{StaticResource TrackBrush}"
-                CornerRadius="12"
-                Padding="4">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-
-                <RadioButton x:Name="HistoryTabButton"
-                             Grid.Column="0"
-                             GroupName="MainNavTabs"
-                             Style="{StaticResource SegmentedTabButton}"
-                             IsChecked="True"
-                             Checked="OnNavTabChanged">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="最近同步" VerticalAlignment="Center"/>
-                        <Border x:Name="HistoryCountPill" Background="#DDE4F0" CornerRadius="8" Padding="6,1" Margin="6,0,0,0" VerticalAlignment="Center">
-                            <TextBlock x:Name="HistoryCountText" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="#475569"/>
-                        </Border>
-                    </StackPanel>
-                </RadioButton>
-
-                <RadioButton x:Name="SettingsTabButton"
-                             Grid.Column="1"
-                             GroupName="MainNavTabs"
-                             Style="{StaticResource SegmentedTabButton}"
-                             Checked="OnNavTabChanged">
-                    <TextBlock Text="配对与设置" VerticalAlignment="Center"/>
-                </RadioButton>
-            </Grid>
-        </Border>
-
-        <!-- ==================== Row 3: Content Views ==================== -->
-        <Grid Grid.Row="3">
-            <!-- View 1: Recent 50 History -->
-            <Grid x:Name="HistoryView" Margin="18,0,14,10">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="56"/>
                     <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <Grid Grid.Row="0" Margin="2,0,4,8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0"
-                               Text="点击任意卡片可重新复制到剪贴板（最多保留 50 条）"
-                               FontSize="11.5"
-                               Foreground="{StaticResource TextMutedBrush}"
-                               VerticalAlignment="Center"
-                               TextTrimming="CharacterEllipsis"/>
-                    <Button Grid.Column="1"
-                            Content="清空列表"
-                            Style="{StaticResource DangerGhostButton}"
-                            Click="OnClearHistoryClick"/>
-                </Grid>
+                <!-- Brand Identity -->
+                <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,12,0">
+                    <Border Width="28" Height="28" CornerRadius="8.5" Background="{StaticResource AccentBrush}" Margin="0,0,10,0">
+                        <TextBlock Text="&#xE77F;"
+                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                   FontSize="14"
+                                   Foreground="#FFFFFF"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"/>
+                    </Border>
+                    <TextBlock Text="ClipSync"
+                               FontSize="15"
+                               FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimaryBrush}"
+                               VerticalAlignment="Center"/>
+                    <Border Background="#DCF4EC" CornerRadius="6" Padding="6,1.5" Margin="7,0,0,0" VerticalAlignment="Center">
+                        <TextBlock Text="E2EE" FontSize="9.5" FontWeight="Bold" Foreground="#047857"/>
+                    </Border>
+                </StackPanel>
 
-                <!-- Empty State Placeholder -->
-                <Border x:Name="EmptyHistoryState"
-                        Grid.Row="1"
-                        Margin="0,4,4,4"
-                        Background="{StaticResource SurfaceBrush}"
-                        BorderBrush="{StaticResource BorderSubtleBrush}"
-                        BorderThickness="1"
-                        CornerRadius="14"
-                        Padding="28">
-                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                        <Border Width="52" Height="52" CornerRadius="16" Background="{StaticResource AccentSoftBrush}" Margin="0,0,0,14">
-                            <TextBlock Text="&#xE77F;"
-                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                       FontSize="22"
-                                       Foreground="{StaticResource AccentBrush}"
-                                       HorizontalAlignment="Center"
-                                       VerticalAlignment="Center"/>
-                        </Border>
-                        <TextBlock Text="暂无同步记录"
-                                   FontSize="14.5"
-                                   FontWeight="SemiBold"
-                                   Foreground="{StaticResource TextPrimaryBrush}"
-                                   HorizontalAlignment="Center"/>
-                        <TextBlock Text="在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。"
-                                   FontSize="12"
-                                   Foreground="{StaticResource TextMutedBrush}"
-                                   TextAlignment="Center"
-                                   TextWrapping="Wrap"
-                                   MaxWidth="270"
-                                   Margin="0,6,0,0"/>
-                    </StackPanel>
-                </Border>
+                <!-- Navigation Rail -->
+                <StackPanel Grid.Row="1" Margin="12,8,12,0" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                    <TextBlock Text="工作区"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Foreground="#8A94A6"
+                               Margin="10,2,0,8"/>
 
-                <!-- History Card List -->
-                <ListBox x:Name="HistoryList"
-                         Grid.Row="1"
-                         Visibility="Collapsed"
-                         BorderThickness="0"
-                         Background="Transparent"
-                         Padding="0,0,4,0"
-                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                         ScrollViewer.CanContentScroll="False"
-                         MouseLeftButtonUp="OnHistoryItemClick">
-                    <ListBox.ItemContainerStyle>
-                        <Style TargetType="ListBoxItem">
-                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-                            <Setter Property="Padding" Value="0"/>
-                            <Setter Property="Margin" Value="0,0,0,8"/>
-                            <Setter Property="Background" Value="Transparent"/>
-                            <Setter Property="Cursor" Value="Hand"/>
-                            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-                            <Setter Property="Template">
-                                <Setter.Value>
-                                    <ControlTemplate TargetType="ListBoxItem">
-                                        <ContentPresenter/>
-                                    </ControlTemplate>
-                                </Setter.Value>
-                            </Setter>
-                        </Style>
-                    </ListBox.ItemContainerStyle>
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <Border x:Name="ItemCard"
-                                    Background="#FFFFFF"
-                                    BorderBrush="#E5EAF2"
-                                    BorderThickness="1"
-                                    CornerRadius="12"
-                                    Padding="14,11">
-                                <Grid>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                    </Grid.RowDefinitions>
-
-                                    <Grid Grid.Row="0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-
-                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                                            <!-- Direction Pill -->
-                                            <Border x:Name="DirPill" CornerRadius="6" Padding="7,2" Margin="0,0,6,0" Background="#E6F8F3">
-                                                <TextBlock x:Name="DirText" Text="{Binding DirectionBadge}" FontSize="11" FontWeight="SemiBold" Foreground="#047857"/>
-                                            </Border>
-
-                                            <!-- Kind Pill -->
-                                            <Border x:Name="KindPill" CornerRadius="6" Padding="7,2" Margin="0,0,8,0" Background="#F1F5F9">
-                                                <TextBlock x:Name="KindText" Text="{Binding KindBadge}" FontSize="11" FontWeight="Medium" Foreground="#475569"/>
-                                            </Border>
-
-                                            <TextBlock Text="{Binding SenderName}" FontSize="12" FontWeight="Medium" Foreground="#334155" VerticalAlignment="Center" Margin="0,0,6,0" MaxWidth="110" TextTrimming="CharacterEllipsis"/>
-                                            <TextBlock Text="{Binding TimeLabel}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center"/>
-                                        </StackPanel>
-
-                                        <!-- Right Badges -->
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                                            <TextBlock x:Name="CopyHint"
-                                                       Text="点击复制"
-                                                       FontSize="11"
-                                                       Foreground="#00B386"
-                                                       FontWeight="Medium"
-                                                       VerticalAlignment="Center"
-                                                       Margin="0,0,8,0"
-                                                       Visibility="Collapsed"/>
-                                            <Border Background="#F1F5FB" CornerRadius="6" Padding="6,2">
-                                                <TextBlock Text="{Binding TransportLabel}" FontSize="10.5" FontWeight="Medium" Foreground="#475569"/>
-                                            </Border>
-                                            <TextBlock x:Name="StatusTxt" Text="{Binding StatusLabel}" FontSize="11" Foreground="#64748B" VerticalAlignment="Center" Margin="6,0,0,0"/>
-                                        </StackPanel>
-                                    </Grid>
-
-                                    <TextBlock Grid.Row="1"
-                                               Text="{Binding PreviewText}"
-                                               FontSize="13"
-                                               LineHeight="19"
-                                               Foreground="#111827"
-                                               Margin="0,7,0,0"
-                                               TextWrapping="Wrap"
-                                               MaxHeight="42"
-                                               TextTrimming="CharacterEllipsis"/>
-                                </Grid>
+                    <RadioButton x:Name="NavClipboard"
+                                 GroupName="SidebarNav"
+                                 Style="{StaticResource SidebarNavButton}"
+                                 Tag="&#xE77F;"
+                                 IsChecked="True"
+                                 Checked="OnSidebarNavChanged">
+                        <DockPanel>
+                            <Border DockPanel.Dock="Right" Background="#DDE4F0" CornerRadius="8" Padding="6,1" VerticalAlignment="Center">
+                                <TextBlock x:Name="HistoryCountText" Text="0" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
                             </Border>
+                            <TextBlock Text="剪贴板" VerticalAlignment="Center"/>
+                        </DockPanel>
+                    </RadioButton>
 
-                            <DataTemplate.Triggers>
-                                <DataTrigger Binding="{Binding IsIncoming}" Value="True">
-                                    <Setter TargetName="DirPill" Property="Background" Value="#EBF5FF"/>
-                                    <Setter TargetName="DirText" Property="Foreground" Value="#1D4ED8"/>
-                                </DataTrigger>
-                                <DataTrigger Binding="{Binding Kind}" Value="image">
-                                    <Setter TargetName="KindPill" Property="Background" Value="#F3EEFF"/>
-                                    <Setter TargetName="KindText" Property="Foreground" Value="#6D28D9"/>
-                                </DataTrigger>
-                                <DataTrigger Binding="{Binding IsError}" Value="True">
-                                    <Setter TargetName="StatusTxt" Property="Foreground" Value="#DC2626"/>
-                                </DataTrigger>
-                                <Trigger SourceName="ItemCard" Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="ItemCard" Property="Background" Value="#FCFDFE"/>
-                                    <Setter TargetName="ItemCard" Property="BorderBrush" Value="#B8D8CE"/>
-                                    <Setter TargetName="CopyHint" Property="Visibility" Value="Visible"/>
-                                </Trigger>
-                            </DataTemplate.Triggers>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-            </Grid>
+                    <RadioButton x:Name="NavFiles"
+                                 GroupName="SidebarNav"
+                                 Style="{StaticResource SidebarNavButton}"
+                                 Tag="&#xE8B7;"
+                                 Checked="OnSidebarNavChanged">
+                        <DockPanel>
+                            <Border DockPanel.Dock="Right" Background="#DDE4F0" CornerRadius="8" Padding="6,1" VerticalAlignment="Center">
+                                <TextBlock x:Name="FileCountText" Text="0" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                            </Border>
+                            <TextBlock Text="传文件" VerticalAlignment="Center"/>
+                        </DockPanel>
+                    </RadioButton>
 
-            <!-- View 2: QR Pairing & Settings -->
-            <ScrollViewer x:Name="SettingsView"
-                          Visibility="Collapsed"
-                          VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled"
-                          Margin="18,0,12,10">
-                <StackPanel Margin="0,0,6,10">
-                    <!-- QR Pairing Card -->
-                    <Border Background="{StaticResource SurfaceBrush}"
-                            BorderBrush="{StaticResource BorderSubtleBrush}"
-                            BorderThickness="1"
-                            CornerRadius="14"
-                            Padding="16"
-                            Margin="0,0,0,12"
-                            Effect="{StaticResource CardShadow}">
+                    <TextBlock Text="连接与系统"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Foreground="#8A94A6"
+                               Margin="10,16,0,8"/>
+
+                    <RadioButton x:Name="NavPairing"
+                                 GroupName="SidebarNav"
+                                 Style="{StaticResource SidebarNavButton}"
+                                 Tag="&#xED14;"
+                                 Checked="OnSidebarNavChanged">
+                        <TextBlock Text="设备配对" VerticalAlignment="Center"/>
+                    </RadioButton>
+
+                    <RadioButton x:Name="NavSettings"
+                                 GroupName="SidebarNav"
+                                 Style="{StaticResource SidebarNavButton}"
+                                 Tag="&#xE713;"
+                                 Checked="OnSidebarNavChanged">
+                        <TextBlock Text="系统设置" VerticalAlignment="Center"/>
+                    </RadioButton>
+                </StackPanel>
+
+                <!-- Bottom Pinned Live Connection Status Card -->
+                <Border Grid.Row="2"
+                        Margin="12,0,12,14"
+                        Background="#FFFFFF"
+                        BorderBrush="#E2E8F0"
+                        BorderThickness="1"
+                        CornerRadius="13"
+                        Padding="12,11"
+                        Effect="{StaticResource CardShadow}">
+                    <StackPanel>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
 
-                            <!-- Crisp Rounded QR Frame -->
-                            <Border Grid.Column="0"
-                                    Background="#FFFFFF"
-                                    BorderBrush="#E5EAF2"
-                                    BorderThickness="1"
-                                    CornerRadius="12"
-                                    Padding="8"
-                                    Margin="0,0,16,0"
-                                    VerticalAlignment="Center">
-                                <Image x:Name="QrCodeImage" Width="128" Height="128" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/>
-                            </Border>
+                            <Grid Grid.Column="0" Width="22" Height="22" Margin="0,0,8,0" VerticalAlignment="Center">
+                                <Ellipse x:Name="StatusHalo" Width="20" Height="20" Fill="#E2E8F0"/>
+                                <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#64748B"/>
+                            </Grid>
 
-                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                <TextBlock Text="安卓扫码一键配对"
-                                           FontSize="14.5"
-                                           FontWeight="SemiBold"
-                                           Foreground="{StaticResource TextPrimaryBrush}"/>
-                                <TextBlock Text="包含同步密钥、中转地址与局域网入口，保存设置后自动刷新。"
-                                           FontSize="11.5"
-                                           Foreground="{StaticResource TextMutedBrush}"
-                                           TextWrapping="Wrap"
-                                           LineHeight="17"
-                                           Margin="0,4,0,10"/>
-
-                                <Border Background="#F4F6FA" CornerRadius="8" Padding="8,6" Margin="0,0,0,10">
-                                    <StackPanel>
-                                        <TextBlock x:Name="GroupIdText"
-                                                   Text="组 ID: -"
-                                                   FontSize="11"
-                                                   Foreground="#475569"
-                                                   FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
-                                                   TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock x:Name="LanEndpointText"
-                                                   Text="局域网: -"
-                                                   FontSize="11"
-                                                   Foreground="#475569"
-                                                   FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
-                                                   Margin="0,3,0,0"
-                                                   TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </Border>
-
-                                <StackPanel Orientation="Horizontal">
-                                    <Button Content="复制组 ID"
-                                            Style="{StaticResource SubtleActionButton}"
-                                            Margin="0,0,8,0"
-                                            Click="OnCopyGroupIdClick"/>
-                                    <Button Content="复制配对串"
-                                            Style="{StaticResource SubtleActionButton}"
-                                            Click="OnCopyPairingUriClick"/>
-                                </StackPanel>
-                            </StackPanel>
+                            <TextBlock x:Name="StatusTitleText"
+                                       Grid.Column="1"
+                                       Text="初始化中..."
+                                       FontSize="12.5"
+                                       FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis"/>
                         </Grid>
-                    </Border>
 
-                    <!-- Settings Form Card -->
-                    <Border Background="{StaticResource SurfaceBrush}"
+                        <TextBlock x:Name="StatusDetailText"
+                                   Text="正在准备局域网与中转通道"
+                                   FontSize="11"
+                                   Foreground="{StaticResource TextMutedBrush}"
+                                   Margin="2,5,0,10"
+                                   TextWrapping="Wrap"
+                                   MaxHeight="32"
+                                   TextTrimming="CharacterEllipsis"/>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="6"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <Button x:Name="ReconnectButton"
+                                    Grid.Column="0"
+                                    Style="{StaticResource SubtleActionButton}"
+                                    Height="28"
+                                    ToolTip="立即重新连接"
+                                    Click="OnReconnectClick">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="#475569"/>
+                                    <TextBlock Text="重连" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="PauseButton"
+                                    Grid.Column="2"
+                                    Style="{StaticResource SubtleActionButton}"
+                                    Height="28"
+                                    ToolTip="暂停或恢复剪贴板自动同步"
+                                    Click="OnTogglePauseClick">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock x:Name="PauseButtonIcon" Text="&#xE769;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="#475569"/>
+                                    <TextBlock x:Name="PauseButtonLabel" Text="暂停" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- ==================== Right Main Workspace Pane ==================== -->
+        <Grid Grid.Column="1" Background="#F6F8FC">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="56"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- Top Workspace Header & Window Chrome Controls -->
+            <Grid Grid.Row="0" Margin="22,0,14,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="PageTitleText"
+                               Text="剪贴板同步"
+                               FontSize="16"
+                               FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimaryBrush}"
+                               VerticalAlignment="Center"/>
+                    <TextBlock x:Name="PageSubtitleText"
+                               Text="纯文本与图片静默双向加密同步"
+                               FontSize="12"
+                               Foreground="{StaticResource TextMutedBrush}"
+                               Margin="10,2,0,0"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                    <Button Content="&#xE921;"
+                            Style="{StaticResource TitleBarIconButton}"
+                            ToolTip="最小化"
+                            Margin="0,0,4,0"
+                            Click="OnMinimizeClick"/>
+                    <Button Content="&#xE8BB;"
+                            Style="{StaticResource TitleBarCloseButton}"
+                            ToolTip="隐藏到系统托盘"
+                            Click="OnHideToTrayClick"/>
+                </StackPanel>
+            </Grid>
+
+            <!-- ==================== Workspace Views ==================== -->
+            <Grid Grid.Row="1">
+
+                <!-- ==================== View 1: Clipboard History ==================== -->
+                <Grid x:Name="ClipboardView" Margin="22,2,18,12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="2,0,4,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="点击任意卡片可重新复制到本机剪贴板（最多保留 50 条，图片 ≤10MB）"
+                                   FontSize="12"
+                                   Foreground="{StaticResource TextMutedBrush}"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <Button Grid.Column="1"
+                                Content="清空列表"
+                                Style="{StaticResource DangerGhostButton}"
+                                Click="OnClearHistoryClick"/>
+                    </Grid>
+
+                    <!-- Empty State -->
+                    <Border x:Name="EmptyHistoryState"
+                            Grid.Row="1"
+                            Margin="0,2,4,2"
+                            Background="{StaticResource SurfaceBrush}"
                             BorderBrush="{StaticResource BorderSubtleBrush}"
                             BorderThickness="1"
                             CornerRadius="14"
-                            Padding="16"
-                            Effect="{StaticResource CardShadow}">
-                        <StackPanel>
-                            <TextBlock Text="同步与网络配置"
-                                       FontSize="13.5"
+                            Padding="28">
+                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                            <Border Width="54" Height="54" CornerRadius="16" Background="{StaticResource AccentSoftBrush}" Margin="0,0,0,14">
+                                <TextBlock Text="&#xE77F;"
+                                           FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                           FontSize="23"
+                                           Foreground="{StaticResource AccentBrush}"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"/>
+                            </Border>
+                            <TextBlock Text="暂无剪贴板同步记录"
+                                       FontSize="15"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}"
-                                       Margin="0,0,0,14"/>
+                                       HorizontalAlignment="Center"/>
+                            <TextBlock Text="在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。"
+                                       FontSize="12"
+                                       Foreground="{StaticResource TextMutedBrush}"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"
+                                       MaxWidth="300"
+                                       Margin="0,6,0,0"/>
+                        </StackPanel>
+                    </Border>
 
-                            <TextBlock Text="设备名称" Style="{StaticResource FieldLabel}"/>
-                            <TextBox x:Name="DeviceNameBox"
-                                     Style="{StaticResource ModernTextBox}"
-                                     Tag="输入当前电脑显示名称"
-                                     Margin="0,0,0,12"/>
+                    <!-- History Cards -->
+                    <ListBox x:Name="HistoryList"
+                             Grid.Row="1"
+                             Visibility="Collapsed"
+                             BorderThickness="0"
+                             Background="Transparent"
+                             Padding="0,0,4,0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.CanContentScroll="False"
+                             MouseLeftButtonUp="OnHistoryItemClick">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                <Setter Property="Padding" Value="0"/>
+                                <Setter Property="Margin" Value="0,0,0,8"/>
+                                <Setter Property="Background" Value="Transparent"/>
+                                <Setter Property="Cursor" Value="Hand"/>
+                                <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ListBoxItem">
+                                            <ContentPresenter/>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border x:Name="ItemCard"
+                                        Background="#FFFFFF"
+                                        BorderBrush="#E5EAF2"
+                                        BorderThickness="1"
+                                        CornerRadius="12"
+                                        Padding="14,11">
+                                    <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                        </Grid.RowDefinitions>
 
-                            <TextBlock Text="同步密钥（同组设备保持一致，端到端加密）" Style="{StaticResource FieldLabel}"/>
-                            <Grid Margin="0,0,0,12">
+                                        <Grid Grid.Row="0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+
+                                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                <Border x:Name="DirPill" CornerRadius="6" Padding="7,2" Margin="0,0,6,0" Background="#E6F8F3">
+                                                    <TextBlock x:Name="DirText" Text="{Binding DirectionBadge}" FontSize="11" FontWeight="SemiBold" Foreground="#047857"/>
+                                                </Border>
+                                                <Border x:Name="KindPill" CornerRadius="6" Padding="7,2" Margin="0,0,8,0" Background="#F1F5F9">
+                                                    <TextBlock x:Name="KindText" Text="{Binding KindBadge}" FontSize="11" FontWeight="Medium" Foreground="#475569"/>
+                                                </Border>
+                                                <TextBlock Text="{Binding SenderName}" FontSize="12" FontWeight="Medium" Foreground="#334155" VerticalAlignment="Center" Margin="0,0,6,0" MaxWidth="150" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock Text="{Binding TimeLabel}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center"/>
+                                            </StackPanel>
+
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                                <TextBlock x:Name="CopyHint"
+                                                           Text="点击复制"
+                                                           FontSize="11"
+                                                           Foreground="#00B386"
+                                                           FontWeight="Medium"
+                                                           VerticalAlignment="Center"
+                                                           Margin="0,0,8,0"
+                                                           Visibility="Collapsed"/>
+                                                <Border Background="#F1F5FB" CornerRadius="6" Padding="6,2">
+                                                    <TextBlock Text="{Binding TransportLabel}" FontSize="10.5" FontWeight="Medium" Foreground="#475569"/>
+                                                </Border>
+                                                <TextBlock x:Name="StatusTxt" Text="{Binding StatusLabel}" FontSize="11" Foreground="#64748B" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <TextBlock Grid.Row="1"
+                                                   Text="{Binding PreviewText}"
+                                                   FontSize="13"
+                                                   LineHeight="19"
+                                                   Foreground="#111827"
+                                                   Margin="0,7,0,0"
+                                                   TextWrapping="Wrap"
+                                                   MaxHeight="42"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                    </Grid>
+                                </Border>
+
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding IsIncoming}" Value="True">
+                                        <Setter TargetName="DirPill" Property="Background" Value="#EBF5FF"/>
+                                        <Setter TargetName="DirText" Property="Foreground" Value="#1D4ED8"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Kind}" Value="image">
+                                        <Setter TargetName="KindPill" Property="Background" Value="#F3EEFF"/>
+                                        <Setter TargetName="KindText" Property="Foreground" Value="#6D28D9"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsError}" Value="True">
+                                        <Setter TargetName="StatusTxt" Property="Foreground" Value="#DC2626"/>
+                                    </DataTrigger>
+                                    <Trigger SourceName="ItemCard" Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="ItemCard" Property="Background" Value="#FCFDFE"/>
+                                        <Setter TargetName="ItemCard" Property="BorderBrush" Value="#B8D8CE"/>
+                                        <Setter TargetName="CopyHint" Property="Visibility" Value="Visible"/>
+                                    </Trigger>
+                                </DataTemplate.Triggers>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+
+                <!-- ==================== View 2: File Transfer ==================== -->
+                <Grid x:Name="FilesView" Visibility="Collapsed" Margin="22,2,18,12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Drag & Drop Hero Zone -->
+                    <Grid x:Name="FileDropZone"
+                          Grid.Row="0"
+                          Margin="0,0,4,14"
+                          AllowDrop="True"
+                          DragEnter="OnFileDropDragEnter"
+                          DragOver="OnWindowDragOver"
+                          DragLeave="OnFileDropDragLeave"
+                          Drop="OnFileDropZoneDrop">
+                        <Border x:Name="FileDropBg"
+                                Background="#FFFFFF"
+                                CornerRadius="14"
+                                Padding="18,16"
+                                Effect="{StaticResource CardShadow}">
+                            <Grid>
                                 <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBox x:Name="SyncKeyBox"
-                                         Grid.Column="0"
-                                         Style="{StaticResource ModernTextBox}"
-                                         Tag="至少 8 位同步密钥"
-                                         FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"/>
-                                <Button Grid.Column="1"
-                                        Content="随机生成"
-                                        Style="{StaticResource PillButton}"
-                                        Height="38"
-                                        Margin="8,0,0,0"
-                                        Click="OnRegenerateKeyClick"/>
-                            </Grid>
 
-                            <TextBlock Text="中转服务地址（可选，跨网或 5G 时使用）" Style="{StaticResource FieldLabel}"/>
-                            <TextBox x:Name="RelayUrlBox"
-                                     Style="{StaticResource ModernTextBox}"
-                                     Tag="如 wss://clip.example.com/ws（留空仅局域网直连）"
-                                     Margin="0,0,0,12"/>
+                                <Border Grid.Column="0"
+                                        Width="46"
+                                        Height="46"
+                                        CornerRadius="13"
+                                        Background="{StaticResource AccentSoftBrush}"
+                                        Margin="0,0,14,0"
+                                        VerticalAlignment="Center">
+                                    <TextBlock Text="&#xE898;"
+                                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                               FontSize="20"
+                                               Foreground="{StaticResource AccentBrush}"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"/>
+                                </Border>
 
-                            <TextBlock Text="中转访问令牌（可选）" Style="{StaticResource FieldLabel}"/>
-                            <TextBox x:Name="RelayTokenBox"
-                                     Style="{StaticResource ModernTextBox}"
-                                     Tag="仅 VPS 设置了 CLIPSYNC_ACCESS_TOKEN 时填写"
-                                     Margin="0,0,0,12"/>
-
-                            <Grid Margin="0,0,0,14">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="12"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Text="局域网 WS 端口" Style="{StaticResource FieldLabel}"/>
-                                    <TextBox x:Name="LanWsPortBox" Style="{StaticResource ModernTextBox}" Tag="19527"/>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                                    <TextBlock Text="拖拽文件到此处，或点击选择文件发送"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"/>
+                                    <TextBlock Text="端到端加密传输 · 优先局域网直连，跨网自动中转 · 单文件上限 50 MB"
+                                               FontSize="11.5"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               Margin="0,3,0,0"
+                                               TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Text="局域网 UDP 端口" Style="{StaticResource FieldLabel}"/>
-                                    <TextBox x:Name="LanUdpPortBox" Style="{StaticResource ModernTextBox}" Tag="19528"/>
+
+                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Button Content="选择文件"
+                                            Style="{StaticResource PrimaryButton}"
+                                            Height="34"
+                                            FontSize="12.5"
+                                            Padding="14,0"
+                                            Margin="0,0,8,0"
+                                            Click="OnSelectFilesToSendClick"/>
+                                    <Button Content="接收目录"
+                                            Style="{StaticResource PillButton}"
+                                            Height="34"
+                                            Click="OnOpenDownloadDirClick"/>
                                 </StackPanel>
                             </Grid>
+                        </Border>
 
-                            <Border Background="#F8FAFC"
-                                    BorderBrush="#E8EDF5"
-                                    BorderThickness="1"
-                                    CornerRadius="11"
-                                    Padding="12,10"
-                                    Margin="0,0,0,16">
-                                <CheckBox x:Name="AutoStartCheck"
-                                          Style="{StaticResource ToggleSwitch}">
-                                    <StackPanel>
-                                        <TextBlock Text="随 Windows 开机自启" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
-                                        <TextBlock Text="启动后自动最小化到系统托盘静默运行" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0"/>
-                                    </StackPanel>
-                                </CheckBox>
+                        <!-- Dashed overlay border -->
+                        <Rectangle x:Name="FileDropDash"
+                                   RadiusX="14"
+                                   RadiusY="14"
+                                   Stroke="#CBD5E1"
+                                   StrokeThickness="1.3"
+                                   StrokeDashArray="4 3"
+                                   IsHitTestVisible="False"/>
+                    </Grid>
+
+                    <!-- File Transfer List Subheader -->
+                    <Grid Grid.Row="1" Margin="2,0,4,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="FileDirHintText"
+                                   Grid.Column="0"
+                                   Text="接收文件自动保存至 Downloads\ClipSync（最多显示 50 条记录）"
+                                   FontSize="12"
+                                   Foreground="{StaticResource TextMutedBrush}"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <Button Grid.Column="1"
+                                Content="清空记录"
+                                Style="{StaticResource DangerGhostButton}"
+                                Click="OnClearFilesClick"/>
+                    </Grid>
+
+                    <!-- Empty Files State -->
+                    <Border x:Name="EmptyFilesState"
+                            Grid.Row="2"
+                            Margin="0,2,4,2"
+                            Background="{StaticResource SurfaceBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            CornerRadius="14"
+                            Padding="28">
+                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                            <Border Width="54" Height="54" CornerRadius="16" Background="#EBF5FF" Margin="0,0,0,14">
+                                <TextBlock Text="&#xE8B7;"
+                                           FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                           FontSize="22"
+                                           Foreground="#2563EB"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"/>
                             </Border>
-
-                            <Button Content="保存设置并重连"
-                                    Style="{StaticResource PrimaryButton}"
-                                    Click="OnSaveSettingsClick"/>
+                            <TextBlock Text="暂无文件传输记录"
+                                       FontSize="15"
+                                       FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                       HorizontalAlignment="Center"/>
+                            <TextBlock Text="直接把任意文档、安装包或图片拖进窗口即可加密发送到手机，手机发来的文件也会自动落盘在此。"
+                                       FontSize="12"
+                                       Foreground="{StaticResource TextMutedBrush}"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"
+                                       MaxWidth="330"
+                                       Margin="0,6,0,0"/>
                         </StackPanel>
                     </Border>
-                </StackPanel>
-            </ScrollViewer>
-        </Grid>
 
-        <!-- ==================== Row 4: Pill Footer Status Bar ==================== -->
-        <Border Grid.Row="4"
-                Margin="18,0,18,14"
-                Background="#FFFFFF"
-                BorderBrush="{StaticResource BorderSubtleBrush}"
-                BorderThickness="1"
-                CornerRadius="10"
-                Padding="12,8">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Ellipse Width="6" Height="6" Fill="{StaticResource AccentBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                <TextBlock x:Name="FooterNoticeText"
-                           Text="就绪 · 静默同步纯文本与图片 (≤10MB)"
-                           FontSize="11.5"
-                           Foreground="{StaticResource TextSecondaryBrush}"
-                           TextTrimming="CharacterEllipsis"/>
-            </StackPanel>
-        </Border>
+                    <!-- File Transfer Cards -->
+                    <ListBox x:Name="FileList"
+                             Grid.Row="2"
+                             Visibility="Collapsed"
+                             BorderThickness="0"
+                             Background="Transparent"
+                             Padding="0,0,4,0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.CanContentScroll="False">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                <Setter Property="Padding" Value="0"/>
+                                <Setter Property="Margin" Value="0,0,0,8"/>
+                                <Setter Property="Background" Value="Transparent"/>
+                                <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ListBoxItem">
+                                            <ContentPresenter/>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border x:Name="FileCard"
+                                        Background="#FFFFFF"
+                                        BorderBrush="#E5EAF2"
+                                        BorderThickness="1"
+                                        CornerRadius="12"
+                                        Padding="14,11">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <!-- Extension Tile -->
+                                        <Border x:Name="ExtTile"
+                                                Grid.Column="0"
+                                                Width="42"
+                                                Height="42"
+                                                CornerRadius="10"
+                                                Background="#E6F8F3"
+                                                Margin="0,0,12,0"
+                                                VerticalAlignment="Center">
+                                            <TextBlock x:Name="ExtText"
+                                                       Text="{Binding ExtensionBadge}"
+                                                       FontSize="10.5"
+                                                       FontWeight="Bold"
+                                                       Foreground="#047857"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                        </Border>
+
+                                        <!-- File Name & Metadata -->
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Border x:Name="FileDirPill" CornerRadius="5" Padding="6,1.5" Margin="0,0,7,0" Background="#E6F8F3">
+                                                    <TextBlock x:Name="FileDirText" Text="{Binding DirectionBadge}" FontSize="10.5" FontWeight="SemiBold" Foreground="#047857"/>
+                                                </Border>
+                                                <TextBlock Text="{Binding FileName}"
+                                                           FontSize="13.5"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="#111827"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           MaxWidth="280"/>
+                                            </StackPanel>
+
+                                            <StackPanel Orientation="Horizontal" Margin="0,5,0,0" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding SizeLabel}" FontSize="11.5" Foreground="#4B5563" VerticalAlignment="Center"/>
+                                                <TextBlock Text=" · " FontSize="11.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
+                                                <TextBlock Text="{Binding SenderName}" FontSize="11.5" Foreground="#64748B" VerticalAlignment="Center" MaxWidth="110" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock Text=" · " FontSize="11.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
+                                                <TextBlock Text="{Binding TimeLabel}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center"/>
+
+                                                <Border Background="#F1F5FB" CornerRadius="5" Padding="6,1.5" Margin="8,0,0,0">
+                                                    <TextBlock Text="{Binding TransportLabel}" FontSize="10.5" FontWeight="Medium" Foreground="#475569"/>
+                                                </Border>
+                                                <TextBlock x:Name="FileStatusTxt" Text="{Binding StatusLabel}" FontSize="11" Foreground="#64748B" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                                            </StackPanel>
+                                        </StackPanel>
+
+                                        <!-- Open / Reveal Buttons -->
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Button Content="打开"
+                                                    Style="{StaticResource SubtleActionButton}"
+                                                    Margin="0,0,6,0"
+                                                    Tag="{Binding}"
+                                                    Click="OnOpenFileClick"/>
+                                            <Button Content="定位"
+                                                    Style="{StaticResource PillButton}"
+                                                    Height="28"
+                                                    FontSize="11.5"
+                                                    Padding="10,0"
+                                                    Tag="{Binding}"
+                                                    Click="OnRevealFileClick"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding IsIncoming}" Value="True">
+                                        <Setter TargetName="FileDirPill" Property="Background" Value="#EBF5FF"/>
+                                        <Setter TargetName="FileDirText" Property="Foreground" Value="#1D4ED8"/>
+                                        <Setter TargetName="ExtTile" Property="Background" Value="#EBF5FF"/>
+                                        <Setter TargetName="ExtText" Property="Foreground" Value="#1D4ED8"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsError}" Value="True">
+                                        <Setter TargetName="FileStatusTxt" Property="Foreground" Value="#DC2626"/>
+                                    </DataTrigger>
+                                    <Trigger SourceName="FileCard" Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="FileCard" Property="BorderBrush" Value="#B8D8CE"/>
+                                    </Trigger>
+                                </DataTemplate.Triggers>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+
+                <!-- ==================== View 3: Dedicated Device Pairing ==================== -->
+                <ScrollViewer x:Name="PairingView"
+                              Visibility="Collapsed"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled"
+                              Margin="22,2,14,12">
+                    <StackPanel Margin="0,0,8,10">
+                        <!-- QR Hero Card -->
+                        <Border Background="{StaticResource SurfaceBrush}"
+                                BorderBrush="{StaticResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="14"
+                                Padding="20"
+                                Margin="0,0,0,14"
+                                Effect="{StaticResource CardShadow}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <Border Grid.Column="0"
+                                        Background="#FFFFFF"
+                                        BorderBrush="#E5EAF2"
+                                        BorderThickness="1"
+                                        CornerRadius="14"
+                                        Padding="10"
+                                        Margin="0,0,22,0"
+                                        VerticalAlignment="Center">
+                                    <Image x:Name="QrCodeImage" Width="172" Height="172" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+                                </Border>
+
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="Android 扫码一键配对"
+                                               FontSize="16"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"/>
+                                    <TextBlock Text="二维码包含端到端加密密钥、中转地址及当前局域网入口，在设置页修改网络配置后会自动刷新。"
+                                               FontSize="12"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               TextWrapping="Wrap"
+                                               LineHeight="18"
+                                               Margin="0,5,0,14"/>
+
+                                    <StackPanel Margin="0,0,0,16">
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                            <Border Width="18" Height="18" CornerRadius="9" Background="{StaticResource AccentSoftBrush}" Margin="0,0,8,0">
+                                                <TextBlock Text="1" FontSize="10.5" FontWeight="Bold" Foreground="#047857" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <TextBlock Text="手机打开 ClipSync，底部切换至「配对」页" FontSize="12" Foreground="#334155" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                            <Border Width="18" Height="18" CornerRadius="9" Background="{StaticResource AccentSoftBrush}" Margin="0,0,8,0">
+                                                <TextBlock Text="2" FontSize="10.5" FontWeight="Bold" Foreground="#047857" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <TextBlock Text="点击「扫描配对二维码」对准左侧二维码" FontSize="12" Foreground="#334155" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal">
+                                            <Border Width="18" Height="18" CornerRadius="9" Background="{StaticResource AccentSoftBrush}" Margin="0,0,8,0">
+                                                <TextBlock Text="3" FontSize="10.5" FontWeight="Bold" Foreground="#047857" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <TextBlock Text="自动完成密钥导入与局域网/中转握手" FontSize="12" Foreground="#334155" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </StackPanel>
+
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Content="复制配对链接"
+                                                Style="{StaticResource PrimaryButton}"
+                                                Height="34"
+                                                FontSize="12.5"
+                                                Padding="14,0"
+                                                Margin="0,0,8,0"
+                                                Click="OnCopyPairingUriClick"/>
+                                        <Button Content="复制组 ID"
+                                                Style="{StaticResource PillButton}"
+                                                Height="34"
+                                                Click="OnCopyGroupIdClick"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <!-- Pairing Details Card -->
+                        <Border Background="{StaticResource SurfaceBrush}"
+                                BorderBrush="{StaticResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="14"
+                                Padding="18,16"
+                                Effect="{StaticResource CardShadow}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0"
+                                               Text="当前配对信息"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                               VerticalAlignment="Center"/>
+                                    <Button Grid.Column="1"
+                                            Content="前往设置修改"
+                                            Style="{StaticResource SubtleActionButton}"
+                                            Click="OnGoToSettingsClick"/>
+                                </Grid>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="12"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="10"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <Border Grid.Row="0" Grid.Column="0" Background="#F4F6FA" CornerRadius="10" Padding="12,9">
+                                        <StackPanel>
+                                            <TextBlock Text="组 ID（中转白名单标识）" FontSize="11" Foreground="#8A94A6"/>
+                                            <TextBlock x:Name="GroupIdText" Text="-" FontSize="12" Foreground="#1E293B" FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Grid.Row="0" Grid.Column="2" Background="#F4F6FA" CornerRadius="10" Padding="12,9">
+                                        <StackPanel>
+                                            <TextBlock Text="局域网直连入口" FontSize="11" Foreground="#8A94A6"/>
+                                            <TextBlock x:Name="LanEndpointText" Text="-" FontSize="12" Foreground="#1E293B" FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Grid.Row="2" Grid.Column="0" Background="#F4F6FA" CornerRadius="10" Padding="12,9">
+                                        <StackPanel>
+                                            <TextBlock Text="当前设备名称" FontSize="11" Foreground="#8A94A6"/>
+                                            <TextBlock x:Name="PairingDeviceNameText" Text="-" FontSize="12" Foreground="#1E293B" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Grid.Row="2" Grid.Column="2" Background="#F4F6FA" CornerRadius="10" Padding="12,9">
+                                        <StackPanel>
+                                            <TextBlock Text="中转服务地址" FontSize="11" Foreground="#8A94A6"/>
+                                            <TextBlock x:Name="PairingRelaySummaryText" Text="未配置（仅局域网直连）" FontSize="12" Foreground="#1E293B" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <!-- ==================== View 4: Categorized Scalable Settings ==================== -->
+                <Grid x:Name="SettingsView" Visibility="Collapsed" Margin="22,2,14,12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <ScrollViewer Grid.Row="0"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Margin="0,0,8,10">
+
+                            <!-- Category 1: General -->
+                            <Border Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="14"
+                                    Padding="18,15"
+                                    Margin="0,0,0,12"
+                                    Effect="{StaticResource CardShadow}">
+                                <StackPanel>
+                                    <TextBlock Text="常规设置"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                               Margin="0,0,0,12"/>
+
+                                    <TextBlock Text="设备名称" Style="{StaticResource FieldLabel}"/>
+                                    <TextBox x:Name="DeviceNameBox"
+                                             Style="{StaticResource ModernTextBox}"
+                                             Tag="输入当前电脑显示名称"
+                                             Margin="0,0,0,12"/>
+
+                                    <Border Background="#F8FAFC"
+                                            BorderBrush="#E8EDF5"
+                                            BorderThickness="1"
+                                            CornerRadius="11"
+                                            Padding="12,10">
+                                        <CheckBox x:Name="AutoStartCheck" Style="{StaticResource ToggleSwitch}">
+                                            <StackPanel>
+                                                <TextBlock Text="随 Windows 开机自启" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
+                                                <TextBlock Text="启动后自动最小化到系统托盘静默运行" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                        </CheckBox>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Category 2: File Transfer Storage -->
+                            <Border Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="14"
+                                    Padding="18,15"
+                                    Margin="0,0,0,12"
+                                    Effect="{StaticResource CardShadow}">
+                                <StackPanel>
+                                    <TextBlock Text="文件接收"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                               Margin="0,0,0,12"/>
+
+                                    <TextBlock Text="默认文件保存目录" Style="{StaticResource FieldLabel}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="FileDownloadDirBox"
+                                                 Grid.Column="0"
+                                                 Style="{StaticResource ModernTextBox}"
+                                                 Tag="例如 C:\Users\...\Downloads\ClipSync"/>
+                                        <Button Grid.Column="1"
+                                                Content="浏览"
+                                                Style="{StaticResource PillButton}"
+                                                Height="38"
+                                                Margin="8,0,0,0"
+                                                Click="OnBrowseDownloadDirClick"/>
+                                        <Button Grid.Column="2"
+                                                Content="打开"
+                                                Style="{StaticResource SubtleActionButton}"
+                                                Height="38"
+                                                Padding="12,0"
+                                                Margin="6,0,0,0"
+                                                Click="OnOpenDownloadDirClick"/>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Category 3: Security & Encryption -->
+                            <Border Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="14"
+                                    Padding="18,15"
+                                    Margin="0,0,0,12"
+                                    Effect="{StaticResource CardShadow}">
+                                <StackPanel>
+                                    <TextBlock Text="安全与加密"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                               Margin="0,0,0,12"/>
+
+                                    <TextBlock Text="同步密钥（同组设备保持一致，AES-256-GCM 端到端加密）" Style="{StaticResource FieldLabel}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="SyncKeyBox"
+                                                 Grid.Column="0"
+                                                 Style="{StaticResource ModernTextBox}"
+                                                 Tag="至少 8 位同步密钥"
+                                                 FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"/>
+                                        <Button Grid.Column="1"
+                                                Content="随机生成"
+                                                Style="{StaticResource PillButton}"
+                                                Height="38"
+                                                Margin="8,0,0,0"
+                                                Click="OnRegenerateKeyClick"/>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Category 4: Network & Relay -->
+                            <Border Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="14"
+                                    Padding="18,15"
+                                    Effect="{StaticResource CardShadow}">
+                                <StackPanel>
+                                    <TextBlock Text="网络与中转"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                               Margin="0,0,0,12"/>
+
+                                    <TextBlock Text="中转服务地址（可选，跨网或 5G 时使用）" Style="{StaticResource FieldLabel}"/>
+                                    <TextBox x:Name="RelayUrlBox"
+                                             Style="{StaticResource ModernTextBox}"
+                                             Tag="如 wss://clip.example.com/ws（留空仅局域网直连）"
+                                             Margin="0,0,0,12"/>
+
+                                    <TextBlock Text="中转访问令牌（可选）" Style="{StaticResource FieldLabel}"/>
+                                    <TextBox x:Name="RelayTokenBox"
+                                             Style="{StaticResource ModernTextBox}"
+                                             Tag="仅 VPS 设置了 CLIPSYNC_ACCESS_TOKEN 时填写"
+                                             Margin="0,0,0,12"/>
+
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="12"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="局域网 WS 端口" Style="{StaticResource FieldLabel}"/>
+                                            <TextBox x:Name="LanWsPortBox" Style="{StaticResource ModernTextBox}" Tag="19527"/>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2">
+                                            <TextBlock Text="局域网 UDP 发现端口" Style="{StaticResource FieldLabel}"/>
+                                            <TextBox x:Name="LanUdpPortBox" Style="{StaticResource ModernTextBox}" Tag="19528"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- Sticky Save Action Bar -->
+                    <Border Grid.Row="1"
+                            Margin="0,10,8,0"
+                            Background="#FFFFFF"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            CornerRadius="12"
+                            Padding="14,10">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="修改密钥或网络配置后保存将自动重连并刷新配对二维码"
+                                       FontSize="11.5"
+                                       Foreground="{StaticResource TextMutedBrush}"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <Button Grid.Column="1"
+                                    Content="保存设置并重连"
+                                    Style="{StaticResource PrimaryButton}"
+                                    Height="36"
+                                    FontSize="13"
+                                    Padding="18,0"
+                                    Margin="12,0,0,0"
+                                    Click="OnSaveSettingsClick"/>
+                        </Grid>
+                    </Border>
+                </Grid>
+            </Grid>
+
+            <!-- ==================== Bottom Status Notice Bar ==================== -->
+            <Border Grid.Row="2"
+                    Margin="22,0,22,14"
+                    Background="#FFFFFF"
+                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                    BorderThickness="1"
+                    CornerRadius="10"
+                    Padding="12,8">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="6" Height="6" Fill="{StaticResource AccentBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="FooterNoticeText"
+                               Text="就绪 · 支持纯文本、图片 (≤10MB) 与文件传输 (≤50MB)"
+                               FontSize="11.5"
+                               Foreground="{StaticResource TextSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+            </Border>
+        </Grid>
     </Grid>
 </Window>

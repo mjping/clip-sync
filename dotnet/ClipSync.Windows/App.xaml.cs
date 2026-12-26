@@ -39,6 +39,7 @@ public partial class App : System.Windows.Application
         _mainWindow.TogglePauseClicked += TogglePause;
         _mainWindow.SettingsSaved += OnSettingsSaved;
         _mainWindow.HistoryRecopyRequested += OnHistoryRecopyRequested;
+        _mainWindow.FilesSendRequested += paths => _ = SendFilesAsync(paths);
 
         _trayIcon = new TrayIconHost(_settings.AutoStart);
         _trayIcon.OpenRequested += ShowMainWindow;
@@ -81,6 +82,9 @@ public partial class App : System.Windows.Application
             });
         };
         engine.HistoryAdded += item => _mainWindow?.AddHistoryItem(item);
+        engine.FileTransferAdded += item => _mainWindow?.AddFileTransferItem(item);
+        engine.RemoteFileReceived += item =>
+            _mainWindow?.ShowNotice($"已通过{item.TransportLabel}接收文件 {item.FileName} ({item.SizeLabel})");
         engine.RemoteClipboardArrived += (payload, transport) =>
         {
             if (_clipboardMonitor is not null)
@@ -113,6 +117,24 @@ public partial class App : System.Windows.Application
         _settings.SyncEnabled = !_settings.SyncEnabled;
         AppSettingsStore.Save(_settings);
         _syncEngine?.SetSyncEnabled(_settings.SyncEnabled);
+    }
+
+    private async Task SendFilesAsync(IReadOnlyList<string> paths)
+    {
+        if (_syncEngine is null || paths.Count == 0) return;
+
+        var sentCount = 0;
+        foreach (var path in paths)
+        {
+            var err = await _syncEngine.SendFileAsync(path).ConfigureAwait(true);
+            if (err is not null)
+                _mainWindow?.ShowNotice(err);
+            else
+                sentCount++;
+        }
+
+        if (sentCount > 0)
+            _mainWindow?.ShowNotice(sentCount == 1 ? "文件发送完成" : $"已完成 {sentCount} 个文件发送");
     }
 
     private async void OnHistoryRecopyRequested(SyncHistoryItem item)

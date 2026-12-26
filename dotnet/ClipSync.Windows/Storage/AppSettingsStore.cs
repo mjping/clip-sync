@@ -15,6 +15,7 @@ public sealed class AppSettings
     public string RelayToken { get; set; } = string.Empty;
     public int LanWsPort { get; set; } = ProtocolConstants.DefaultLanWsPort;
     public int LanUdpPort { get; set; } = ProtocolConstants.DefaultLanUdpPort;
+    public string FileDownloadDir { get; set; } = string.Empty;
     public bool AutoStart { get; set; }
     public bool SyncEnabled { get; set; } = true;
 }
@@ -32,6 +33,8 @@ public static class AppSettingsStore
 
     public static string SettingsPath => Path.Combine(AppDataDir, "config.json");
     public static string ImageCacheDir => Path.Combine(AppDataDir, "cache");
+    public static string DefaultFileDownloadDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "ClipSync");
 
     public static AppSettings LoadOrCreate()
     {
@@ -86,6 +89,12 @@ public static class AppSettingsStore
         if (settings.LanUdpPort is <= 1024 or > 65535)
         {
             settings.LanUdpPort = ProtocolConstants.DefaultLanUdpPort;
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(settings.FileDownloadDir))
+        {
+            settings.FileDownloadDir = DefaultFileDownloadDir;
             changed = true;
         }
 
