@@ -36,6 +36,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<SyncHistoryItem> _history = [];
     private readonly ObservableCollection<FileTransferItem> _files = [];
     private readonly ObservableCollection<DiscoveredLanDevice> _lanDevices = [];
+    private readonly ObservableCollection<RelayPeerDisplayItem> _relayPeers = [];
     private readonly DispatcherTimer _historySearchDebounceTimer;
     private readonly DispatcherTimer _historyPruneTimer;
     private CancellationTokenSource? _historyQueryCts;
@@ -86,6 +87,7 @@ public partial class MainWindow : Window
         HistoryList.ItemsSource = _history;
         FileList.ItemsSource = _files;
         LanDevicesList.ItemsSource = _lanDevices;
+        RelayPeersList.ItemsSource = _relayPeers;
 
         AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
         LoadSettingsIntoForm(initialSettings);
@@ -213,7 +215,31 @@ public partial class MainWindow : Window
             RelayLiveStatusText.Text = snapshot.RelayDetailText;
         }
 
-        // 3. Pairing page relay tile shows live status alongside URL
+        // 3. Pairing page relay online devices card & relay summary tile
+        RelayPeersCard.Visibility = relayActive ? Visibility.Visible : Visibility.Collapsed;
+        if (relayActive)
+        {
+            RelayPeersStatusPill.Background = bgBrush;
+            RelayPeersStatusText.Foreground = fgBrush;
+            RelayPeersStatusText.Text = snapshot.RelayBadgeText;
+            RelayPeersSubtitleText.Text = snapshot.RelayDetailText;
+
+            _relayPeers.Clear();
+            if (snapshot.RelayPeers is not null)
+            {
+                foreach (var peer in snapshot.RelayPeers)
+                    _relayPeers.Add(peer);
+            }
+
+            var hasRelayPeers = _relayPeers.Count > 0;
+            RelayPeersCountText.Text = $"{_relayPeers.Count} 台";
+            RelayPeersList.Visibility = hasRelayPeers ? Visibility.Visible : Visibility.Collapsed;
+            EmptyRelayPeersState.Visibility = hasRelayPeers ? Visibility.Collapsed : Visibility.Visible;
+            EmptyRelayPeersText.Text = snapshot.RelayLevel == RelayStatusLevel.Connected
+                ? "当前中转站已连接，暂未检测到其他同组设备上线（请确认另一台设备也开启了同一中转地址）。"
+                : snapshot.RelayDetailText;
+        }
+
         if (string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl))
         {
             PairingRelaySummaryText.Text = "未开启（仅局域网直连）";

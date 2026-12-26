@@ -564,6 +564,83 @@ class MainActivity : AppCompatActivity() {
                     binding.tvRelayLiveStatus.backgroundTintList = ColorStateList.valueOf(relayBg)
                     binding.tvRelayLiveStatus.setTextColor(relayFg)
                 }
+
+                // Pairing page: Relay Online Devices card
+                binding.cardRelayPeers.visibility = if (showRelayBanner) View.VISIBLE else View.GONE
+                if (showRelayBanner) {
+                    binding.tvRelayPeersBadge.text = snap.relayBadgeText
+                    binding.tvRelayPeersBadge.backgroundTintList = ColorStateList.valueOf(relayBg)
+                    binding.tvRelayPeersBadge.setTextColor(relayFg)
+                    binding.tvRelayPeersSubtitle.text = snap.relayDetailText
+
+                    val peers = snap.relayPeers
+                    if (peers.isEmpty()) {
+                        binding.tvEmptyRelayPeers.visibility = View.VISIBLE
+                        binding.layoutRelayPeersList.visibility = View.GONE
+                        binding.tvEmptyRelayPeers.text = if (snap.relayLevel == RelayStatusLevel.Connected) {
+                            "当前中转站已连接，暂未检测到其他同组设备上线"
+                        } else {
+                            snap.relayDetailText
+                        }
+                    } else {
+                        binding.tvEmptyRelayPeers.visibility = View.GONE
+                        binding.layoutRelayPeersList.visibility = View.VISIBLE
+                        binding.layoutRelayPeersList.removeAllViews()
+                        val dp = resources.displayMetrics.density
+                        for (peer in peers) {
+                            val row = android.widget.LinearLayout(this@MainActivity).apply {
+                                orientation = android.widget.LinearLayout.HORIZONTAL
+                                gravity = android.view.Gravity.CENTER_VERTICAL
+                                setBackgroundResource(R.drawable.bg_soft_container)
+                                backgroundTintList = ColorStateList.valueOf(
+                                    ContextCompat.getColor(this@MainActivity, R.color.canvas_bg)
+                                )
+                                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                                layoutParams = android.widget.LinearLayout.LayoutParams(
+                                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                                ).apply { bottomMargin = (8 * dp).toInt() }
+                            }
+                            val textCol = android.widget.LinearLayout(this@MainActivity).apply {
+                                orientation = android.widget.LinearLayout.VERTICAL
+                                layoutParams = android.widget.LinearLayout.LayoutParams(
+                                    0,
+                                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    1f
+                                ).apply { marginEnd = (8 * dp).toInt() }
+                            }
+                            val tvName = TextView(this@MainActivity).apply {
+                                text = peer.deviceName.ifBlank { peer.deviceId }
+                                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+                                textSize = 13.5f
+                                setTypeface(null, Typeface.BOLD)
+                            }
+                            val platformLabel = if (peer.platform.equals(ProtocolConstants.PLATFORM_ANDROID, true)) "Android" else "Windows"
+                            val tvMeta = TextView(this@MainActivity).apply {
+                                text = "$platformLabel · 经跨网中转加密连接"
+                                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+                                textSize = 11.5f
+                            }
+                            textCol.addView(tvName)
+                            textCol.addView(tvMeta)
+
+                            val tvPill = TextView(this@MainActivity).apply {
+                                text = "中转在线"
+                                setBackgroundResource(R.drawable.bg_pill_badge)
+                                backgroundTintList = ColorStateList.valueOf(
+                                    ContextCompat.getColor(this@MainActivity, R.color.blue_soft)
+                                )
+                                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.blue_text))
+                                textSize = 10.5f
+                                setTypeface(null, Typeface.BOLD)
+                                setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
+                            }
+                            row.addView(textCol)
+                            row.addView(tvPill)
+                            binding.layoutRelayPeersList.addView(row)
+                        }
+                    }
+                }
                 val pillLp = binding.statusPill.layoutParams as? android.view.ViewGroup.MarginLayoutParams
                 if (pillLp != null) {
                     val endMarginPx = if (showReconnect) (8 * resources.displayMetrics.density).toInt() else 0

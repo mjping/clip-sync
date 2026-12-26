@@ -30,6 +30,19 @@ public enum RelayStatusLevel
     Error
 }
 
+public sealed record RelayPeerDisplayItem(
+    string DeviceId,
+    string DeviceName,
+    string Platform,
+    bool AlsoOnLan)
+{
+    public bool IsAndroid => string.Equals(Platform, ProtocolConstants.PlatformAndroid, StringComparison.OrdinalIgnoreCase);
+    public string PlatformLabel => IsAndroid ? "Android" : "Windows";
+    public string PlatformGlyph => IsAndroid ? "\uE8EA" : "\uE7F8";
+    public string ChannelBadgeText => AlsoOnLan ? "局域网 + 中转" : "中转在线";
+    public string SubtitleText => AlsoOnLan ? $"{PlatformLabel} · 当前走局域网直连，中转热备" : $"{PlatformLabel} · 经跨网中转加密连接";
+}
+
 public sealed record SyncStatusSnapshot(
     TrayStatusLevel Level,
     string SummaryText,
@@ -38,7 +51,8 @@ public sealed record SyncStatusSnapshot(
     string? LanEndpoint,
     RelayStatusLevel RelayLevel = RelayStatusLevel.Disabled,
     string RelayBadgeText = "未开启",
-    string RelayDetailText = "未开启跨网中转（仅局域网直连）");
+    string RelayDetailText = "未开启跨网中转（仅局域网直连）",
+    IReadOnlyList<RelayPeerDisplayItem>? RelayPeers = null);
 
 public sealed record DiscoveredLanDevice(
     string DeviceId,
@@ -188,6 +202,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _relayClient.PeersChanged += peers =>
             {
                 _fileTransferManager?.OnRelayPeersUpdated(peers);
+                foreach (var p in peers)
+                    _lanServer?.ProbePeerLiveness(p.DeviceId);
                 EmitStatus();
             };
             _relayClient.SessionDisconnected += () => _fileTransferManager?.OnChannelDisconnected("relay");
@@ -238,13 +254,22 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var lanPeers = GetConnectedLanPeerIds();
         var relayState = _relayClient?.State;
         var relayPeers = _relayClient?.Peers ?? [];
+        var relayDisplayPeers = relayPeers
+            .Select(p => new RelayPeerDisplayItem(
+                p.DeviceId,
+                string.IsNullOrWhiteSpace(p.DeviceName) ? p.DeviceId : p.DeviceName,
+                p.Platform,
+                lanPeers.Contains(p.DeviceId)))
+            .OrderByDescending(p => !p.AlsoOnLan)
+            .ThenBy(p => p.DeviceName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
         var (relayLevel, relayBadge, relayDetail) = ComputeRelayStatus(relayState, relayPeers, _relayClient?.LastError);
 
         if (!_syncEnabled)
-            return new SyncStatusSnapshot(TrayStatusLevel.Paused, "同步已暂停", "点击恢复即可重新监听剪贴板", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail);
+            return new SyncStatusSnapshot(TrayStatusLevel.Paused, "同步已暂停", "点击恢复即可重新监听剪贴板", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers);
 
         if (relayState == WsClientState.AuthFailed)
-            return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", _relayClient?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail);
+            return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", _relayClient?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers);
 
         if (lanPeers.Count > 0)
         {
@@ -257,22 +282,24 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 RelayStatusLevel.Error => $"局域网直连中 · 中转连接失败",
                 _ => $"局域网直连 {lanPeers.Count} 台（零外网流量）"
             };
-            return new SyncStatusSnapshot(TrayStatusLevel.LanDirect, $"局域网直连 ({lanPeers.Count}台)", detail, _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail);
+            return new SyncStatusSnapshot(TrayStatusLevel.LanDirect, $"局域网直连 ({lanPeers.Count}台)", detail, _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers);
         }
 
         if (_relayClient is not null)
         {
             if (relayState == WsClientState.Ready)
             {
+                var namesSummary = FormatPeerNames(relayPeers);
                 return new SyncStatusSnapshot(
                     TrayStatusLevel.RelayOnline,
                     $"中转在线 ({relayPeers.Count}台)",
-                    relayPeers.Count > 0 ? $"已连接中转，同组在线 {relayPeers.Count} 台设备" : "已连接中转，等待手机或其他设备上线",
+                    relayPeers.Count > 0 ? $"已连接：{namesSummary}" : "已连接中转，等待手机或其他设备上线",
                     _keys.GroupId,
                     lanEndpoint,
                     relayLevel,
                     relayBadge,
-                    relayDetail);
+                    relayDetail,
+                    relayDisplayPeers);
             }
 
             return new SyncStatusSnapshot(
@@ -283,7 +310,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 lanEndpoint,
                 relayLevel,
                 relayBadge,
-                relayDetail);
+                relayDetail,
+                relayDisplayPeers);
         }
 
         return new SyncStatusSnapshot(
@@ -294,7 +322,15 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             lanEndpoint,
             relayLevel,
             relayBadge,
-            relayDetail);
+            relayDetail,
+            relayDisplayPeers);
+    }
+
+    private static string FormatPeerNames(IReadOnlyList<PeerInfo> peers)
+    {
+        if (peers.Count == 0) return string.Empty;
+        var names = peers.Select(p => string.IsNullOrWhiteSpace(p.DeviceName) ? p.DeviceId : p.DeviceName).ToList();
+        return names.Count <= 2 ? string.Join("、", names) : $"{names[0]}、{names[1]} 等 {names.Count} 台";
     }
 
     private (RelayStatusLevel Level, string Badge, string Detail) ComputeRelayStatus(
@@ -306,13 +342,14 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             return (RelayStatusLevel.Disabled, "未开启", "未开启跨网中转（仅局域网直连）");
 
         var err = lastError?.Trim() ?? string.Empty;
+        var names = FormatPeerNames(relayPeers);
         return relayState switch
         {
             WsClientState.Ready => (
                 RelayStatusLevel.Connected,
                 relayPeers.Count > 0 ? $"已连接 · {relayPeers.Count}台" : "已连接",
                 relayPeers.Count > 0
-                    ? $"已连上中转服务（同组在线 {relayPeers.Count} 台设备）"
+                    ? $"已连上中转服务（在线：{names}）"
                     : "已连上中转服务（当前无其他同组设备经中转在线）"),
             WsClientState.AuthFailed => (
                 RelayStatusLevel.Error,
@@ -501,6 +538,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             }
 
             var failedLanPeers = lanPeerIds.Where(id => !ackedLanPeers.Contains(id)).ToList();
+            foreach (var failedId in failedLanPeers)
+                _lanServer?.ProbePeerLiveness(failedId);
             if (failedLanPeers.Count > 0 && _relayClient is { IsReady: true })
             {
                 var fallbackOk = await _relayClient.SendEnvelopeAsync(
@@ -524,6 +563,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var isFile = string.Equals(envelope.Kind, ProtocolConstants.KindFile, StringComparison.Ordinal);
         if (!isFile && !_syncEnabled) return;
         if (string.Equals(envelope.SenderId, _settings.DeviceId, StringComparison.Ordinal)) return;
+        if (string.Equals(transportLabel, "中转", StringComparison.Ordinal))
+            _lanServer?.ProbePeerLiveness(envelope.SenderId);
         if (!_dedup.TryMarkSeen(envelope.EventId)) return;
 
         try

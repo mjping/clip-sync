@@ -169,7 +169,9 @@ public sealed class ManagedWsClient : IAsyncDisposable
             SetState(WsClientState.Connecting, attempt == 0 ? string.Empty : _lastError);
 
             using var ws = new ClientWebSocket();
-            ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
+            ws.Options.KeepAliveInterval = _isLanDirect ? TimeSpan.FromSeconds(6) : TimeSpan.FromSeconds(25);
+            if (_isLanDirect)
+                ws.Options.KeepAliveTimeout = TimeSpan.FromSeconds(4);
             using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
             try

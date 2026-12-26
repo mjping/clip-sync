@@ -71,7 +71,8 @@ data class SyncStatusSnapshot(
     val groupId: String,
     val relayLevel: RelayStatusLevel = RelayStatusLevel.Disabled,
     val relayBadgeText: String = "未开启",
-    val relayDetailText: String = "未开启跨网中转（仅局域网直连）"
+    val relayDetailText: String = "未开启跨网中转（仅局域网直连）",
+    val relayPeers: List<PeerInfo> = emptyList()
 )
 
 class HybridSyncEngine(
@@ -141,11 +142,16 @@ class HybridSyncEngine(
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                 lanClients.values.forEach { it.triggerImmediateReconnect() }
-                emitStatus()
+            } else if (!isOnWifi()) {
+                lanClients.values.forEach { it.forceResetConnection() }
             }
+            emitStatus()
         }
 
         override fun onLost(network: Network) {
+            if (!isOnWifi()) {
+                lanClients.values.forEach { it.forceResetConnection() }
+            }
             triggerReconnectAndProbe()
         }
     }
@@ -846,6 +852,12 @@ class HybridSyncEngine(
         )
     }
 
+    private fun formatPeerNames(peers: List<PeerInfo>): String {
+        if (peers.isEmpty()) return ""
+        val names = peers.map { it.deviceName.ifBlank { it.deviceId } }
+        return if (names.size <= 2) names.joinToString("、") else "${names[0]}、${names[1]} 等 ${names.size} 台"
+    }
+
     private fun computeRelayStatus(
         relay: ManagedWsClient?,
         effectiveRelayUrl: String
@@ -854,12 +866,14 @@ class HybridSyncEngine(
             return Triple(RelayStatusLevel.Disabled, "未开启", "未开启跨网中转（仅局域网直连）")
         }
         val err = relay.lastError.trim()
-        val peerCount = relay.peers.size
+        val peers = relay.peers
+        val peerCount = peers.size
+        val names = formatPeerNames(peers)
         return when (relay.state) {
             WsClientState.Ready -> Triple(
                 RelayStatusLevel.Connected,
                 if (peerCount > 0) "已连接 · ${peerCount}台" else "已连接",
-                if (peerCount > 0) "已连上中转服务（同组在线 $peerCount 台设备）"
+                if (peerCount > 0) "已连上中转服务（在线：$names）"
                 else "已连上中转服务（当前无其他同组设备经中转在线）"
             )
             WsClientState.AuthFailed -> Triple(
@@ -895,12 +909,13 @@ class HybridSyncEngine(
 
         val readyLan = lanClients.values.filter { it.isReady }
         val relay = relayClient
+        val relayPeers = relay?.peers ?: emptyList()
         val (relayLevel, relayBadge, relayDetail) = computeRelayStatus(relay, config.effectiveRelayUrl)
 
         if (!config.syncEnabled) {
             _status.value = SyncStatusSnapshot(
                 StatusLevel.Paused, "同步已暂停", "点击恢复即可继续同步", derived.groupId,
-                relayLevel, relayBadge, relayDetail
+                relayLevel, relayBadge, relayDetail, relayPeers
             )
             return
         }
@@ -908,7 +923,7 @@ class HybridSyncEngine(
         if (relay?.state == WsClientState.AuthFailed) {
             _status.value = SyncStatusSnapshot(
                 StatusLevel.Error, "中转认证失败", relay.lastError, derived.groupId,
-                relayLevel, relayBadge, relayDetail
+                relayLevel, relayBadge, relayDetail, relayPeers
             )
             return
         }
@@ -928,22 +943,25 @@ class HybridSyncEngine(
                 derived.groupId,
                 relayLevel,
                 relayBadge,
-                relayDetail
+                relayDetail,
+                relayPeers
             )
             return
         }
 
         if (relay != null) {
             if (relay.isReady) {
-                val count = relay.peers.size
+                val count = relayPeers.size
+                val names = formatPeerNames(relayPeers)
                 _status.value = SyncStatusSnapshot(
                     StatusLevel.RelayOnline,
                     "中转在线 (${count}台)",
-                    if (count > 0) "已通过中转站连接同组 $count 台设备" else "已连接中转站，等待电脑端上线",
+                    if (count > 0) "已通过中转连接：$names" else "已连接中转站，等待电脑端上线",
                     derived.groupId,
                     relayLevel,
                     relayBadge,
-                    relayDetail
+                    relayDetail,
+                    relayPeers
                 )
             } else {
                 _status.value = SyncStatusSnapshot(
@@ -953,7 +971,8 @@ class HybridSyncEngine(
                     derived.groupId,
                     relayLevel,
                     relayBadge,
-                    relayDetail
+                    relayDetail,
+                    relayPeers
                 )
             }
             return

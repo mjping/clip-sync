@@ -1124,6 +1124,146 @@
                             </StackPanel>
                         </Border>
 
+                        <!-- Relay Online Devices Card (shown when relay is enabled) -->
+                        <Border x:Name="RelayPeersCard"
+                                Visibility="Collapsed"
+                                Background="{StaticResource SurfaceBrush}"
+                                BorderBrush="{StaticResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="14"
+                                Padding="18,16"
+                                Margin="0,0,0,14"
+                                Effect="{StaticResource CardShadow}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="中转在线设备"
+                                                       FontSize="15"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                                            <Border Background="#DBEAFE" CornerRadius="8" Padding="7,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                <TextBlock x:Name="RelayPeersCountText" Text="0 台" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8"/>
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock x:Name="RelayPeersSubtitleText"
+                                                   Text="当前同组已接入跨网中转站的在线设备"
+                                                   FontSize="11.5"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   Margin="0,3,0,0"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+
+                                    <Border x:Name="RelayPeersStatusPill"
+                                            Grid.Column="1"
+                                            Background="#E6F8F3"
+                                            CornerRadius="8"
+                                            Padding="9,4"
+                                            VerticalAlignment="Center">
+                                        <TextBlock x:Name="RelayPeersStatusText"
+                                                   Text="已连接"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="#047857"/>
+                                    </Border>
+                                </Grid>
+
+                                <Border x:Name="EmptyRelayPeersState"
+                                        Background="#F8FAFC"
+                                        BorderBrush="#E8EDF5"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="16,13">
+                                    <TextBlock x:Name="EmptyRelayPeersText"
+                                               Text="当前中转站已连接，暂未检测到其他同组设备上线。"
+                                               FontSize="12"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               TextWrapping="Wrap"
+                                               TextAlignment="Center"/>
+                                </Border>
+
+                                <ItemsControl x:Name="RelayPeersList" Visibility="Collapsed">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border x:Name="RelayPeerCard"
+                                                    Background="#FFFFFF"
+                                                    BorderBrush="#BFDBFE"
+                                                    BorderThickness="1"
+                                                    CornerRadius="11"
+                                                    Padding="12,10"
+                                                    Margin="0,0,0,8">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+
+                                                    <Border x:Name="RelayPlatformBadge"
+                                                            Grid.Column="0"
+                                                            Width="36"
+                                                            Height="36"
+                                                            CornerRadius="10"
+                                                            Background="#EBF5FF"
+                                                            Margin="0,0,11,0"
+                                                            VerticalAlignment="Center">
+                                                        <TextBlock x:Name="RelayPlatformGlyph"
+                                                                   Text="{Binding PlatformGlyph}"
+                                                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                                   FontSize="15"
+                                                                   Foreground="#2563EB"
+                                                                   HorizontalAlignment="Center"
+                                                                   VerticalAlignment="Center"/>
+                                                    </Border>
+
+                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                        <TextBlock Text="{Binding DeviceName}"
+                                                                   FontSize="13.5"
+                                                                   FontWeight="SemiBold"
+                                                                   Foreground="#111827"
+                                                                   TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Text="{Binding SubtitleText}"
+                                                                   FontSize="11.5"
+                                                                   Foreground="#64748B"
+                                                                   Margin="0,3,0,0"
+                                                                   TextTrimming="CharacterEllipsis"/>
+                                                    </StackPanel>
+
+                                                    <Border x:Name="RelayPeerChannelPill"
+                                                            Grid.Column="2"
+                                                            Background="#DBEAFE"
+                                                            CornerRadius="6"
+                                                            Padding="8,3"
+                                                            VerticalAlignment="Center">
+                                                        <TextBlock x:Name="RelayPeerChannelText"
+                                                                   Text="{Binding ChannelBadgeText}"
+                                                                   FontSize="10.5"
+                                                                   FontWeight="SemiBold"
+                                                                   Foreground="#1D4ED8"/>
+                                                    </Border>
+                                                </Grid>
+                                            </Border>
+
+                                            <DataTemplate.Triggers>
+                                                <DataTrigger Binding="{Binding AlsoOnLan}" Value="True">
+                                                    <Setter TargetName="RelayPeerCard" Property="BorderBrush" Value="#A7F3D0"/>
+                                                    <Setter TargetName="RelayPlatformBadge" Property="Background" Value="#E6F8F3"/>
+                                                    <Setter TargetName="RelayPlatformGlyph" Property="Foreground" Value="#00B386"/>
+                                                    <Setter TargetName="RelayPeerChannelPill" Property="Background" Value="#E6F8F3"/>
+                                                    <Setter TargetName="RelayPeerChannelText" Property="Foreground" Value="#047857"/>
+                                                </DataTrigger>
+                                            </DataTemplate.Triggers>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
                         <!-- QR Hero Card -->
                         <Border Background="{StaticResource SurfaceBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}"

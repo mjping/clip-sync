@@ -28,6 +28,10 @@ public sealed class LanPeerConnection
     public WebSocketConnection Connection { get; }
     public ChunkReassembler Reassembler { get; } = new();
 
+    private long _probeSeq;
+    private int _probing;
+    private readonly ConcurrentDictionary<long, TaskCompletionSource<bool>> _pendingPongs = new();
+
     public LanPeerConnection(string deviceId, string deviceName, string platform, string remoteIp, WebSocketConnection connection)
     {
         DeviceId = deviceId;
@@ -38,6 +42,34 @@ public sealed class LanPeerConnection
     }
 
     public PeerInfo ToPeerInfo() => new(DeviceId, DeviceName, Platform);
+
+    internal bool TryBeginProbe() => Interlocked.CompareExchange(ref _probing, 1, 0) == 0;
+    internal void EndProbe() => Volatile.Write(ref _probing, 0);
+    internal long NextProbeSeq() => Interlocked.Increment(ref _probeSeq);
+
+    internal TaskCompletionSource<bool> RegisterPongWaiter(long seq)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingPongs[seq] = tcs;
+        return tcs;
+    }
+
+    internal void RemovePongWaiter(long seq) => _pendingPongs.TryRemove(seq, out _);
+
+    internal void CompletePong(long seq)
+    {
+        if (_pendingPongs.TryRemove(seq, out var tcs))
+            tcs.TrySetResult(true);
+    }
+
+    internal void CancelPendingPongs()
+    {
+        foreach (var kv in _pendingPongs)
+        {
+            if (_pendingPongs.TryRemove(kv.Key, out var tcs))
+                tcs.TrySetCanceled();
+        }
+    }
 }
 
 /// <summary>
@@ -95,10 +127,51 @@ public sealed class LanWsServer : IAsyncDisposable
     {
         if (_peers.TryRemove(deviceId, out var peer))
         {
+            peer.CancelPendingPongs();
             await peer.Connection.TryCloseAsync(WebSocketCloseStatus.NormalClosure, "disconnected_by_user").ConfigureAwait(false);
             PeersChanged?.Invoke();
             PeerDisconnected?.Invoke(deviceId);
         }
+    }
+
+    /// <summary>
+    /// Actively pings a LAN peer with a short timeout to quickly clear half-open TCP sockets
+    /// (for example when a phone switches off Wi-Fi and reconnects via Relay).
+    /// </summary>
+    public void ProbePeerLiveness(string deviceId, int timeoutMs = 1_500)
+    {
+        if (!_peers.TryGetValue(deviceId, out var peer) || !peer.Connection.IsOpen)
+            return;
+        if (!peer.TryBeginProbe())
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            var seq = peer.NextProbeSeq();
+            var waiter = peer.RegisterPongWaiter(seq);
+            try
+            {
+                using var sendCts = new CancellationTokenSource(timeoutMs);
+                await peer.Connection.SendControlAsync(
+                    PingMessage.Create(seq, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                    sendCts.Token).ConfigureAwait(false);
+
+                await waiter.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs)).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (_peers.TryGetValue(deviceId, out var current) && ReferenceEquals(current, peer))
+                {
+                    AppLogger.Info("LanServer", $"LAN peer {deviceId} failed active liveness probe ({timeoutMs}ms); closing stale socket.");
+                    await peer.Connection.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                peer.RemovePongWaiter(seq);
+                peer.EndProbe();
+            }
+        });
     }
 
     public void Start()
@@ -165,7 +238,8 @@ public sealed class LanWsServer : IAsyncDisposable
                 using var ws = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions
                 {
                     IsServer = true,
-                    KeepAliveInterval = TimeSpan.FromSeconds(25)
+                    KeepAliveInterval = TimeSpan.FromSeconds(6),
+                    KeepAliveTimeout = TimeSpan.FromSeconds(4)
                 });
                 await using var conn = new WebSocketConnection(ws);
 
@@ -230,7 +304,7 @@ public sealed class LanWsServer : IAsyncDisposable
 
                 while (conn.IsOpen && !ct.IsCancellationRequested)
                 {
-                    var incoming = await conn.ReceiveMessageAsync(ProtocolConstants.ReadIdleTimeoutMs, ct).ConfigureAwait(false);
+                    var incoming = await conn.ReceiveMessageAsync(25_000, ct).ConfigureAwait(false);
                     if (incoming is null) break;
 
                     if (incoming.Value.MessageType == WebSocketMessageType.Text)
@@ -242,6 +316,12 @@ public sealed class LanWsServer : IAsyncDisposable
                             {
                                 var ping = ControlMessageParser.Deserialize<PingMessage>(json);
                                 await conn.SendControlAsync(PongMessage.Create(ping.Seq, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), ct).ConfigureAwait(false);
+                                break;
+                            }
+                            case "pong":
+                            {
+                                var pong = ControlMessageParser.Deserialize<PongMessage>(json);
+                                peer.CompletePong(pong.Seq);
                                 break;
                             }
                             case "ack":
@@ -326,6 +406,7 @@ public sealed class LanWsServer : IAsyncDisposable
         }
         finally
         {
+            peer?.CancelPendingPongs();
             if (peer is not null && _peers.TryGetValue(peer.DeviceId, out var current) && ReferenceEquals(current, peer))
             {
                 _peers.TryRemove(peer.DeviceId, out _);
