@@ -485,6 +485,7 @@ class MainActivity : AppCompatActivity() {
                 binding.btnShizukuAuth.text = actionText
                 binding.btnPairingShizuku.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
                 binding.btnPairingShizuku.text = actionText
+                binding.btnPushNow.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
 
                 val bannerBg = if (sh.monitorActive) 0xFFE6F8F3.toInt() else 0xFFFFFFFF.toInt()
                 val accentTint = if (sh.monitorActive) 0xFF047857.toInt() else 0xFF4B5563.toInt()
@@ -521,6 +522,12 @@ class MainActivity : AppCompatActivity() {
             }.collect { (totalCount, filtered, isFiltering) ->
                 historyAdapter.submitList(filtered)
                 val hasItems = filtered.isNotEmpty()
+                binding.historyActionRow.visibility = if (totalCount > 0) View.VISIBLE else View.GONE
+                binding.tvHistorySummary.text = if (isFiltering) {
+                    "匹配 ${filtered.size} / 共 $totalCount 条"
+                } else {
+                    "点击卡片可重新复制 · 共 $totalCount 条"
+                }
                 binding.rvHistory.visibility = if (hasItems) View.VISIBLE else View.GONE
                 binding.emptyStateCard.visibility = if (hasItems) View.GONE else View.VISIBLE
                 if (!hasItems && isFiltering && totalCount > 0) {
