@@ -372,10 +372,10 @@ class HistoryDatabaseHelper(
             val db = writableDatabase
             var curPinned: Boolean? = null
             db.rawQuery(
-                "SELECT is_pinned, kind FROM clipboard_history WHERE event_id = ? LIMIT 1",
+                "SELECT is_pinned FROM clipboard_history WHERE event_id = ? LIMIT 1",
                 arrayOf(eventId)
             ).use { c ->
-                if (c.moveToFirst() && c.getString(1) == "text") {
+                if (c.moveToFirst()) {
                     curPinned = c.getInt(0) != 0
                 }
             }

@@ -1326,7 +1326,10 @@
                                             BorderThickness="1"
                                             CornerRadius="11"
                                             Padding="12,10">
-                                        <CheckBox x:Name="AutoStartCheck" Style="{StaticResource ToggleSwitch}">
+                                        <CheckBox x:Name="AutoStartCheck"
+                                                  Style="{StaticResource ToggleSwitch}"
+                                                  Checked="OnAutoStartSettingChanged"
+                                                  Unchecked="OnAutoStartSettingChanged">
                                             <StackPanel>
                                                 <TextBlock Text="随 Windows 开机自启" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
                                                 <TextBlock Text="启动后自动最小化到系统托盘静默运行" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0"/>

@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="ClipSync Quick Clipboard"
         Width="448"
-        MaxHeight="540"
+        MaxHeight="568"
         SizeToContent="Height"
         WindowStyle="None"
         ResizeMode="NoResize"
@@ -17,6 +17,9 @@
         TextOptions.TextFormattingMode="Display"
         FontFamily="Microsoft YaHei UI, Segoe UI"
         Deactivated="OnWindowDeactivated"
+        IsVisibleChanged="OnWindowIsVisibleChanged"
+        SizeChanged="OnWindowSizeChanged"
+        LocationChanged="OnWindowLocationChanged"
         PreviewKeyDown="OnWindowPreviewKeyDown"
         Closing="OnWindowClosing">
 
@@ -41,6 +44,37 @@
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Bg" Property="Background" Value="#E2E8F0"/>
                                 <Setter Property="Foreground" Value="#0F172A"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="QuickFilterPillButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="#64748B"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="Normal"/>
+            <Setter Property="Padding" Value="10,3"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="PillBg"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="PillBg" Property="Opacity" Value="0.88"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -75,7 +109,8 @@
     </Window.Resources>
 
     <!-- Soft drop shadow margin -->
-    <Border Margin="14,10,14,16"
+    <Border x:Name="RootCard"
+            Margin="14,10,14,16"
             Background="#FFFFFF"
             BorderBrush="#DCE4EE"
             BorderThickness="1"
@@ -86,6 +121,7 @@
 
         <Grid>
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
@@ -114,7 +150,7 @@
 
                     <Grid Grid.Column="1" VerticalAlignment="Center">
                         <TextBlock x:Name="SearchPlaceholder"
-                                   Text="输入关键词搜索，↑↓ 选择，Enter 粘贴..."
+                                   Text="搜索剪贴板内容，↑↓ 选择，Enter 粘贴..."
                                    FontSize="13"
                                    Foreground="#94A3B8"
                                    VerticalAlignment="Center"
@@ -157,8 +193,43 @@
                 </Grid>
             </Border>
 
+            <!-- Category Filter Strip (Left / Right Arrow Switchable) -->
+            <Border Grid.Row="1"
+                    Background="#F8FAFC"
+                    BorderBrush="#EDF1F7"
+                    BorderThickness="0,0,0,1"
+                    Padding="12,5.5">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="FilterAllBtn"
+                                Content="全部"
+                                Style="{StaticResource QuickFilterPillButton}"
+                                Margin="0,0,4,0"
+                                Click="OnFilterAllClick"/>
+                        <Button x:Name="FilterTextBtn"
+                                Content="文本"
+                                Style="{StaticResource QuickFilterPillButton}"
+                                Margin="0,0,4,0"
+                                Click="OnFilterTextClick"/>
+                        <Button x:Name="FilterImageBtn"
+                                Content="图片"
+                                Style="{StaticResource QuickFilterPillButton}"
+                                Click="OnFilterImageClick"/>
+                    </StackPanel>
+                    <TextBlock Grid.Column="1"
+                               Text="← → 切换分类"
+                               FontSize="10"
+                               Foreground="#94A3B8"
+                               VerticalAlignment="Center"/>
+                </Grid>
+            </Border>
+
             <!-- Filtered Clipboard Items -->
-            <Grid Grid.Row="1" MaxHeight="396">
+            <Grid Grid.Row="2" MaxHeight="384">
                 <Border x:Name="EmptyStatePanel"
                         Padding="24,30"
                         Visibility="Collapsed">
@@ -181,11 +252,12 @@
                          BorderThickness="0"
                          Background="Transparent"
                          Padding="8,7,8,7"
-                         MaxHeight="396"
+                         MaxHeight="384"
                          Focusable="False"
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                          ScrollViewer.VerticalScrollBarVisibility="Auto"
                          ScrollViewer.CanContentScroll="True"
+                         ScrollViewer.ScrollChanged="OnQuickListScrollChanged"
                          VirtualizingPanel.IsVirtualizing="True"
                          VirtualizingPanel.ScrollUnit="Pixel"
                          PreviewMouseLeftButtonUp="OnQuickListItemClick">
@@ -398,7 +470,7 @@
             </Grid>
 
             <!-- Compact Footer Hints -->
-            <Border Grid.Row="2"
+            <Border Grid.Row="3"
                     Background="#F8FAFC"
                     BorderBrush="#EDF1F7"
                     BorderThickness="0,1,0,0"
@@ -410,9 +482,11 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0"
-                               Text="↑↓ 选择 · Enter 粘贴 · Ctrl+P 置顶 · Esc 关闭"
-                               FontSize="10.5"
+                               Text="↑↓ 选择 · ←→ 分类 · Home 回顶 · Enter 粘贴 · Ctrl+P 置顶 · Esc 关闭"
+                               FontSize="10"
                                Foreground="#94A3B8"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,0,8,0"
                                VerticalAlignment="Center"/>
                     <TextBlock x:Name="CountHintText"
                                Grid.Column="1"

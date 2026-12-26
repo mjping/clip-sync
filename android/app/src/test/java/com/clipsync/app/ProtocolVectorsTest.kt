@@ -516,7 +516,7 @@ class ProtocolVectorsTest {
             assertEquals("<b>Hello</b> <i>富文本</i>", decRich.html)
             assertEquals("{\\rtf1\\ansi Hello}", decRich.rtf)
 
-            // Pinning keeps text at top and survives expiration + clear
+            // Pinning keeps text and image at top and survives expiration + clear
             val pinStore = HistoryStore(
                 imageDir = imageDir,
                 historyFile = File(tempDir, "pin_history.json"),
@@ -526,17 +526,32 @@ class ProtocolVectorsTest {
             pinStore.add(makeItem("p1", ts = nowMs - 40L * 3_600_000L).copy(isPinned = true, pinnedAtMillis = nowMs - 10_000L))
             pinStore.add(makeItem("u1", ts = nowMs - 1_000L))
             pinStore.add(makeItem("u2", ts = nowMs))
+            val imgFile = pinStore.saveImageFile("img-p1", ProtocolConstants.MIME_IMAGE_PNG, byteArrayOf(1, 2, 3, 4))
+            pinStore.add(
+                makeItem("img-p1", ts = nowMs - 500L).copy(
+                    kind = ProtocolConstants.KIND_IMAGE,
+                    mime = ProtocolConstants.MIME_IMAGE_PNG,
+                    previewText = "[图片 4 B]",
+                    fullText = null,
+                    imageFilePath = imgFile.absolutePath,
+                    byteSize = 4
+                )
+            )
             assertEquals("p1", pinStore.items.value.first().eventId)
 
             assertTrue(pinStore.togglePin("u1"))
-            assertEquals("u1", pinStore.items.value[0].eventId)
-            assertEquals("p1", pinStore.items.value[1].eventId)
-            assertEquals("u2", pinStore.items.value[2].eventId)
+            nowMs += 100L
+            assertTrue(pinStore.togglePin("img-p1"))
+            assertEquals("img-p1", pinStore.items.value[0].eventId)
+            assertEquals("u1", pinStore.items.value[1].eventId)
+            assertEquals("p1", pinStore.items.value[2].eventId)
+            assertEquals("u2", pinStore.items.value[3].eventId)
 
-            // Clear removes unpinned u2, keeps pinned u1 and p1
+            // Clear removes unpinned u2, keeps pinned img-p1, u1, p1 and keeps pinned image file on disk
             val kept = pinStore.clear()
-            assertEquals(2, kept)
-            assertEquals(listOf("u1", "p1"), pinStore.items.value.map { it.eventId })
+            assertEquals(3, kept)
+            assertEquals(listOf("img-p1", "u1", "p1"), pinStore.items.value.map { it.eventId })
+            assertTrue(imgFile.exists())
 
             // Verify SQLite FTS5 trigram query planner vs short-token fallback (content-only search)
             val trigramPlan = HistoryQueryPlanner.buildQuery("订单9527 ClipSync", "text", 100, 0, HistoryFtsMode.TRIGRAM)

@@ -151,7 +151,7 @@ data class SyncHistoryItem(
 ) {
     val hasHtml: Boolean get() = hasHtmlFlag || !htmlContent.isNullOrBlank()
     val hasRtf: Boolean get() = hasRtfFlag || !rtfContent.isNullOrBlank()
-    val canPin: Boolean get() = kind == ProtocolConstants.KIND_TEXT
+    val canPin: Boolean get() = true
 }
 
 class HistoryStore internal constructor(

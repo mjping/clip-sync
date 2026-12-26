@@ -224,6 +224,7 @@ public sealed class GlobalShortcutHost : IDisposable
         if (msg == WmHotkey && wParam.ToInt32() == HotkeyIdQuickPopup)
         {
             handled = true;
+            _ = AllowSetForegroundWindow((uint)Environment.ProcessId);
             _dispatcher.BeginInvoke(DispatcherPriority.Send, () => Triggered?.Invoke());
         }
         return IntPtr.Zero;
@@ -405,24 +406,33 @@ public sealed class GlobalShortcutHost : IDisposable
     {
         if (popupHwnd == IntPtr.Zero) return;
 
+        var currentFg = GetForegroundWindow();
+        var fgThread = currentFg != IntPtr.Zero
+            ? GetWindowThreadProcessId(currentFg, out _)
+            : 0u;
         var prevThread = previousForegroundHwnd != IntPtr.Zero
             ? GetWindowThreadProcessId(previousForegroundHwnd, out _)
             : 0u;
         var curThread = GetCurrentThreadId();
-        var attached = false;
+        var attachedFg = false;
+        var attachedPrev = false;
 
         try
         {
-            if (prevThread != 0 && prevThread != curThread)
-                attached = AttachThreadInput(prevThread, curThread, true);
+            if (fgThread != 0 && fgThread != curThread)
+                attachedFg = AttachThreadInput(fgThread, curThread, true);
+            if (prevThread != 0 && prevThread != curThread && prevThread != fgThread)
+                attachedPrev = AttachThreadInput(prevThread, curThread, true);
 
             _ = BringWindowToTop(popupHwnd);
             _ = SetForegroundWindow(popupHwnd);
         }
         finally
         {
-            if (attached)
+            if (attachedPrev)
                 _ = AttachThreadInput(prevThread, curThread, false);
+            if (attachedFg)
+                _ = AttachThreadInput(fgThread, curThread, false);
         }
     }
 
@@ -553,6 +563,9 @@ public sealed class GlobalShortcutHost : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint dwProcessId);
 
     [DllImport("user32.dll")]
     private static extern bool BringWindowToTop(IntPtr hWnd);

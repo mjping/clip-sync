@@ -1,14 +1,17 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using ClipSync.Protocol.Wire;
 using ClipSync.Windows.Storage;
 using ClipSync.Windows.SystemIntegration;
 using Forms = System.Windows.Forms;
+using MediaColor = System.Windows.Media.Color;
 
 namespace ClipSync.Windows.UI;
 
@@ -20,11 +23,39 @@ public partial class QuickClipboardWindow : Window
     private const double ShadowMarginRight = 14;
     private const double ShadowMarginBottom = 16;
 
+    private const int WhMouseLl = 14;
+    private const int WmLButtonDown = 0x0201;
+    private const int WmRButtonDown = 0x0204;
+    private const int WmMButtonDown = 0x0207;
+    private const int WmXButtonDown = 0x020B;
+
+    private static readonly string[] FilterOrder = ["all", ProtocolConstants.KindText, ProtocolConstants.KindImage];
+
+    private static readonly SolidColorBrush ActivePillBg = CreateFrozenBrush(230, 248, 243);     // #E6F8F3
+    private static readonly SolidColorBrush ActivePillBorder = CreateFrozenBrush(167, 232, 212); // #A7E8D4
+    private static readonly SolidColorBrush ActivePillFg = CreateFrozenBrush(4, 120, 87);        // #047857
+    private static readonly SolidColorBrush InactivePillBg = System.Windows.Media.Brushes.Transparent;
+    private static readonly SolidColorBrush InactivePillBorder = System.Windows.Media.Brushes.Transparent;
+    private static readonly SolidColorBrush InactivePillFg = CreateFrozenBrush(100, 116, 139);   // #64748B
+
     private readonly HistoryDatabase _historyDb;
     private readonly ObservableCollection<SyncHistoryItem> _results = [];
     private readonly DispatcherTimer _searchDebounceTimer;
     private CancellationTokenSource? _queryCts;
     private IntPtr _previousForegroundHwnd;
+    private IntPtr _popupHwnd;
+    private IntPtr _mouseHook;
+    private LowLevelMouseProc? _mouseHookProc;
+    private volatile bool _hasCardRect;
+    private int _cardLeft;
+    private int _cardTop;
+    private int _cardRight;
+    private int _cardBottom;
+    private string _kindFilter = "all";
+    private string _currentQuery = string.Empty;
+    private bool _hasMore;
+    private int _totalCount;
+    private bool _isLoadingMore;
     private bool _isClosingForExit;
     private bool _suppressDeactivate;
     private bool _handlingPinClick;
@@ -37,20 +68,29 @@ public partial class QuickClipboardWindow : Window
         InitializeComponent();
         _historyDb = historyDb;
         QuickList.ItemsSource = _results;
+        ApplyFilterPillVisuals();
 
         _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
         _searchDebounceTimer.Tick += (_, _) =>
         {
             _searchDebounceTimer.Stop();
-            _ = QueryResultsAsync(SearchBox.Text.Trim(), preserveEventId: null);
+            _currentQuery = SearchBox.Text.Trim();
+            _ = QueryResultsAsync(_currentQuery, _kindFilter, preserveEventId: null);
         };
+    }
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(MediaColor.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
     }
 
     public void ToggleOrShow(string shortcutLabel)
     {
         if (IsVisible)
         {
-            HideAndRestoreFocus(restoreFocus: true);
+            HidePopupInternal(restoreFocus: true);
             return;
         }
 
@@ -64,65 +104,140 @@ public partial class QuickClipboardWindow : Window
         _suppressDeactivate = true;
         try
         {
+            _queryCts?.Cancel();
             _searchDebounceTimer.Stop();
+            _isLoadingMore = false;
+            _kindFilter = "all";
+            _currentQuery = string.Empty;
+            ApplyFilterPillVisuals();
+
             SearchBox.Text = string.Empty;
             SearchPlaceholder.Visibility = Visibility.Visible;
             ClearSearchBtn.Visibility = Visibility.Collapsed;
 
-            // Load initial top items immediately so popup opens with instant content & accurate height
-            var initial = _historyDb.QueryPage(null, "all", PopupPageLimit, 0);
+            // Load initial top page synchronously so popup opens with instant content & accurate height
+            var initial = _historyDb.QueryPage(null, _kindFilter, PopupPageLimit, 0);
             ApplyQueryResult(initial, preserveEventId: null);
 
-            PositionNearCaretOrCursor();
+            ShowAtCaretOrCursor();
 
-            Opacity = 1;
-            Show();
-            UpdateLayout();
-
-            var popupHwnd = new WindowInteropHelper(this).Handle;
-            GlobalShortcutHost.ForceFocusPopup(popupHwnd, _previousForegroundHwnd);
+            _popupHwnd = new WindowInteropHelper(this).Handle;
+            GlobalShortcutHost.ForceFocusPopup(_popupHwnd, _previousForegroundHwnd);
             Activate();
             SearchBox.Focus();
             Keyboard.Focus(SearchBox);
+
+            ScrollQuickListToTop();
+            UpdatePopupHitRect();
+            StartOutsideClickWatch();
         }
         finally
         {
-            Dispatcher.BeginInvoke(() => _suppressDeactivate = false);
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+            {
+                _suppressDeactivate = false;
+                if (IsVisible)
+                    UpdatePopupHitRect();
+            });
         }
     }
 
     public void ForceCloseForShutdown()
     {
+        StopOutsideClickWatch();
         _queryCts?.Cancel();
         _searchDebounceTimer.Stop();
         _isClosingForExit = true;
         Close();
     }
 
-    private async Task QueryResultsAsync(string query, string? preserveEventId)
+    private async Task QueryResultsAsync(string query, string kindFilter, string? preserveEventId, int limit = PopupPageLimit)
     {
         _queryCts?.Cancel();
         _queryCts?.Dispose();
         var cts = new CancellationTokenSource();
         _queryCts = cts;
         var ct = cts.Token;
+        _isLoadingMore = false;
 
         try
         {
             var page = await Task.Run(
-                () => _historyDb.QueryPage(query, "all", PopupPageLimit, 0, ct),
+                () => _historyDb.QueryPage(query, kindFilter, limit, 0, ct),
                 ct).ConfigureAwait(true);
 
-            if (ct.IsCancellationRequested) return;
+            if (ct.IsCancellationRequested ||
+                !string.Equals(query, _currentQuery, StringComparison.Ordinal) ||
+                !string.Equals(kindFilter, _kindFilter, StringComparison.Ordinal))
+                return;
+
             ApplyQueryResult(page, preserveEventId);
         }
         catch (OperationCanceledException)
         {
-            // Cancelled by next keystroke.
+            // Cancelled by next keystroke or filter change.
         }
         catch (Exception ex)
         {
             AppLogger.Warn("QuickPopup", $"Failed querying SQLite: {ex.Message}", ex);
+        }
+    }
+
+    private async Task LoadMoreResultsAsync(bool selectNextAfterLoad = false)
+    {
+        if (_isLoadingMore || !_hasMore || !IsVisible) return;
+
+        var cts = _queryCts;
+        var ct = cts?.Token ?? CancellationToken.None;
+        var query = _currentQuery;
+        var kind = _kindFilter;
+        var offset = _results.Count;
+
+        _isLoadingMore = true;
+        try
+        {
+            var page = await Task.Run(
+                () => _historyDb.QueryPage(query, kind, PopupPageLimit, offset, ct),
+                ct).ConfigureAwait(true);
+
+            if (ct.IsCancellationRequested ||
+                !IsVisible ||
+                !string.Equals(query, _currentQuery, StringComparison.Ordinal) ||
+                !string.Equals(kind, _kindFilter, StringComparison.Ordinal))
+                return;
+
+            var existingIds = _results.Select(i => i.EventId).ToHashSet(StringComparer.Ordinal);
+            var addedCount = 0;
+            foreach (var row in page.Items)
+            {
+                if (existingIds.Add(row.EventId))
+                {
+                    _results.Add(SyncHistoryItem.FromRow(row));
+                    addedCount++;
+                }
+            }
+
+            _hasMore = page.HasMore && addedCount > 0;
+            _totalCount = page.TotalCount;
+            UpdateCountHint();
+
+            if (selectNextAfterLoad && addedCount > 0 && offset < _results.Count)
+            {
+                QuickList.SelectedIndex = offset;
+                QuickList.ScrollIntoView(_results[offset]);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled by newer query or popup close.
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("QuickPopup", $"Failed loading next popup page: {ex.Message}", ex);
+        }
+        finally
+        {
+            _isLoadingMore = false;
         }
     }
 
@@ -138,26 +253,56 @@ public partial class QuickClipboardWindow : Window
                 preserved = item;
         }
 
+        _hasMore = page.HasMore;
+        _totalCount = page.TotalCount;
+        UpdateCountHint();
+
         var count = _results.Count;
-        CountHintText.Text = page.HasMore ? $"{count}+ / 共 {page.TotalCount} 条" : $"{count} 条";
         QuickList.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyStatePanel.Visibility = count > 0 ? Visibility.Collapsed : Visibility.Visible;
-        EmptyStateText.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
-            ? "暂无可粘贴的剪贴板记录"
-            : "未找到匹配的剪贴板内容";
+        EmptyStateText.Text = !string.IsNullOrWhiteSpace(_currentQuery)
+            ? "未找到匹配的剪贴板内容"
+            : _kindFilter switch
+            {
+                ProtocolConstants.KindImage => "暂无图片剪贴板记录",
+                ProtocolConstants.KindText => "暂无文本剪贴板记录",
+                _ => "暂无可粘贴的剪贴板记录"
+            };
 
         if (count == 0)
         {
             QuickList.SelectedIndex = -1;
-            return;
+        }
+        else
+        {
+            var target = preserved ?? _results[0];
+            QuickList.SelectedItem = target;
+            if (preserved is null)
+                ScrollQuickListToTop();
+            QuickList.ScrollIntoView(target);
         }
 
-        var target = preserved ?? _results[0];
-        QuickList.SelectedItem = target;
-        QuickList.ScrollIntoView(target);
+        if (IsVisible)
+            Dispatcher.BeginInvoke(DispatcherPriority.Render, UpdatePopupHitRect);
     }
 
-    private void PositionNearCaretOrCursor()
+    private void UpdateCountHint()
+    {
+        var loaded = _results.Count;
+        var unfiltered = string.IsNullOrWhiteSpace(_currentQuery) && _kindFilter == "all";
+        if (_hasMore)
+        {
+            CountHintText.Text = unfiltered
+                ? $"{loaded} / {_totalCount} 条"
+                : $"{loaded}+ 条";
+        }
+        else
+        {
+            CountHintText.Text = $"{loaded} 条";
+        }
+    }
+
+    private void ShowAtCaretOrCursor()
     {
         int anchorScreenX;
         int anchorScreenY;
@@ -176,6 +321,7 @@ public partial class QuickClipboardWindow : Window
 
         if (!IsLoaded)
         {
+            // Realize HWND once off-screen to get exact DPI and rendered height without flicker
             Opacity = 0;
             Left = -10_000;
             Top = -10_000;
@@ -184,9 +330,8 @@ public partial class QuickClipboardWindow : Window
         }
         else
         {
-            Opacity = 0;
-            Show();
-            UpdateLayout();
+            // Measure while still hidden so we only call Show() ONCE on 2nd+ open
+            Measure(new System.Windows.Size(Width, MaxHeight));
         }
 
         var dpi = VisualTreeHelper.GetDpi(this);
@@ -201,8 +346,45 @@ public partial class QuickClipboardWindow : Window
         var workBottom = work.Bottom / scaleY;
 
         var winW = ActualWidth > 0 ? ActualWidth : Width;
-        var winH = ActualHeight > 0 ? ActualHeight : 360;
+        var measuredH = DesiredSize.Height > 0 ? Math.Min(DesiredSize.Height, MaxHeight) : 0;
+        var winH = IsLoaded && IsVisible && ActualHeight > 0
+            ? ActualHeight
+            : (measuredH > 0 ? measuredH : (ActualHeight > 0 ? ActualHeight : 380));
 
+        var (targetLeft, targetTop) = ComputePopupPosition(
+            anchorX, anchorY, hasCaret, winW, winH, workLeft, workTop, workRight, workBottom);
+
+        Left = targetLeft;
+        Top = targetTop;
+        Opacity = 1;
+
+        if (!IsVisible)
+            Show();
+        UpdateLayout();
+
+        // Re-clamp once with final laid-out height if SizeToContent expanded beyond initial estimate
+        var finalW = ActualWidth > 0 ? ActualWidth : winW;
+        var finalH = ActualHeight > 0 ? ActualHeight : winH;
+        if (Math.Abs(finalH - winH) > 4)
+        {
+            var (adjLeft, adjTop) = ComputePopupPosition(
+                anchorX, anchorY, hasCaret, finalW, finalH, workLeft, workTop, workRight, workBottom);
+            Left = adjLeft;
+            Top = adjTop;
+        }
+    }
+
+    private static (double Left, double Top) ComputePopupPosition(
+        double anchorX,
+        double anchorY,
+        bool hasCaret,
+        double winW,
+        double winH,
+        double workLeft,
+        double workTop,
+        double workRight,
+        double workBottom)
+    {
         var targetLeft = anchorX - ShadowMarginLeft + (hasCaret ? 4 : -winW / 2.0 + ShadowMarginLeft);
         var targetTop = anchorY - ShadowMarginTop + (hasCaret ? 10 : 14);
 
@@ -219,8 +401,7 @@ public partial class QuickClipboardWindow : Window
         if (targetTop + ShadowMarginTop < workTop + 8)
             targetTop = workTop + 8 - ShadowMarginTop;
 
-        Left = targetLeft;
-        Top = targetTop;
+        return (targetLeft, targetTop);
     }
 
     private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
@@ -240,12 +421,88 @@ public partial class QuickClipboardWindow : Window
         SearchBox.Focus();
     }
 
+    private void OnFilterAllClick(object sender, RoutedEventArgs e) => SetKindFilter("all");
+    private void OnFilterTextClick(object sender, RoutedEventArgs e) => SetKindFilter(ProtocolConstants.KindText);
+    private void OnFilterImageClick(object sender, RoutedEventArgs e) => SetKindFilter(ProtocolConstants.KindImage);
+
+    private void CycleKindFilter(int delta)
+    {
+        var currentIdx = Array.IndexOf(FilterOrder, _kindFilter);
+        if (currentIdx < 0) currentIdx = 0;
+        var nextIdx = (currentIdx + delta + FilterOrder.Length) % FilterOrder.Length;
+        SetKindFilter(FilterOrder[nextIdx]);
+    }
+
+    private void SetKindFilter(string kind)
+    {
+        if (string.Equals(_kindFilter, kind, StringComparison.Ordinal))
+        {
+            SearchBox.Focus();
+            return;
+        }
+
+        _kindFilter = kind;
+        ApplyFilterPillVisuals();
+        _searchDebounceTimer.Stop();
+        _currentQuery = SearchBox.Text.Trim();
+        _ = QueryResultsAsync(_currentQuery, _kindFilter, preserveEventId: null);
+        SearchBox.Focus();
+    }
+
+    private void ApplyFilterPillVisuals()
+    {
+        ApplyPillStyle(FilterAllBtn, _kindFilter == "all");
+        ApplyPillStyle(FilterTextBtn, _kindFilter == ProtocolConstants.KindText);
+        ApplyPillStyle(FilterImageBtn, _kindFilter == ProtocolConstants.KindImage);
+    }
+
+    private static void ApplyPillStyle(System.Windows.Controls.Button btn, bool active)
+    {
+        btn.Background = active ? ActivePillBg : InactivePillBg;
+        btn.BorderBrush = active ? ActivePillBorder : InactivePillBorder;
+        btn.Foreground = active ? ActivePillFg : InactivePillFg;
+        btn.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+    }
+
+    private void OnQuickListScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (!_hasMore || _isLoadingMore || !IsVisible) return;
+        if (e.ExtentHeight <= 0) return;
+
+        var remaining = e.ExtentHeight - (e.VerticalOffset + e.ViewportHeight);
+        if (remaining < 160)
+            _ = LoadMoreResultsAsync(selectNextAfterLoad: false);
+    }
+
     private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
+        var mods = Keyboard.Modifiers;
+
         if (e.Key == Key.Escape)
         {
             e.Handled = true;
-            HideAndRestoreFocus(restoreFocus: true);
+            HidePopupInternal(restoreFocus: true);
+            return;
+        }
+
+        if (e.Key == Key.Home && mods == ModifierKeys.None)
+        {
+            JumpToTop();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Left && mods == ModifierKeys.None)
+        {
+            CycleKindFilter(-1);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Right && mods == ModifierKeys.None)
+        {
+            CycleKindFilter(1);
+            e.Handled = true;
             return;
         }
 
@@ -287,19 +544,33 @@ public partial class QuickClipboardWindow : Window
             if (selected is not null)
                 CommitPaste(selected);
             else
-                HideAndRestoreFocus(restoreFocus: true);
+                HidePopupInternal(restoreFocus: true);
             return;
         }
 
-        if (e.Key == Key.P && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        if (e.Key == Key.P && (mods & ModifierKeys.Control) == ModifierKeys.Control)
         {
             if (QuickList.SelectedItem is SyncHistoryItem { CanPin: true } item)
             {
                 e.Handled = true;
                 TogglePinRequested?.Invoke(item);
-                _ = QueryResultsAsync(SearchBox.Text.Trim(), preserveEventId: item.EventId);
+                var keepCount = Math.Clamp(_results.Count, PopupPageLimit, 300);
+                _ = QueryResultsAsync(_currentQuery, _kindFilter, preserveEventId: item.EventId, limit: keepCount);
             }
         }
+    }
+
+    private void JumpToTop()
+    {
+        if (_results.Count == 0) return;
+        QuickList.SelectedIndex = 0;
+        ScrollQuickListToTop();
+        QuickList.ScrollIntoView(_results[0]);
+    }
+
+    private void ScrollQuickListToTop()
+    {
+        FindVisualChild<ScrollViewer>(QuickList)?.ScrollToTop();
     }
 
     private void MoveSelection(int delta)
@@ -309,13 +580,25 @@ public partial class QuickClipboardWindow : Window
 
         var idx = QuickList.SelectedIndex;
         if (idx < 0)
+        {
             idx = 0;
+        }
+        else if (delta > 0 && idx >= count - 1 && _hasMore)
+        {
+            _ = LoadMoreResultsAsync(selectNextAfterLoad: true);
+            return;
+        }
         else
+        {
             idx = Math.Clamp(idx + delta, 0, count - 1);
+        }
 
         QuickList.SelectedIndex = idx;
         if (QuickList.SelectedItem is not null)
             QuickList.ScrollIntoView(QuickList.SelectedItem);
+
+        if (delta > 0 && _hasMore && !_isLoadingMore && idx >= count - 8)
+            _ = LoadMoreResultsAsync(selectNextAfterLoad: false);
     }
 
     private void OnQuickPinButtonMouseUp(object sender, MouseButtonEventArgs e)
@@ -330,7 +613,8 @@ public partial class QuickClipboardWindow : Window
         if (sender is FrameworkElement { Tag: SyncHistoryItem item })
         {
             TogglePinRequested?.Invoke(item);
-            _ = QueryResultsAsync(SearchBox.Text.Trim(), preserveEventId: item.EventId);
+            var keepCount = Math.Clamp(_results.Count, PopupPageLimit, 300);
+            _ = QueryResultsAsync(_currentQuery, _kindFilter, preserveEventId: item.EventId, limit: keepCount);
             SearchBox.Focus();
         }
     }
@@ -372,21 +656,46 @@ public partial class QuickClipboardWindow : Window
         return false;
     }
 
+    private static T? FindVisualChild<T>(DependencyObject? root) where T : DependencyObject
+    {
+        if (root is null) return null;
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) return match;
+            var nested = FindVisualChild<T>(child);
+            if (nested is not null) return nested;
+        }
+        return null;
+    }
+
     private void CommitPaste(SyncHistoryItem item)
     {
         var targetHwnd = _previousForegroundHwnd;
-        _suppressDeactivate = true;
-        Hide();
-        _suppressDeactivate = false;
+        HidePopupInternal(restoreFocus: false);
         PasteRequested?.Invoke(item, targetHwnd);
     }
 
-    private void HideAndRestoreFocus(bool restoreFocus)
+    private void HidePopupInternal(bool restoreFocus)
     {
+        StopOutsideClickWatch();
+        _hasCardRect = false;
+        _queryCts?.Cancel();
+        _searchDebounceTimer.Stop();
+        _isLoadingMore = false;
+
         var targetHwnd = _previousForegroundHwnd;
         _suppressDeactivate = true;
-        Hide();
-        _suppressDeactivate = false;
+        try
+        {
+            if (IsVisible)
+                Hide();
+        }
+        finally
+        {
+            _suppressDeactivate = false;
+        }
 
         if (restoreFocus && targetHwnd != IntPtr.Zero)
         {
@@ -397,7 +706,28 @@ public partial class QuickClipboardWindow : Window
     private void OnWindowDeactivated(object? sender, EventArgs e)
     {
         if (_suppressDeactivate || !IsVisible) return;
-        Hide();
+        HidePopupInternal(restoreFocus: false);
+    }
+
+    private void OnWindowIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (!IsVisible)
+        {
+            StopOutsideClickWatch();
+            _hasCardRect = false;
+        }
+    }
+
+    private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (IsVisible)
+            UpdatePopupHitRect();
+    }
+
+    private void OnWindowLocationChanged(object? sender, EventArgs e)
+    {
+        if (IsVisible)
+            UpdatePopupHitRect();
     }
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
@@ -405,7 +735,122 @@ public partial class QuickClipboardWindow : Window
         if (!_isClosingForExit)
         {
             e.Cancel = true;
-            Hide();
+            HidePopupInternal(restoreFocus: false);
+        }
+        else
+        {
+            StopOutsideClickWatch();
         }
     }
+
+    private void UpdatePopupHitRect()
+    {
+        if (!IsVisible || RootCard is null || RootCard.ActualWidth <= 0 || RootCard.ActualHeight <= 0)
+        {
+            _hasCardRect = false;
+            return;
+        }
+
+        try
+        {
+            var tl = RootCard.PointToScreen(new System.Windows.Point(0, 0));
+            var br = RootCard.PointToScreen(new System.Windows.Point(RootCard.ActualWidth, RootCard.ActualHeight));
+            _cardLeft = (int)Math.Floor(tl.X);
+            _cardTop = (int)Math.Floor(tl.Y);
+            _cardRight = (int)Math.Ceiling(br.X);
+            _cardBottom = (int)Math.Ceiling(br.Y);
+            _hasCardRect = _cardRight > _cardLeft && _cardBottom > _cardTop;
+        }
+        catch
+        {
+            _hasCardRect = false;
+        }
+    }
+
+    private void StartOutsideClickWatch()
+    {
+        if (_mouseHook != IntPtr.Zero) return;
+        _mouseHookProc ??= MouseHookCallback;
+        var hMod = GetModuleHandle(null);
+        _mouseHook = SetWindowsHookEx(WhMouseLl, _mouseHookProc, hMod, 0);
+        if (_mouseHook == IntPtr.Zero)
+            AppLogger.Warn("QuickPopup", $"Failed installing outside-click watch hook (err={Marshal.GetLastWin32Error()}).");
+    }
+
+    private void StopOutsideClickWatch()
+    {
+        if (_mouseHook == IntPtr.Zero) return;
+        _ = UnhookWindowsHookEx(_mouseHook);
+        _mouseHook = IntPtr.Zero;
+    }
+
+    private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0)
+        {
+            var msg = wParam.ToInt32();
+            if (msg is WmLButtonDown or WmRButtonDown or WmMButtonDown or WmXButtonDown)
+            {
+                if (IsCursorOutsidePopup())
+                {
+                    Dispatcher.BeginInvoke(DispatcherPriority.Send, () =>
+                    {
+                        if (IsVisible && !_suppressDeactivate)
+                            HidePopupInternal(restoreFocus: false);
+                    });
+                }
+            }
+        }
+        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+    }
+
+    private bool IsCursorOutsidePopup()
+    {
+        if (!GetCursorPos(out var pt))
+            return false;
+
+        if (_hasCardRect)
+            return pt.X < _cardLeft || pt.X > _cardRight || pt.Y < _cardTop || pt.Y > _cardBottom;
+
+        if (_popupHwnd != IntPtr.Zero && GetWindowRect(_popupHwnd, out var rect))
+            return pt.X < rect.Left || pt.X > rect.Right || pt.Y < rect.Top || pt.Y > rect.Bottom;
+
+        return false;
+    }
+
+    private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 }

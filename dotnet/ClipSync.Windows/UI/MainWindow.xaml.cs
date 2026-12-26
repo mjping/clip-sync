@@ -53,6 +53,7 @@ public partial class MainWindow : Window
     public event Action? ReconnectClicked;
     public event Action? TogglePauseClicked;
     public event Action<AppSettings>? SettingsSaved;
+    public event Action<bool>? AutoStartChanged;
     public event Action<bool, string>? QuickPopupConfigChanged;
     public event Action<SyncHistoryItem>? HistoryRecopyRequested;
     public event Action<IReadOnlyList<string>>? FilesSendRequested;
@@ -218,7 +219,7 @@ public partial class MainWindow : Window
                 _ = ReloadHistoryFromDbAsync();
             }
 
-            ShowNotice(nowPinned ? "已置顶该文本（不受过期与清空影响）" : "已取消置顶");
+            ShowNotice(nowPinned ? "已置顶（不受过期与清空影响）" : "已取消置顶");
         });
     }
 
@@ -1085,7 +1086,7 @@ public partial class MainWindow : Window
             else
             {
                 var activeImages = _historyDb.GetAllActiveImagePaths();
-                ImageCacheHelper.PruneExpiredImages(_settings.HistoryRetentionHours, activeImages);
+                ImageCacheHelper.DeleteUnused(activeImages);
             }
             return kept;
         }).ConfigureAwait(true);
@@ -1093,7 +1094,7 @@ public partial class MainWindow : Window
         await ReloadHistoryFromDbAsync().ConfigureAwait(true);
         ShowNotice(keptPinned == 0
             ? "已清空剪贴板历史与缓存图片"
-            : $"已清空未置顶记录（保留 {keptPinned} 条置顶文本）");
+            : $"已清空未置顶记录（保留 {keptPinned} 条置顶）");
     }
 
     private void OnPinHistoryItemClick(object sender, RoutedEventArgs e)
@@ -1133,6 +1134,14 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(_currentPairingUri)) return;
         System.Windows.Clipboard.SetText(_currentPairingUri);
         ShowNotice("已复制配对链接");
+    }
+
+    private void OnAutoStartSettingChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _loadingSettingsForm || AutoStartCheck is null)
+            return;
+
+        AutoStartChanged?.Invoke(AutoStartCheck.IsChecked == true);
     }
 
     private void OnQuickPopupSettingChanged(object sender, RoutedEventArgs e)

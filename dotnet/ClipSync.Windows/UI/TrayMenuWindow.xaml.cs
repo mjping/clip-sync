@@ -117,6 +117,12 @@ public partial class TrayMenuWindow : Window
         Activate();
     }
 
+    public void SetAutoStart(bool enabled)
+    {
+        _autoStartEnabled = enabled;
+        ApplyAutoStartVisual(enabled);
+    }
+
     public void ForceCloseForShutdown()
     {
         _isClosingForExit = true;

@@ -36,7 +36,7 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
 
     public string DirectionBadge => IsIncoming ? "收" : "发";
     public bool HasRichContent => HasHtml || HasRtf;
-    public bool CanPin => Kind == ProtocolConstants.KindText;
+    public bool CanPin => true;
     public string KindBadge =>
         Kind == ProtocolConstants.KindImage ? "图片" :
         HasRtf ? "富文本" :
@@ -164,7 +164,7 @@ public sealed class SyncHistoryItem : INotifyPropertyChanged
         set => _pinnedAtUnixMs = value;
     }
 
-    public string PinTooltip => _isPinned ? "取消置顶" : "置顶该文本";
+    public string PinTooltip => _isPinned ? "取消置顶" : "置顶";
 
     public string DisplayBadgeText =>
         _isPendingBackfill ? "待补发" :
@@ -283,6 +283,27 @@ public static class ImageCacheHelper
         catch
         {
             // Ignore pruning errors.
+        }
+    }
+
+    public static void DeleteUnused(IReadOnlySet<string> activeImagePaths)
+    {
+        if (!Directory.Exists(AppSettingsStore.ImageCacheDir))
+            return;
+
+        try
+        {
+            foreach (var f in new DirectoryInfo(AppSettingsStore.ImageCacheDir).GetFiles())
+            {
+                if (!activeImagePaths.Contains(f.FullName))
+                {
+                    try { f.Delete(); } catch { }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore cleanup errors.
         }
     }
 

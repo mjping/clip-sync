@@ -51,7 +51,17 @@ public partial class App : System.Windows.Application
         }
 
         _settings = AppSettingsStore.LoadOrCreate();
-        _settings.AutoStart = AutoStartHelper.IsEnabled() || _settings.AutoStart;
+        var regAutoStart = AutoStartHelper.IsEnabled();
+        if (_settings.AutoStart)
+        {
+            // Keep registry startup entry in sync with current executable path
+            AutoStartHelper.SetEnabled(true);
+        }
+        else if (regAutoStart)
+        {
+            _settings.AutoStart = true;
+            AppSettingsStore.Save(_settings);
+        }
         _historyDb = new HistoryDatabase(AppSettingsStore.HistoryDbPath);
         var migrated = _historyDb.MigrateFromLegacyJsonIfNeeded(AppSettingsStore.LegacyHistoryJsonPath, _settings.HistoryRetentionHours);
         if (migrated > 0)
@@ -65,6 +75,7 @@ public partial class App : System.Windows.Application
         _mainWindow.ReconnectClicked += () => _syncEngine?.TriggerReconnectNow();
         _mainWindow.TogglePauseClicked += TogglePause;
         _mainWindow.SettingsSaved += OnSettingsSaved;
+        _mainWindow.AutoStartChanged += OnAutoStartChanged;
         _mainWindow.QuickPopupConfigChanged += OnQuickPopupConfigChanged;
         _mainWindow.HistoryRecopyRequested += OnHistoryRecopyRequested;
         _mainWindow.FilesSendRequested += paths => _ = SendFilesAsync(paths);
@@ -92,13 +103,7 @@ public partial class App : System.Windows.Application
         _trayIcon.OpenRequested += ShowMainWindow;
         _trayIcon.TogglePauseRequested += TogglePause;
         _trayIcon.ReconnectRequested += () => _syncEngine?.TriggerReconnectNow();
-        _trayIcon.AutoStartToggled += enabled =>
-        {
-            _settings.AutoStart = enabled;
-            AutoStartHelper.SetEnabled(enabled);
-            AppSettingsStore.Save(_settings);
-            _mainWindow.LoadSettingsIntoForm(_settings);
-        };
+        _trayIcon.AutoStartToggled += enabled => OnAutoStartChanged(enabled, reloadForm: true);
         _trayIcon.ExitRequested += () => _ = ShutdownCleanlyAsync();
 
         _clipboardMonitor = new Win32ClipboardMonitor(Dispatcher, _loopGuard);
@@ -289,6 +294,22 @@ public partial class App : System.Windows.Application
             _mainWindow?.ShowNotice(res.ErrorMessage);
     }
 
+    private void OnAutoStartChanged(bool enabled) => OnAutoStartChanged(enabled, reloadForm: false);
+
+    private void OnAutoStartChanged(bool enabled, bool reloadForm)
+    {
+        _settings.AutoStart = enabled;
+        var ok = AutoStartHelper.SetEnabled(enabled);
+        AppSettingsStore.Save(_settings);
+        _trayIcon?.SetAutoStart(enabled);
+        if (reloadForm)
+            _mainWindow?.LoadSettingsIntoForm(_settings);
+
+        _mainWindow?.ShowNotice(ok
+            ? (enabled ? "已开启随 Windows 开机自启" : "已关闭随 Windows 开机自启")
+            : "写入开机自启注册表失败，请检查权限或安全软件拦截");
+    }
+
     private async void OnQuickPopupConfigChanged(bool takeOverWinV, string alternateShortcut)
     {
         if (_shortcutHost is null) return;
@@ -364,6 +385,7 @@ public partial class App : System.Windows.Application
         _settings = updated;
         AutoStartHelper.SetEnabled(_settings.AutoStart);
         AppSettingsStore.Save(_settings);
+        _trayIcon?.SetAutoStart(_settings.AutoStart);
         _mainWindow?.LoadSettingsIntoForm(_settings);
 
         if (shortcutChanged && _shortcutHost is not null)

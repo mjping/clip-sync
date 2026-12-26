@@ -519,11 +519,25 @@ public class ProtocolTests
             Assert.Equal(53, p2.Items.Count);
             Assert.False(p2.HasMore);
 
-            // 5. ClearUnpinned preserves pinned item
+            // 5. Image pinning: pin an image, verify kindFilter="image" & top order & ClearUnpinned preserves both pinned text and pinned image
+            db.Insert("img-pin", nowMs - 500_000, false, ProtocolConstants.KindImage, ProtocolConstants.MimeImagePng,
+                "PC", "[图片 12 KB]", null, null, null, @"C:\cache\img-pin.png", 12_288, "局域网", "已同步");
+            db.UpdatePin("img-pin", true, nowMs + 50_000);
+
+            var imgPage = db.QueryPage(null, ProtocolConstants.KindImage, limit: 50, offset: 0);
+            Assert.Single(imgPage.Items);
+            Assert.Equal("img-pin", imgPage.Items[0].EventId);
+            Assert.True(imgPage.Items[0].IsPinned);
+
+            var allTop = db.QueryPage(null, "all", limit: 5, offset: 0);
+            Assert.Equal("img-pin", allTop.Items[0].EventId); // newer pinnedAtMs sits first
+            Assert.Equal("leg-pin", allTop.Items[1].EventId);
+
+            // ClearUnpinned preserves both pinned text and pinned image + active image path
             var keptPinned = db.ClearUnpinned();
-            Assert.Equal(1, keptPinned);
-            Assert.Equal(1, db.GetTotalCount());
-            Assert.Equal("leg-pin", db.QueryPage(null, "all").Items[0].EventId);
+            Assert.Equal(2, keptPinned);
+            Assert.Equal(2, db.GetTotalCount());
+            Assert.Contains(@"C:\cache\img-pin.png", db.GetAllActiveImagePaths());
         }
         finally
         {
