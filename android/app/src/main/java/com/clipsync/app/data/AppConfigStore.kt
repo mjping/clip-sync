@@ -25,7 +25,8 @@ data class AppConfig(
     val lanUdpPort: Int,
     val autoStartOnBoot: Boolean,
     val syncEnabled: Boolean,
-    val historyRetentionHours: Int = DEFAULT_HISTORY_RETENTION_HOURS
+    val historyRetentionHours: Int = DEFAULT_HISTORY_RETENTION_HOURS,
+    val excludeFromRecents: Boolean = false
 ) {
     val effectiveRelayUrl: String get() = if (relayEnabled) RelayUrlNormalizer.normalizeOrEmpty(relayUrl) else ""
     val effectiveRelayToken: String get() = if (relayEnabled) relayToken.trim() else ""
@@ -79,6 +80,7 @@ class AppConfigStore(context: Context) {
         val retentionHours = AppConfig.normalizeRetentionHours(
             prefs.getInt("history_retention_hours", AppConfig.DEFAULT_HISTORY_RETENTION_HOURS)
         )
+        val excludeFromRecents = prefs.getBoolean("exclude_from_recents", false)
 
         return AppConfig(
             deviceId = deviceId,
@@ -91,7 +93,8 @@ class AppConfigStore(context: Context) {
             lanUdpPort = lanUdpPort,
             autoStartOnBoot = autoStart,
             syncEnabled = syncEnabled,
-            historyRetentionHours = retentionHours
+            historyRetentionHours = retentionHours,
+            excludeFromRecents = excludeFromRecents
         )
     }
 
@@ -110,8 +113,15 @@ class AppConfigStore(context: Context) {
             .putBoolean("auto_start", normalized.autoStartOnBoot)
             .putBoolean("sync_enabled", normalized.syncEnabled)
             .putInt("history_retention_hours", normalized.historyRetentionHours)
+            .putBoolean("exclude_from_recents", normalized.excludeFromRecents)
             .apply()
         _config.value = normalized
+    }
+
+    fun isAutoStartConfirmed(): Boolean = prefs.getBoolean("auto_start_confirmed", false)
+
+    fun setAutoStartConfirmed(confirmed: Boolean) {
+        prefs.edit().putBoolean("auto_start_confirmed", confirmed).apply()
     }
 
     fun saveLastLanEndpoint(endpoint: String) {

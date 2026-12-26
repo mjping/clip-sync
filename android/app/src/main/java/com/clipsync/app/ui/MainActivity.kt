@@ -1,6 +1,7 @@
 package com.clipsync.app.ui
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -9,8 +10,6 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
-import android.provider.Settings
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -39,6 +38,7 @@ import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.RelayUrlNormalizer
+import com.clipsync.app.service.KeepAliveNavigator
 import com.clipsync.app.service.SyncForegroundService
 import com.clipsync.app.transport.RelayStatusLevel
 import com.clipsync.app.transport.ScannedLanDevice
@@ -73,6 +73,7 @@ class MainActivity : AppCompatActivity() {
     private var activePairJob: Job? = null
     private var selectedRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
     private var advancedSettingsExpanded: Boolean = false
+    private var loadingSettingsUi: Boolean = false
     private val historySearchQuery = MutableStateFlow("")
     private val historyFilter = MutableStateFlow(HistoryFilter.ALL)
     private val historyPageSize = 100
@@ -123,6 +124,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         applyEdgeToEdgeInsets()
+        applyExcludeFromRecents(app.configStore.current.excludeFromRecents)
         requestNotificationPermissionIfNeeded()
         SyncForegroundService.start(this)
 
@@ -131,13 +133,14 @@ class MainActivity : AppCompatActivity() {
         setupLists()
         loadConfigIntoUi(app.configStore.current)
         setupButtons()
-        refreshBatteryWhitelistVisibility()
+        refreshKeepAliveUi()
         observeState()
     }
 
     override fun onResume() {
         super.onResume()
-        refreshBatteryWhitelistVisibility()
+        applyExcludeFromRecents(app.configStore.current.excludeFromRecents)
+        refreshKeepAliveUi()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -410,8 +413,35 @@ class MainActivity : AppCompatActivity() {
                 .start()
         }
 
-        binding.btnBatteryWhitelist.setOnClickListener {
+        binding.btnGuideBattery.setOnClickListener {
             requestBatteryOptimizationWhitelist()
+        }
+        binding.btnSettingsBattery.setOnClickListener {
+            requestBatteryOptimizationWhitelist()
+        }
+        binding.btnGuideAutoStart.setOnClickListener {
+            openAutoStartSettingsPage()
+        }
+        binding.btnSettingsAutoStart.setOnClickListener {
+            openAutoStartSettingsPage()
+        }
+        binding.btnGuideAutoStartConfirm.setOnClickListener {
+            app.configStore.setAutoStartConfirmed(true)
+            refreshKeepAliveUi()
+            Toast.makeText(this, "已确认开启系统自启动", Toast.LENGTH_SHORT).show()
+        }
+        binding.switchExcludeFromRecents.setOnCheckedChangeListener { _, isChecked ->
+            if (loadingSettingsUi) return@setOnCheckedChangeListener
+            val cur = app.configStore.current
+            if (cur.excludeFromRecents != isChecked) {
+                app.configStore.save(cur.copy(excludeFromRecents = isChecked))
+            }
+            applyExcludeFromRecents(isChecked)
+            Toast.makeText(
+                this,
+                if (isChecked) "已从最近任务隐藏（切回桌面后生效）" else "已恢复在最近任务显示",
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         binding.btnShareTodayLog.setOnClickListener {
@@ -831,17 +861,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadConfigIntoUi(config: AppConfig) {
-        binding.etDeviceName.setText(config.deviceName)
-        binding.etSyncKey.setText(config.syncKey)
-        binding.switchRelayEnabled.isChecked = config.relayEnabled
-        binding.layoutRelayFields.visibility = if (config.relayEnabled) View.VISIBLE else View.GONE
-        binding.etRelayUrl.setText(config.relayUrl)
-        updateRelayUrlPreview(config.relayUrl)
-        binding.etRelayToken.setText(config.relayToken)
-        binding.etLanHint.setText(config.lanHint)
-        binding.switchAutoStart.isChecked = config.autoStartOnBoot
-        binding.switchSyncEnabled.isChecked = config.syncEnabled
-        selectRetentionHours(config.historyRetentionHours)
+        loadingSettingsUi = true
+        try {
+            binding.etDeviceName.setText(config.deviceName)
+            binding.etSyncKey.setText(config.syncKey)
+            binding.switchRelayEnabled.isChecked = config.relayEnabled
+            binding.layoutRelayFields.visibility = if (config.relayEnabled) View.VISIBLE else View.GONE
+            binding.etRelayUrl.setText(config.relayUrl)
+            updateRelayUrlPreview(config.relayUrl)
+            binding.etRelayToken.setText(config.relayToken)
+            binding.etLanHint.setText(config.lanHint)
+            binding.switchAutoStart.isChecked = config.autoStartOnBoot
+            binding.switchExcludeFromRecents.isChecked = config.excludeFromRecents
+            binding.switchSyncEnabled.isChecked = config.syncEnabled
+            selectRetentionHours(config.historyRetentionHours)
+        } finally {
+            loadingSettingsUi = false
+        }
     }
 
     private fun saveSettingsFromUi() {
@@ -873,9 +909,11 @@ class MainActivity : AppCompatActivity() {
             lanUdpPort = ProtocolConstants.DEFAULT_LAN_UDP_PORT,
             autoStartOnBoot = binding.switchAutoStart.isChecked,
             syncEnabled = binding.switchSyncEnabled.isChecked,
-            historyRetentionHours = selectedRetentionHours
+            historyRetentionHours = selectedRetentionHours,
+            excludeFromRecents = binding.switchExcludeFromRecents.isChecked
         )
         app.configStore.save(updated)
+        applyExcludeFromRecents(updated.excludeFromRecents)
         lifecycleScope.launch(Dispatchers.IO) {
             app.historyStore.setRetentionHours(updated.historyRetentionHours)
         }
@@ -899,10 +937,50 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshBatteryWhitelistVisibility() {
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        val ignoring = pm.isIgnoringBatteryOptimizations(packageName)
-        binding.cardBatteryWhitelist.visibility = if (ignoring) View.GONE else View.VISIBLE
+    private fun applyExcludeFromRecents(exclude: Boolean) {
+        runCatching {
+            val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+            am.appTasks.forEach { it.setExcludeFromRecents(exclude) }
+        }
+    }
+
+    private fun refreshKeepAliveUi() {
+        val batteryIgnored = KeepAliveNavigator.isIgnoringBatteryOptimizations(this)
+        val autoStartConfirmed = app.configStore.isAutoStartConfirmed()
+        val pendingCount = (if (batteryIgnored) 0 else 1) + (if (autoStartConfirmed) 0 else 1)
+
+        // Home screen prominent onboarding card (auto-hides once both are configured)
+        binding.cardKeepAliveGuide.visibility = if (pendingCount > 0) View.VISIBLE else View.GONE
+        if (pendingCount > 0) {
+            binding.tvKeepAlivePendingCount.text = "待设 $pendingCount 项"
+            binding.tvGuideBatteryDone.visibility = if (batteryIgnored) View.VISIBLE else View.GONE
+            binding.btnGuideBattery.visibility = if (batteryIgnored) View.GONE else View.VISIBLE
+
+            binding.tvGuideAutoStartDone.visibility = if (autoStartConfirmed) View.VISIBLE else View.GONE
+            binding.btnGuideAutoStart.visibility = if (autoStartConfirmed) View.GONE else View.VISIBLE
+            binding.btnGuideAutoStartConfirm.visibility = if (autoStartConfirmed) View.GONE else View.VISIBLE
+        }
+
+        // Permanent Settings keep-alive indicators
+        if (batteryIgnored) {
+            binding.tvSettingsBatteryStatus.text = "已开启 · 不会因省电策略断连"
+            binding.tvSettingsBatteryStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald_text))
+            binding.btnSettingsBattery.text = "查看"
+        } else {
+            binding.tvSettingsBatteryStatus.text = "未开启 · 建议立即开启以防熄屏断连"
+            binding.tvSettingsBatteryStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_text))
+            binding.btnSettingsBattery.text = "去开启"
+        }
+
+        if (autoStartConfirmed) {
+            binding.tvSettingsAutoStartStatus.text = "已确认开启 · 如仍被杀可在多任务中锁定卡片"
+            binding.tvSettingsAutoStartStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald_text))
+            binding.btnSettingsAutoStart.text = "去检查"
+        } else {
+            binding.tvSettingsAutoStartStatus.text = "待开启 · 防止多任务划掉后同步服务被强杀"
+            binding.tvSettingsAutoStartStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_text))
+            binding.btnSettingsAutoStart.text = "去开启"
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -914,17 +992,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestBatteryOptimizationWhitelist() {
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        if (pm.isIgnoringBatteryOptimizations(packageName)) {
-            Toast.makeText(this, "已在电池优化白名单中", Toast.LENGTH_SHORT).show()
+        if (KeepAliveNavigator.isIgnoringBatteryOptimizations(this)) {
+            Toast.makeText(this, "已开启无限制省电（忽略电池优化）", Toast.LENGTH_SHORT).show()
+            KeepAliveNavigator.openAppDetailsSettings(this)
             return
         }
-        runCatching {
-            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:$packageName")
-            })
-        }.onFailure {
-            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        }
+        KeepAliveNavigator.requestIgnoreBatteryOptimizations(this)
+    }
+
+    private fun openAutoStartSettingsPage() {
+        val openedVendorPage = KeepAliveNavigator.openAutoStartSettings(this)
+        Toast.makeText(
+            this,
+            if (openedVendorPage) "请找到 ClipSync 并打开「自启动」开关，返回后点「已开」"
+            else "请在应用信息页打开「自启动」或「允许后台运行」权限",
+            Toast.LENGTH_LONG
+        ).show()
     }
 }

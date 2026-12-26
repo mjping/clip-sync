@@ -1,5 +1,6 @@
 package com.clipsync.app.service
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.clipsync.app.ClipSyncApplication
@@ -50,8 +52,8 @@ class SyncForegroundService : Service() {
         super.onCreate()
         createNotificationChannel()
         val notification = buildNotification("ClipSync 启动中", "正在连接同步通道...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -90,12 +92,53 @@ class SyncForegroundService : Service() {
                 }
             }
             ACTION_STOP -> {
+                cancelTaskRemovedAlarm()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
         }
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val app = application as ClipSyncApplication
+        if (app.configStore.current.syncEnabled) {
+            AppLogger.info("Service", "App task swiped away; keeping SyncForegroundService alive and scheduling fallback restart.")
+            runCatching {
+                val restartIntent = Intent(applicationContext, SyncForegroundService::class.java).apply {
+                    action = ACTION_START
+                }
+                val pi = PendingIntent.getForegroundService(
+                    applicationContext,
+                    1009,
+                    restartIntent,
+                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                am.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + 1_200L, pi)
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun cancelTaskRemovedAlarm() {
+        runCatching {
+            val restartIntent = Intent(applicationContext, SyncForegroundService::class.java).apply {
+                action = ACTION_START
+            }
+            val pi = PendingIntent.getForegroundService(
+                applicationContext,
+                1009,
+                restartIntent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (pi != null) {
+                val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                am.cancel(pi)
+                pi.cancel()
+            }
+        }
     }
 
     override fun onDestroy() {
