@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <files-path name="synced_images" path="synced_images/" />
+    <files-path name="received_files" path="received_files/" />
+    <files-path name="logs" path="logs/" />
 </paths>

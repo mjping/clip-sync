@@ -2,6 +2,7 @@ package com.clipsync.app.transport
 
 import com.clipsync.app.crypto.DerivedKeys
 import com.clipsync.app.crypto.SyncCrypto
+import com.clipsync.app.data.AppLogger
 import com.clipsync.app.protocol.AckMessage
 import com.clipsync.app.protocol.AuthErrorMessage
 import com.clipsync.app.protocol.AuthMessage
@@ -223,6 +224,7 @@ class ManagedWsClient(
                         "auth_err" -> {
                             val err = runCatching { ProtocolJson.decode<AuthErrorMessage>(text) }.getOrNull()
                             val msg = if (err != null) "${err.code}: ${err.message}" else "认证失败"
+                            AppLogger.error("WsClient", "Auth rejected by $endpointUrl -> $msg")
                             setState(WsClientState.AuthFailed, msg)
                             webSocket.close(1008, "auth_err")
                             sessionDone.complete(msg)
@@ -248,6 +250,7 @@ class ManagedWsClient(
                                 reassembler.clear()
                                 attempt = 0
                                 peers = ok.peers
+                                AppLogger.info("WsClient", "Connected (${if (isLanDirect) "LAN" else "Relay"}) to $endpointUrl, peers=${peers.size}")
                                 setState(WsClientState.Ready, "")
                                 onPeersChanged(peers)
                                 onAuthenticated(ok)
@@ -362,6 +365,7 @@ class ManagedWsClient(
 
             val delaySec = backoffSec[minOf(attempt, backoffSec.lastIndex)]
             attempt++
+            AppLogger.warn("WsClient", "Connection (${if (isLanDirect) "LAN" else "Relay"}) to $endpointUrl lost ($reason); retrying in ${delaySec}s")
             setState(WsClientState.Reconnecting, reason)
             awaitWake(delaySec * 1000L + Random.nextLong(50, 450))
         }

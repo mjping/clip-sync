@@ -10,6 +10,7 @@ import android.util.Log
 import com.clipsync.app.BuildConfig
 import com.clipsync.app.IClipboardEventCallback
 import com.clipsync.app.IClipboardMonitorService
+import com.clipsync.app.data.AppLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,7 +74,7 @@ class ShizukuClipboardBridge(
                     }
                 }
             } catch (t: Throwable) {
-                Log.w(tag, "Failed reading image from Shizuku pipe", t)
+                AppLogger.warn(tag, "Failed reading image from Shizuku pipe", t)
             }
         }
 
@@ -93,7 +94,9 @@ class ShizukuClipboardBridge(
             monitorService = iface
             bound = true
             runCatching { iface.startMonitoring(eventCallback) }
+                .onSuccess { AppLogger.info(tag, "Shizuku clipboard monitor service connected and active.") }
                 .onFailure {
+                    AppLogger.error(tag, "Failed to start Shizuku monitoring", it)
                     _status.value = ShizukuStatus(true, true, false, "启动 Shizuku 监听异常: ${it.message}")
                 }
         }

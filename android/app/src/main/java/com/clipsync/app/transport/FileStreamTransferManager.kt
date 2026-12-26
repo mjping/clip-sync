@@ -3,6 +3,7 @@ package com.clipsync.app.transport
 import android.os.SystemClock
 import com.clipsync.app.crypto.DerivedKeys
 import com.clipsync.app.crypto.SyncCrypto
+import com.clipsync.app.data.AppLogger
 import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.IncomingFileSink
@@ -349,16 +350,19 @@ class FileStreamTransferManager(
                 }
 
                 val doneStatus = if (hasLan && !hasRelay) "已直连送达" else "已送达"
+                AppLogger.info("FileStream", "Sent file ok: id=$transferId, name=${source.fileName}, bytes=$totalBytes, transport=$finalTransportLabel")
                 fileTransferStore.markCompleted(transferId, source.fileName, source.localUri, finalTransportLabel, doneStatus)
                 null
             }
         } catch (ce: CancellationException) {
             sentCancelToRemote = true
+            AppLogger.info("FileStream", "Send cancelled: id=$transferId, name=${source.fileName}")
             broadcastCancel(activeChannels, transferId, localDeviceId, "发送方已取消")
             fileTransferStore.markCancelled(transferId, "已取消", if (finalTransportLabel == "离线") "取消" else finalTransportLabel)
             if (session.locallyCancelled) return null
             throw ce
         } catch (ex: TransferAbortedException) {
+            AppLogger.warn("FileStream", "Send aborted: id=$transferId, name=${source.fileName}, remoteCancelled=${ex.remoteCancelled}, reason=${ex.message}")
             if (ex.remoteCancelled) {
                 fileTransferStore.markCancelled(transferId, ex.message ?: "对端已取消", finalTransportLabel)
                 return null
@@ -369,6 +373,7 @@ class FileStreamTransferManager(
             fileTransferStore.markFailed(transferId, finalTransportLabel, ex.message ?: "发送失败")
             return "${source.fileName}：${ex.message}"
         } catch (t: Throwable) {
+            AppLogger.error("FileStream", "Send failed: id=$transferId, name=${source.fileName}", t)
             if (!sentCancelToRemote) {
                 broadcastCancel(activeChannels, transferId, localDeviceId, t.message ?: "发送失败")
             }
@@ -687,11 +692,13 @@ class FileStreamTransferManager(
                             localUri = actualUri
                         )
                         onUserNotice("已收到文件：$actualName (${FileTransferStore.formatSize(session.offer.totalBytes)})")
+                        AppLogger.info("FileStream", "Received file ok: id=${session.offer.transferId}, name=$actualName, bytes=${session.offer.totalBytes}, transport=${session.replyChannel.transportLabel}")
                         break
                     }
                 }
             }
         } catch (ce: CancellationException) {
+            AppLogger.info("FileStream", "Receive cancelled locally: id=${session.offer.transferId}, name=${session.meta.fileName}")
             if (!committed) session.sink.abort()
             val cancelJson = ProtocolJson.encode(
                 FileCancelMessage(
@@ -706,6 +713,7 @@ class FileStreamTransferManager(
             fileTransferStore.markCancelled(session.offer.transferId, "已取消")
             notifier.cancelProgress(session.offer.transferId)
         } catch (ex: TransferAbortedException) {
+            AppLogger.warn("FileStream", "Receive aborted: id=${session.offer.transferId}, name=${session.meta.fileName}, remoteCancelled=${ex.remoteCancelled}, reason=${ex.message}")
             if (!committed) session.sink.abort()
             if (ex.remoteCancelled) {
                 fileTransferStore.markCancelled(session.offer.transferId, ex.message ?: "发送方已取消")
@@ -715,6 +723,7 @@ class FileStreamTransferManager(
                 notifier.showTransferEnded(session.offer.transferId, session.meta.fileName, isError = true, reason = ex.message ?: "接收中断")
             }
         } catch (t: Throwable) {
+            AppLogger.error("FileStream", "Receive failed: id=${session.offer.transferId}, name=${session.meta.fileName}", t)
             if (!committed) session.sink.abort()
             val cancelJson = ProtocolJson.encode(
                 FileCancelMessage(

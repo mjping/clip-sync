@@ -325,18 +325,21 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             }
 
             var doneStatus = hasLan && !hasRelay ? "已直连送达" : "已送达";
+            AppLogger.Info("FileStream", $"Sent file ok: id={transferId}, name={safeName}, bytes={totalBytes}, transport={finalTransportLabel}");
             transferItem.MarkCompleted(safeName, localFilePath, finalTransportLabel, doneStatus);
             return null;
         }
         catch (OperationCanceledException)
         {
             sentCancelToRemote = true;
+            AppLogger.Info("FileStream", $"Send cancelled locally: id={transferId}, name={safeName}");
             await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, "发送方已取消").ConfigureAwait(false);
             transferItem.MarkCancelled("已取消", finalTransportLabel == "离线" ? "取消" : finalTransportLabel);
             return null;
         }
         catch (TransferAbortedException ex)
         {
+            AppLogger.Warn("FileStream", $"Send aborted: id={transferId}, name={safeName}, remoteCancelled={ex.RemoteCancelled}, reason={ex.Message}");
             if (ex.RemoteCancelled)
             {
                 transferItem.MarkCancelled(ex.Message, finalTransportLabel);
@@ -350,6 +353,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            AppLogger.Error("FileStream", $"Send failed: id={transferId}, name={safeName}", ex);
             if (!sentCancelToRemote)
                 await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, ex.Message).ConfigureAwait(false);
             transferItem.MarkFailed(finalTransportLabel, $"发送失败: {ex.Message}");
@@ -657,6 +661,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                     _ = await session.ReplyChannel.SendTextAsync(completeAckJson, CancellationToken.None).ConfigureAwait(false);
 
                     session.Item.MarkCompleted(Path.GetFileName(finalPath), finalPath, session.ReplyChannel.TransportLabel, "已保存");
+                    AppLogger.Info("FileStream", $"Received file ok: id={session.Offer.TransferId}, name={Path.GetFileName(finalPath)}, bytes={session.Offer.TotalBytes}, transport={session.ReplyChannel.TransportLabel}");
                     RemoteFileReceived?.Invoke(session.Item);
                     break;
                 }
@@ -664,6 +669,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            AppLogger.Info("FileStream", $"Receive cancelled locally: id={session.Offer.TransferId}, name={session.Meta.FileName}");
             await CleanupIncomingAsync(session, committed).ConfigureAwait(false);
             var reason = session.LocalCancelReason ?? "已取消";
             var cancelJson = ControlMessageParser.Serialize(FileCancelMessage.Create(
@@ -677,6 +683,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         }
         catch (TransferAbortedException ex)
         {
+            AppLogger.Warn("FileStream", $"Receive aborted: id={session.Offer.TransferId}, name={session.Meta.FileName}, remoteCancelled={ex.RemoteCancelled}, reason={ex.Message}");
             await CleanupIncomingAsync(session, committed).ConfigureAwait(false);
             if (ex.RemoteCancelled)
             {
@@ -689,6 +696,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            AppLogger.Error("FileStream", $"Receive failed: id={session.Offer.TransferId}, name={session.Meta.FileName}", ex);
             await CleanupIncomingAsync(session, committed).ConfigureAwait(false);
             var cancelJson = ControlMessageParser.Serialize(FileCancelMessage.Create(
                 session.Offer.TransferId,

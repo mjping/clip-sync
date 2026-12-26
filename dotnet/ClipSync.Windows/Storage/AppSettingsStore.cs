@@ -33,6 +33,7 @@ public static class AppSettingsStore
 
     public static string SettingsPath => Path.Combine(AppDataDir, "config.json");
     public static string ImageCacheDir => Path.Combine(AppDataDir, "cache");
+    public static string LogDir => Path.Combine(AppDataDir, "logs");
     public static string DefaultFileDownloadDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "ClipSync");
 

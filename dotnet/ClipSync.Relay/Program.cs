@@ -4,6 +4,15 @@ using Microsoft.AspNetCore.HttpOverrides;
 
 var builder = WebApplication.CreateBuilder(args);
 
+var relayLogDir = Environment.GetEnvironmentVariable("CLIPSYNC_LOG_DIR");
+if (!string.Equals(relayLogDir, "off", StringComparison.OrdinalIgnoreCase))
+{
+    var resolvedLogDir = string.IsNullOrWhiteSpace(relayLogDir)
+        ? Path.Combine(AppContext.BaseDirectory, "logs")
+        : relayLogDir.Trim();
+    builder.Logging.AddProvider(new DailyFileLoggerProvider(resolvedLogDir));
+}
+
 var relayOptions = new RelayOptions();
 builder.Configuration.GetSection("Relay").Bind(relayOptions);
 

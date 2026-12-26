@@ -8,6 +8,7 @@ using System.Windows.Threading;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Sync;
 using ClipSync.Protocol.Wire;
+using ClipSync.Windows.Storage;
 
 namespace ClipSync.Windows.Clipboard;
 
@@ -99,6 +100,7 @@ public sealed class Win32ClipboardMonitor : IDisposable
                 }
             }
 
+            AppLogger.Warn("Clipboard", $"Failed to write remote {payload.Kind} payload (event={payload.EventId}) after 6 attempts; clipboard busy.");
             ClipboardWarning?.Invoke("写入 Windows 剪贴板失败（剪贴板被其他程序占用）");
         }).Task;
     }
@@ -241,8 +243,9 @@ public sealed class Win32ClipboardMonitor : IDisposable
             {
                 Thread.Sleep(40 * (attempt + 1));
             }
-            catch
+            catch (Exception ex)
             {
+                AppLogger.Warn("Clipboard", $"Unexpected error reading local clipboard: {ex.Message}", ex);
                 return;
             }
         }

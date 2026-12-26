@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.R
+import com.clipsync.app.data.AppLogger
 import com.clipsync.app.ui.MainActivity
 import com.clipsync.app.ui.QuickSyncActivity
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +59,7 @@ class SyncForegroundService : Service() {
         val app = application as ClipSyncApplication
         if (!startedEngine) {
             startedEngine = true
+            AppLogger.info("Service", "SyncForegroundService starting engine and Shizuku bridge.")
             app.syncEngine.start()
             app.shizukuBridge.start()
         }

@@ -4,6 +4,7 @@ using System.Net.WebSockets;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Transport;
 using ClipSync.Protocol.Wire;
+using ClipSync.Windows.Storage;
 
 namespace ClipSync.Windows.Network;
 
@@ -206,6 +207,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 if (respType == "auth_err")
                 {
                     var err = ControlMessageParser.Deserialize<AuthErrorMessage>(authRespJson);
+                    AppLogger.Error("WsClient", $"Auth rejected by {_endpoint.Host}:{_endpoint.Port} -> {err.Code}: {err.Message}");
                     SetState(WsClientState.AuthFailed, $"{err.Code}: {err.Message}");
                     continue;
                 }
@@ -231,6 +233,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 _reassembler.Clear();
                 attempt = 0;
                 _peers = authOk.Peers ?? [];
+                AppLogger.Info("WsClient", $"Connected ({(_isLanDirect ? "LAN" : "Relay")}) to {_endpoint.Host}:{_endpoint.Port}, peers={_peers.Count}");
                 SetState(WsClientState.Ready, string.Empty);
                 PeersChanged?.Invoke(_peers);
                 Authenticated?.Invoke(authOk);
@@ -263,6 +266,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 var delaySec = BackoffSeconds[Math.Min(attempt, BackoffSeconds.Length - 1)];
                 attempt++;
                 var jitterMs = Random.Shared.Next(50, 450);
+                AppLogger.Warn("WsClient", $"Connection ({(_isLanDirect ? "LAN" : "Relay")}) to {_endpoint.Host}:{_endpoint.Port} lost; retrying in {delaySec}s: {ex.Message}");
                 SetState(WsClientState.Reconnecting, ex.Message);
                 await WaitReconnectSignalAsync(TimeSpan.FromSeconds(delaySec) + TimeSpan.FromMilliseconds(jitterMs), ct).ConfigureAwait(false);
             }
@@ -288,9 +292,11 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 pongTimeout.CancelAfter(ProtocolConstants.PongTimeoutMs);
                 await tcs.Task.WaitAsync(pongTimeout.Token).ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
             {
                 _pendingPongs.TryRemove(seq, out _);
+                if (!ct.IsCancellationRequested)
+                    AppLogger.Warn("WsClient", $"Heartbeat pong timeout/failure on {_endpoint.Host}:{_endpoint.Port}: {ex.Message}");
                 await sessionCts.CancelAsync().ConfigureAwait(false);
                 return;
             }

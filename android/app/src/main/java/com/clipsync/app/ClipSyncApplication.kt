@@ -7,6 +7,7 @@ import com.clipsync.app.clipboard.LocalCapturedClip
 import com.clipsync.app.clipboard.ShizukuClipboardBridge
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppConfigStore
+import com.clipsync.app.data.AppLogger
 import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.HistoryStore
 import com.clipsync.app.protocol.LoopGuard
@@ -32,6 +33,7 @@ class ClipSyncApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppLogger.init(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
         }
