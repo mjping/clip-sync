@@ -51,7 +51,7 @@ class ClipSyncApplication : Application() {
                 val bytes = text.toByteArray(Charsets.UTF_8)
                 if (bytes.size > ProtocolConstants.MAX_TEXT_BYTES) return@ShizukuClipboardBridge
                 val sha = SyncCrypto.sha256Hex(bytes)
-                if (loopGuard.shouldSuppress(originEventId, sha)) return@ShizukuClipboardBridge
+                if (originEventId.isNotBlank() || loopGuard.shouldSuppress(originEventId, sha)) return@ShizukuClipboardBridge
                 syncEngine.publishLocalCapture(
                     LocalCapturedClip(ProtocolConstants.KIND_TEXT, ProtocolConstants.MIME_TEXT_PLAIN, bytes, sha, text)
                 )
@@ -59,7 +59,7 @@ class ClipSyncApplication : Application() {
             onImageCaptured = { mime, bytes, originEventId ->
                 if (bytes.isEmpty() || bytes.size > ProtocolConstants.MAX_IMAGE_BYTES) return@ShizukuClipboardBridge
                 val sha = SyncCrypto.sha256Hex(bytes)
-                if (loopGuard.shouldSuppress(originEventId, sha)) return@ShizukuClipboardBridge
+                if (originEventId.isNotBlank() || loopGuard.shouldSuppress(originEventId, sha)) return@ShizukuClipboardBridge
                 syncEngine.publishLocalCapture(
                     LocalCapturedClip(ProtocolConstants.KIND_IMAGE, mime, bytes, sha, null)
                 )

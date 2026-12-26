@@ -1,5 +1,6 @@
 package com.clipsync.app
 
+import com.clipsync.app.clipboard.AndroidClipboardController
 import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.DailyFileLogger
@@ -339,6 +340,13 @@ class ProtocolVectorsTest {
         assertTrue(guard.shouldSuppress("e1", null, 2000L))
         assertTrue(guard.shouldSuppress(null, "hash1", 3000L))
         assertFalse(guard.shouldSuppress("e1", "hash1", 7000L))
+
+        // Foreground fallback dedup: permanently suppress ClipSync-origin clips and repeated same-hash clips
+        assertTrue(AndroidClipboardController.shouldSkipForegroundClip("evt-from-pc", "hash-new", "hash-old"))
+        assertTrue(AndroidClipboardController.shouldSkipForegroundClip(null, "ABCD1234", "abcd1234"))
+        assertTrue(AndroidClipboardController.shouldSkipForegroundClip("", "abcd1234", "abcd1234"))
+        assertFalse(AndroidClipboardController.shouldSkipForegroundClip(null, "hash-new", "hash-old"))
+        assertFalse(AndroidClipboardController.shouldSkipForegroundClip(null, "hash-new", null))
     }
 
     @Test

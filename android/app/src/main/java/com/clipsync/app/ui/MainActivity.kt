@@ -141,7 +141,8 @@ class MainActivity : AppCompatActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) return
         // Foreground fallback: if Shizuku is not active, check clipboard once when returning to app
-        if (!app.shizukuBridge.status.value.monitorActive && app.configStore.current.syncKey.isNotBlank()) {
+        val cfg = app.configStore.current
+        if (!app.shizukuBridge.status.value.monitorActive && cfg.syncEnabled && cfg.syncKey.isNotBlank()) {
             app.clipboardController.readForegroundClipboard()?.let { captured ->
                 app.syncEngine.publishLocalCapture(captured)
             }

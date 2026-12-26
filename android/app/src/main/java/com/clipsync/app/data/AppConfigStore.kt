@@ -129,6 +129,16 @@ class HistoryStore(context: Context) {
         }
     }
 
+    fun updateStatusIfError(eventId: String, transportLabel: String, statusLabel: String) {
+        _items.value = _items.value.map {
+            if (it.eventId == eventId && it.isError) {
+                it.copy(transportLabel = transportLabel, statusLabel = statusLabel, isError = false)
+            } else {
+                it
+            }
+        }
+    }
+
     fun clear() {
         _items.value = emptyList()
     }

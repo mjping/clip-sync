@@ -32,14 +32,48 @@ class AndroidClipboardController(
 ) {
     companion object {
         const val EXTRA_ORIGIN_EVENT_ID = "clipsync_origin_event_id"
+        private const val PREFS_CLIP_STATE = "clipsync_clip_state"
+        private const val KEY_LAST_HANDLED_SHA = "last_handled_clip_sha"
+
+        internal fun shouldSkipForegroundClip(
+            originEventId: String?,
+            sha256Hex: String?,
+            lastHandledSha: String?
+        ): Boolean {
+            if (!originEventId.isNullOrBlank()) return true
+            if (!sha256Hex.isNullOrBlank() &&
+                !lastHandledSha.isNullOrBlank() &&
+                sha256Hex.equals(lastHandledSha, ignoreCase = true)
+            ) {
+                return true
+            }
+            return false
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val clipStatePrefs = context.getSharedPreferences(PREFS_CLIP_STATE, Context.MODE_PRIVATE)
+    private val handledGate = Any()
+    @Volatile
+    private var lastHandledClipSha: String? =
+        clipStatePrefs.getString(KEY_LAST_HANDLED_SHA, null)?.takeIf { it.isNotBlank() }
+
     private val clipboardManager: ClipboardManager
         get() = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
+    fun recordHandledClipSha(sha256Hex: String?) {
+        val normalized = sha256Hex?.trim()?.lowercase().orEmpty()
+        if (normalized.isEmpty()) return
+        synchronized(handledGate) {
+            if (lastHandledClipSha == normalized) return
+            lastHandledClipSha = normalized
+        }
+        clipStatePrefs.edit().putString(KEY_LAST_HANDLED_SHA, normalized).apply()
+    }
+
     fun applyRemotePayload(payload: ClipboardPayload): File? {
         loopGuard.recordRemoteApply(payload.eventId, payload.sha256Hex)
+        recordHandledClipSha(payload.sha256Hex)
         val savedFile = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
             historyStore.saveImageFile(payload.eventId, payload.mime, payload.data)
         } else {
@@ -72,14 +106,18 @@ class AndroidClipboardController(
             runCatching {
                 val extras = PersistableBundle().apply { putString(EXTRA_ORIGIN_EVENT_ID, fakeId) }
                 if (kind == ProtocolConstants.KIND_TEXT && text != null) {
-                    loopGuard.recordRemoteApply(fakeId, SyncCrypto.sha256Hex(text))
+                    val sha = SyncCrypto.sha256Hex(text)
+                    loopGuard.recordRemoteApply(fakeId, sha)
+                    recordHandledClipSha(sha)
                     val clip = ClipData.newPlainText("ClipSync", text)
                     clip.description.extras = extras
                     clipboardManager.setPrimaryClip(clip)
                 } else if (kind == ProtocolConstants.KIND_IMAGE && !imageFilePath.isNullOrBlank()) {
                     val file = File(imageFilePath)
                     if (file.exists()) {
-                        loopGuard.recordRemoteApply(fakeId, SyncCrypto.sha256Hex(file.readBytes()))
+                        val sha = SyncCrypto.sha256Hex(file.readBytes())
+                        loopGuard.recordRemoteApply(fakeId, sha)
+                        recordHandledClipSha(sha)
                         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
                         val clip = ClipData.newUri(context.contentResolver, "ClipSync Image", uri)
                         clip.description.extras = extras
@@ -99,16 +137,22 @@ class AndroidClipboardController(
 
         val desc = clip.description
         val originId = desc?.extras?.getString(EXTRA_ORIGIN_EVENT_ID)
-        if (loopGuard.shouldSuppress(originId, null)) return null
+        val lastSha = lastHandledClipSha
+        if (shouldSkipForegroundClip(originId, null, lastSha) || loopGuard.shouldSuppress(originId, null)) {
+            return null
+        }
 
         val item = clip.getItemAt(0)
         val uri = item.uri
-        if (uri != null && !uri.toString().contains("/synced_images/")) {
+        if (uri != null) {
+            if (uri.toString().contains("/synced_images/")) return null
             val mime = resolveImageMime(desc, uri)
             if (mime != null) {
                 val bytes = readUriBounded(uri, ProtocolConstants.MAX_IMAGE_BYTES) ?: return null
                 val sha = SyncCrypto.sha256Hex(bytes)
-                if (loopGuard.shouldSuppress(originId, sha)) return null
+                if (shouldSkipForegroundClip(originId, sha, lastSha) || loopGuard.shouldSuppress(originId, sha)) {
+                    return null
+                }
                 return LocalCapturedClip(ProtocolConstants.KIND_IMAGE, mime, bytes, sha, null)
             }
         }
@@ -118,7 +162,9 @@ class AndroidClipboardController(
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size > ProtocolConstants.MAX_TEXT_BYTES) return null
         val sha = SyncCrypto.sha256Hex(bytes)
-        if (loopGuard.shouldSuppress(originId, sha)) return null
+        if (shouldSkipForegroundClip(originId, sha, lastSha) || loopGuard.shouldSuppress(originId, sha)) {
+            return null
+        }
 
         return LocalCapturedClip(ProtocolConstants.KIND_TEXT, ProtocolConstants.MIME_TEXT_PLAIN, bytes, sha, text)
     }

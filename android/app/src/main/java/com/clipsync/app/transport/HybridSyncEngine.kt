@@ -321,6 +321,9 @@ class HybridSyncEngine(
     }
 
     fun publishLocalCapture(captured: LocalCapturedClip) {
+        val config = configStore.current
+        if (!config.syncEnabled || keys == null) return
+        clipboardController.recordHandledClipSha(captured.sha256Hex)
         scope.launch { publishLocalCaptureSuspend(captured) }
     }
 
@@ -590,7 +593,7 @@ class HybridSyncEngine(
                 emitStatus()
                 emitDiscoveredDevices()
             },
-            onAuthenticated = { authOk -> handleAuthenticated(client, authOk, config) },
+            onAuthenticated = { authOk -> handleAuthenticated(client, authOk, config, transportLabel) },
             onEnvelopeReceived = { env ->
                 handleIncomingEnvelope(env, transportLabel) { ackJson ->
                     client.sendControlJson(ackJson)
@@ -650,7 +653,12 @@ class HybridSyncEngine(
         )
     }
 
-    private fun handleAuthenticated(client: ManagedWsClient, authOk: AuthOkMessage, config: AppConfig) {
+    private fun handleAuthenticated(
+        client: ManagedWsClient,
+        authOk: AuthOkMessage,
+        config: AppConfig,
+        transportLabel: String
+    ) {
         val remoteLatest = authOk.latestMeta
         val localLatest = synchronized(latestGate) { latestEnvelope }
 
@@ -670,7 +678,9 @@ class HybridSyncEngine(
             (remoteLatest == null || localLatest.ts > remoteLatest.ts) &&
             System.currentTimeMillis() - localLatest.ts <= 30 * 60 * 1000L
         ) {
-            client.sendEnvelope(localLatest, excludeDeviceIds = null, isBackfill = false)
+            if (client.sendEnvelope(localLatest, excludeDeviceIds = null, isBackfill = false)) {
+                historyStore.updateStatusIfError(localLatest.eventId, transportLabel, "重连已补发")
+            }
         }
     }
 
