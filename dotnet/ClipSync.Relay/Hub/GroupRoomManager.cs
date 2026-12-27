@@ -331,11 +331,30 @@ public sealed class GroupRoomManager
     {
         GroupRoom room;
         RelayPeerSession? replaced = null;
+        List<(GroupRoom OldRoom, RelayPeerSession OldSession)> evictedFromOtherRooms = [];
         List<PeerInfo> otherPeers;
         LatestItemMeta? latestMeta;
 
         lock (_globalGate)
         {
+            // Immediately evict any lingering session of the same device in other rooms
+            // so switching rooms never leaves a ghost 1-peer room in the lobby.
+            foreach (var candidate in _rooms.Values)
+            {
+                if (string.Equals(candidate.GroupId, session.GroupId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                lock (candidate.Gate)
+                {
+                    if (candidate.Peers.TryGetValue(session.DeviceId, out var lingering))
+                    {
+                        candidate.Peers.Remove(session.DeviceId);
+                        candidate.LastActivityUtc = DateTimeOffset.UtcNow;
+                        evictedFromOtherRooms.Add((candidate, lingering));
+                    }
+                }
+            }
+
             if (!_rooms.TryGetValue(session.GroupId, out room!))
             {
                 if (_rooms.Count >= _options.MaxGroups)
@@ -390,6 +409,14 @@ public sealed class GroupRoomManager
 
                 latestMeta = GetValidLatestLocked(room)?.Envelope.ToLatestMeta();
             }
+        }
+
+        foreach (var (oldRoom, oldSession) in evictedFromOtherRooms)
+        {
+            _logger.LogInformation("Evicting stale session {OldSession} for device {DeviceId} from previous group {OldGroup} after switching to {NewGroup}",
+                oldSession.SessionId, session.DeviceId, oldRoom.GroupId[..8], session.GroupId[..8]);
+            await oldSession.Connection.TryCloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "switched_room").ConfigureAwait(false);
+            await BroadcastPeersAsync(oldRoom, excludeDeviceId: null, CancellationToken.None).ConfigureAwait(false);
         }
 
         if (replaced is not null)

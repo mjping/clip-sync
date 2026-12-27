@@ -1404,6 +1404,9 @@ class MainActivity : AppCompatActivity() {
                         val err = res.errorMessage ?: "房间密码错误"
                         if (err.contains("密码错误") || err.contains("不匹配")) {
                             showJoinLobbyRoomDialog(room, initialError = "本地记住的密码已不匹配，请输入新密码")
+                        } else if (err.contains("已关闭") || err.contains("无人在线")) {
+                            val switched = app.configStore.current.withSwitchedSavedRoom(remembered)
+                            savePairing(switched, toastMsg = "已直接进入房间「${switched.roomName}」")
                         } else {
                             Toast.makeText(this@MainActivity, "直接进入「${room.roomName}」失败：$err", Toast.LENGTH_LONG).show()
                         }

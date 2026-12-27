@@ -570,6 +570,31 @@ public class RelayIntegrationTests
         Assert.Equal("薄荷工坊", renameOk.RoomName);
     }
 
+    [Fact]
+    public async Task RoomLobby_SwitchRoom_ImmediatelyEvictsOldRoomSession()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        var roomAKeys = SyncCrypto.DeriveKeys("room-a-switch-evict-key");
+        var roomBKeys = SyncCrypto.DeriveKeys("room-b-switch-evict-key");
+
+        // Same deviceId connects to Room A (alone), then opens a new connection to Room B
+        // BEFORE the old socket in Room A has finished closing.
+        await using var oldSession = await ConnectAndAuthAsync(
+            factory, roomAKeys, "win-same-device", "PC", ProtocolConstants.PlatformWindows,
+            roomName: "暖阳盒子", roomVisible: true);
+
+        await using var newSession = await ConnectAndAuthAsync(
+            factory, roomBKeys, "win-same-device", "PC", ProtocolConstants.PlatformWindows,
+            roomName: "墨香茶室", roomVisible: true);
+
+        // Immediately listing rooms must NOT contain the stale ghost Room A.
+        await newSession.Conn.SendControlAsync(ListRoomsMessage.Create(), CancellationToken.None);
+        var list = await ExpectControlAsync<RoomsListMessage>(newSession.Conn, "rooms_list");
+        Assert.Single(list.Rooms);
+        Assert.Equal("墨香茶室", list.Rooms[0].RoomName);
+        Assert.Equal(1, list.Rooms[0].PeerCount);
+    }
+
     private sealed record ConnectedPeer(WebSocketConnection Conn, AuthOkMessage AuthOk) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Conn.DisposeAsync();

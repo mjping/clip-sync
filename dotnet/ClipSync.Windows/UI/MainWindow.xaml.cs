@@ -1521,6 +1521,12 @@ public partial class MainWindow : Window
                 {
                     fallbackError = "本地记住的密码已不匹配，请输入新密码";
                 }
+                else if (err.Contains("已关闭", StringComparison.Ordinal) || err.Contains("无人在线", StringComparison.Ordinal))
+                {
+                    // This is a room already saved in "我的房间" whose last peer just left — re-enter it directly.
+                    SwitchSavedRoomRequested?.Invoke(remembered);
+                    return;
+                }
                 else
                 {
                     ShowNotice($"直接进入「{room.RoomName}」失败：{err}");
