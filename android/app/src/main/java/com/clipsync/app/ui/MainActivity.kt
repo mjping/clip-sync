@@ -46,6 +46,8 @@ import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.SavedRoom
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
+import com.clipsync.app.databinding.BottomSheetHistoryActionsBinding
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.RelayUrlNormalizer
@@ -58,8 +60,11 @@ import com.clipsync.app.transport.LobbyRoomItem
 import com.clipsync.app.transport.RelayStatusLevel
 import com.clipsync.app.transport.ScannedLanDevice
 import com.clipsync.app.transport.StatusLevel
+import com.clipsync.app.update.AppUpdateManager
+import com.clipsync.app.update.UpdateCheckResult
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -103,6 +108,25 @@ class MainActivity : AppCompatActivity() {
     private var activeRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
     private var onlineFileTargets: List<FileTargetDevice> = emptyList()
     private var selectedFileTargetId: String = ""
+    private val appUpdateManager = AppUpdateManager()
+    private var latestUpdateCheck: UpdateCheckResult? = null
+    private var downloadedUpdateApk: File? = null
+    private var updateInProgress: Boolean = false
+    private var pendingInstallAfterPermission: Boolean = false
+    private var updateJob: Job? = null
+
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (!pendingInstallAfterPermission) return@registerForActivityResult
+        pendingInstallAfterPermission = false
+        val apk = downloadedUpdateApk
+        if (apk != null && apk.exists() && appUpdateManager.canInstallPackages(this)) {
+            launchApkInstaller(apk)
+        } else if (apk != null && apk.exists()) {
+            Toast.makeText(this, "尚未授予安装未知应用权限，可再次点击按钮授权", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -153,7 +177,12 @@ class MainActivity : AppCompatActivity() {
         loadConfigIntoUi(app.configStore.current)
         setupButtons()
         refreshKeepAliveUi()
+        renderIdleUpdateUi()
         observeState()
+        lifecycleScope.launch {
+            delay(8_000L)
+            checkAppUpdate(manual = false)
+        }
     }
 
     override fun onResume() {
@@ -332,20 +361,63 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showHistoryItemActionMenu(item: SyncHistoryItem) {
-        val rawTitle = if (item.kind == ProtocolConstants.KIND_IMAGE) "图片记录" else item.previewText.trim()
-        val title = if (rawTitle.length > 26) rawTitle.substring(0, 26) + "…" else rawTitle.ifBlank { "剪贴板记录" }
-        val pinLabel = if (item.isPinned) "取消置顶" else "置顶记录"
-        val items = arrayOf("复制内容", pinLabel, "删除记录（同房在线设备同步移除）")
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> copyHistoryItemLocally(item)
-                    1 -> togglePinHistoryItem(item)
-                    2 -> requestDeleteHistoryItem(item)
-                }
-            }
-            .show()
+        val sheetBinding = BottomSheetHistoryActionsBinding.inflate(layoutInflater)
+        val dialog = BottomSheetDialog(this)
+        dialog.setContentView(sheetBinding.root)
+        dialog.setOnShowListener {
+            dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+                ?.setBackgroundColor(Color.TRANSPARENT)
+        }
+
+        val isImage = item.kind == ProtocolConstants.KIND_IMAGE
+        val (kindLabel, kindBgRes, kindFgRes) = when {
+            isImage -> Triple("图片", R.color.violet_soft, R.color.violet_text)
+            item.hasRtf -> Triple("富文本", R.color.blue_soft, R.color.blue_text)
+            item.hasHtml -> Triple("HTML", R.color.blue_soft, R.color.blue_text)
+            else -> Triple("文本", R.color.slate_soft, R.color.slate_text)
+        }
+        sheetBinding.tvSheetKind.text = kindLabel
+        sheetBinding.tvSheetKind.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, kindBgRes))
+        sheetBinding.tvSheetKind.setTextColor(ContextCompat.getColor(this, kindFgRes))
+        sheetBinding.tvSheetPinned.visibility = if (item.isPinned) View.VISIBLE else View.GONE
+
+        val timeStr = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+            .format(java.util.Date(item.timeMillis))
+        sheetBinding.tvSheetMeta.text = "${item.senderName} · $timeStr"
+        sheetBinding.tvSheetPreview.text = if (isImage) {
+            "图片（${com.clipsync.app.data.FileTransferStore.formatSize(item.byteSize.toLong())}）"
+        } else {
+            item.previewText.trim().ifBlank { "空文本" }
+        }
+
+        if (item.isPinned) {
+            sheetBinding.tvSheetPinTitle.text = "取消置顶"
+            sheetBinding.tvSheetPinSubtitle.text = "恢复按复制时间排序与自动过期"
+            sheetBinding.iconSheetPinBg.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_emerald_soft))
+            sheetBinding.ivSheetPinIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_emerald_text))
+        } else {
+            sheetBinding.tvSheetPinTitle.text = "置顶此记录"
+            sheetBinding.tvSheetPinSubtitle.text = "不受自动过期与清空历史影响"
+            sheetBinding.iconSheetPinBg.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.slate_soft))
+            sheetBinding.ivSheetPinIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.slate_text))
+        }
+
+        sheetBinding.btnSheetCopy.setOnClickListener {
+            dialog.dismiss()
+            copyHistoryItemLocally(item)
+        }
+        sheetBinding.btnSheetPin.setOnClickListener {
+            dialog.dismiss()
+            togglePinHistoryItem(item)
+        }
+        sheetBinding.btnSheetDelete.setOnClickListener {
+            dialog.dismiss()
+            requestDeleteHistoryItem(item)
+        }
+        sheetBinding.btnSheetCancel.setOnClickListener {
+            dialog.dismiss()
+        }
+        dialog.show()
     }
 
     private fun requestDeleteHistoryItem(item: SyncHistoryItem) {
@@ -622,6 +694,9 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnSettingsAutoStart.setOnClickListener {
             openAutoStartSettingsPage()
+        }
+        binding.btnAppUpdateAction.setOnClickListener {
+            handleAppUpdateActionClick()
         }
         binding.btnGuideAutoStartConfirm.setOnClickListener {
             app.configStore.setAutoStartConfirmed(true)
@@ -2069,6 +2144,198 @@ class MainActivity : AppCompatActivity() {
     }
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    private fun resolveEffectiveRelayUrlForUpdate(): String? {
+        val cfg = app.configStore.current
+        if (!cfg.relayEnabled || cfg.relayUrl.isBlank()) return null
+        return RelayUrlNormalizer.normalize(cfg.relayUrl).getOrNull()
+    }
+
+    private fun renderIdleUpdateUi() {
+        binding.tvAppVersionBadge.text = "v${appUpdateManager.currentVersion}"
+        binding.tvUpdateStatus.text = "支持应用内检查与安全校验升级（优先经中转站加速）"
+        binding.progressAppUpdate.visibility = View.GONE
+        applyUpdateButtonStyle(text = "检查更新", enabled = true, emphasized = false)
+    }
+
+    private fun applyUpdateButtonStyle(text: String, enabled: Boolean, emphasized: Boolean) {
+        binding.btnAppUpdateAction.text = text
+        binding.btnAppUpdateAction.isEnabled = enabled
+        binding.btnAppUpdateAction.alpha = if (enabled) 1f else 0.55f
+        val bgColor = ContextCompat.getColor(
+            this,
+            if (emphasized) R.color.accent_emerald else R.color.accent_emerald_soft
+        )
+        val textColor = if (emphasized) Color.WHITE else ContextCompat.getColor(this, R.color.accent_emerald_text)
+        binding.btnAppUpdateAction.backgroundTintList = ColorStateList.valueOf(bgColor)
+        binding.btnAppUpdateAction.setTextColor(textColor)
+    }
+
+    private fun handleAppUpdateActionClick() {
+        if (updateInProgress) return
+        val downloaded = downloadedUpdateApk
+        if (downloaded != null && downloaded.exists()) {
+            triggerApkInstall(downloaded)
+            return
+        }
+        val available = latestUpdateCheck?.takeIf { it.isAvailable }
+        if (available != null) {
+            startDownloadUpdate(available)
+            return
+        }
+        checkAppUpdate(manual = true)
+    }
+
+    private fun checkAppUpdate(manual: Boolean) {
+        if (updateInProgress) return
+        updateInProgress = true
+        binding.tvAppVersionBadge.text = "v${appUpdateManager.currentVersion}"
+        if (manual) {
+            binding.tvUpdateStatus.text = "正在检查新版本..."
+            binding.progressAppUpdate.visibility = View.GONE
+            applyUpdateButtonStyle(text = "检查中...", enabled = false, emphasized = false)
+        }
+
+        val relayUrl = resolveEffectiveRelayUrlForUpdate()
+        updateJob?.cancel()
+        updateJob = lifecycleScope.launch {
+            try {
+                val res = appUpdateManager.checkForUpdate(relayUrl)
+                if (res.errorMessage != null) {
+                    latestUpdateCheck = null
+                    if (manual) {
+                        binding.tvUpdateStatus.text = res.errorMessage
+                        applyUpdateButtonStyle(text = "重试检查", enabled = true, emphasized = false)
+                        Toast.makeText(this@MainActivity, res.errorMessage, Toast.LENGTH_LONG).show()
+                    }
+                    return@launch
+                }
+
+                if (res.isAvailable && !res.latestVersion.isNullOrBlank()) {
+                    latestUpdateCheck = res
+                    downloadedUpdateApk = null
+                    val sourceHint = if (res.viaRelay) "经中转站加速" else "GitHub 发布源"
+                    val sizeHint = if (res.sizeBytes > 0L) " · ${formatCompactBytes(res.sizeBytes)}" else ""
+                    binding.tvUpdateStatus.text = "发现新版本 v${res.latestVersion}$sizeHint（$sourceHint），下载后将校验 SHA-256 并覆盖安装"
+                    binding.progressAppUpdate.visibility = View.GONE
+                    applyUpdateButtonStyle(text = "下载 v${res.latestVersion}", enabled = true, emphasized = true)
+                    if (manual) {
+                        Toast.makeText(this@MainActivity, "发现新版本 v${res.latestVersion}", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    latestUpdateCheck = null
+                    downloadedUpdateApk = null
+                    if (manual) {
+                        val verText = res.latestVersion?.let { "（最新 v$it）" }.orEmpty()
+                        binding.tvUpdateStatus.text = "当前已是最新版本 v${res.currentVersion}$verText"
+                        binding.progressAppUpdate.visibility = View.GONE
+                        applyUpdateButtonStyle(text = "检查更新", enabled = true, emphasized = false)
+                        Toast.makeText(this@MainActivity, "当前已是最新版本", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } finally {
+                updateInProgress = false
+            }
+        }
+    }
+
+    private fun startDownloadUpdate(check: UpdateCheckResult) {
+        if (updateInProgress) return
+        updateInProgress = true
+        val ver = check.latestVersion.orEmpty()
+        binding.tvUpdateStatus.text = "正在下载 v$ver 安装包..."
+        binding.progressAppUpdate.visibility = View.VISIBLE
+        binding.progressAppUpdate.progress = 0
+        applyUpdateButtonStyle(text = "下载中 0%", enabled = false, emphasized = true)
+
+        val relayUrl = resolveEffectiveRelayUrlForUpdate()
+        updateJob?.cancel()
+        updateJob = lifecycleScope.launch {
+            try {
+                val res = appUpdateManager.downloadAndVerifyApk(
+                    context = this@MainActivity,
+                    check = check,
+                    effectiveRelayUrl = relayUrl
+                ) { pct, downloaded, total ->
+                    runOnUiThread {
+                        binding.progressAppUpdate.progress = pct
+                        val sizePart = if (total > 0L) {
+                            "${formatCompactBytes(downloaded)} / ${formatCompactBytes(total)}"
+                        } else {
+                            formatCompactBytes(downloaded)
+                        }
+                        binding.tvUpdateStatus.text = "正在下载 v$ver（$sizePart）..."
+                        applyUpdateButtonStyle(text = "下载中 $pct%", enabled = false, emphasized = true)
+                    }
+                }
+
+                res.onSuccess { apkFile ->
+                    downloadedUpdateApk = apkFile
+                    binding.progressAppUpdate.visibility = View.GONE
+                    binding.tvUpdateStatus.text = "v$ver 已下载并通过 SHA-256 校验，点击下方按钮立即安装"
+                    applyUpdateButtonStyle(text = "立即安装 v$ver", enabled = true, emphasized = true)
+                    triggerApkInstall(apkFile)
+                }.onFailure { err ->
+                    downloadedUpdateApk = null
+                    binding.progressAppUpdate.visibility = View.GONE
+                    val msg = err.message ?: "下载失败"
+                    binding.tvUpdateStatus.text = "下载更新失败：$msg"
+                    applyUpdateButtonStyle(text = "重新下载 v$ver", enabled = true, emphasized = true)
+                    Toast.makeText(this@MainActivity, "下载更新失败：$msg", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                updateInProgress = false
+            }
+        }
+    }
+
+    private fun triggerApkInstall(apkFile: File) {
+        if (!apkFile.exists()) {
+            downloadedUpdateApk = null
+            binding.tvUpdateStatus.text = "安装包缓存已失效，请重新下载"
+            val ver = latestUpdateCheck?.latestVersion
+            applyUpdateButtonStyle(
+                text = if (!ver.isNullOrBlank()) "下载 v$ver" else "检查更新",
+                enabled = true,
+                emphasized = !ver.isNullOrBlank()
+            )
+            return
+        }
+        if (!appUpdateManager.canInstallPackages(this)) {
+            AlertDialog.Builder(this)
+                .setTitle("需要允许安装应用")
+                .setMessage("系统要求先在设置中允许 ClipSync「安装未知应用」，授权返回后将自动打开安装界面。")
+                .setPositiveButton("去授权") { _, _ ->
+                    pendingInstallAfterPermission = true
+                    runCatching {
+                        installPermissionLauncher.launch(appUpdateManager.buildUnknownSourcesSettingsIntent(this))
+                    }.onFailure {
+                        pendingInstallAfterPermission = false
+                        Toast.makeText(this, "无法打开权限设置页，请在系统设置中开启安装未知应用权限", Toast.LENGTH_LONG).show()
+                    }
+                }
+                .setNegativeButton("稍后", null)
+                .show()
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        runCatching {
+            startActivity(appUpdateManager.buildInstallIntent(this, apkFile))
+        }.onFailure { err ->
+            Toast.makeText(this, "无法拉起系统安装器：${err.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun formatCompactBytes(bytes: Long): String {
+        if (bytes < 1024L) return "${bytes}B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1fKB", kb)
+        val mb = kb / 1024.0
+        return String.format(java.util.Locale.US, "%.1fMB", mb)
+    }
 
     private fun handleShizukuActionClick() {
         app.shizukuBridge.refreshAndBind()

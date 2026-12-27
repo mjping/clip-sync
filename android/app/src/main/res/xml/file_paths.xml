@@ -3,4 +3,5 @@
     <files-path name="synced_images" path="synced_images/" />
     <files-path name="received_files" path="received_files/" />
     <files-path name="logs" path="logs/" />
+    <cache-path name="updates" path="updates/" />
 </paths>

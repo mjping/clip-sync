@@ -1,0 +1,431 @@
+package com.clipsync.app.update
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import com.clipsync.app.BuildConfig
+import com.clipsync.app.data.AppLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URI
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+
+/**
+ * 统一发布清单（latest.json）顶层结构。
+ *
+ * @property version 目标语义化版本号（不含 v 前缀）
+ * @property tag Git 标签名称
+ * @property publishedAt 发布时间（UTC ISO-8601）
+ * @property notes 简要更新说明
+ * @property android Android 安装包元信息
+ */
+@Serializable
+data class ReleaseManifest(
+    val version: String = "",
+    val tag: String = "",
+    val publishedAt: String = "",
+    val notes: String = "",
+    val android: AndroidReleaseAsset? = null
+)
+
+/**
+ * 清单中的 Android 安装包元信息。
+ *
+ * @property versionCode 目标 Android versionCode
+ * @property fileName APK 文件名
+ * @property sha256 APK 文件 SHA-256 十六进制摘要
+ * @property sizeBytes APK 文件字节大小
+ */
+@Serializable
+data class AndroidReleaseAsset(
+    val versionCode: Int = 0,
+    val fileName: String = AppUpdateManager.DEFAULT_APK_FILE_NAME,
+    val sha256: String = "",
+    val sizeBytes: Long = 0L
+)
+
+/**
+ * Android 端更新检查结果。
+ *
+ * @property isAvailable 是否存在更高版本可供更新
+ * @property currentVersion 当前已安装版本名
+ * @property currentVersionCode 当前已安装 versionCode
+ * @property latestVersion 远端最新版本号
+ * @property latestVersionCode 远端最新 versionCode
+ * @property releaseNotes 远端更新说明
+ * @property apkFileName 待下载 APK 文件名
+ * @property expectedSha256 期望的 SHA-256 校验值
+ * @property sizeBytes 预期 APK 大小
+ * @property sourceBaseUrl 命中清单的下载源前缀
+ * @property viaRelay 是否命中中转站更新代理
+ * @property errorMessage 全部源失败时的提示信息
+ */
+data class UpdateCheckResult(
+    val isAvailable: Boolean,
+    val currentVersion: String,
+    val currentVersionCode: Int,
+    val latestVersion: String? = null,
+    val latestVersionCode: Int? = null,
+    val releaseNotes: String? = null,
+    val apkFileName: String = AppUpdateManager.DEFAULT_APK_FILE_NAME,
+    val expectedSha256: String? = null,
+    val sizeBytes: Long = 0L,
+    val sourceBaseUrl: String? = null,
+    val viaRelay: Boolean = false,
+    val errorMessage: String? = null
+)
+
+/**
+ * 更新下载源候选条目。
+ *
+ * @property baseUrl 以 `/` 结尾的下载目录基地址
+ * @property viaRelay 是否为中转站代理加速源
+ */
+data class UpdateSourceCandidate(
+    val baseUrl: String,
+    val viaRelay: Boolean
+)
+
+/**
+ * Android 端应用内更新管理器。
+ *
+ * 优先请求已配置中转站的 `/updates/` 代理缓存接口，失败时自动回退至 GitHub Releases；
+ * 下载完成后执行 SHA-256 完整性校验，再通过 FileProvider 调起系统安装器完成覆盖升级。
+ */
+class AppUpdateManager(
+    private val githubDownloadBase: String = DEFAULT_GITHUB_DOWNLOAD_BASE
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private val manifestClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private val downloadClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    val currentVersion: String
+        get() = BuildConfig.VERSION_NAME
+
+    val currentVersionCode: Int
+        get() = BuildConfig.VERSION_CODE
+
+    /**
+     * 检查远端是否有可用的新版本。
+     *
+     * @param effectiveRelayUrl 当前生效的规范化中转 WebSocket 地址（为空时直接访问 GitHub）
+     */
+    suspend fun checkForUpdate(effectiveRelayUrl: String?): UpdateCheckResult = withContext(Dispatchers.IO) {
+        val candidates = buildCandidateSources(effectiveRelayUrl, githubDownloadBase)
+        var lastError: String? = null
+
+        for (candidate in candidates) {
+            val manifestUrl = "${candidate.baseUrl}latest.json"
+            val req = Request.Builder()
+                .url(manifestUrl)
+                .header("Cache-Control", "no-cache")
+                .header("User-Agent", "ClipSync-Android/$currentVersion")
+                .get()
+                .build()
+            try {
+                manifestClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        lastError = "HTTP ${resp.code}"
+                        return@use
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    if (body.isBlank()) {
+                        lastError = "更新清单为空"
+                        return@use
+                    }
+                    val manifest = json.decodeFromString(ReleaseManifest.serializer(), body)
+                    val remoteVersion = manifest.version.trim().trimStart('v', 'V')
+                    if (remoteVersion.isBlank()) {
+                        lastError = "更新清单缺少版本号"
+                        return@use
+                    }
+                    val androidAsset = manifest.android
+                    val remoteCode = androidAsset?.versionCode ?: 0
+                    val available = isRemoteVersionNewer(
+                        remoteVersion = remoteVersion,
+                        remoteVersionCode = remoteCode,
+                        localVersion = currentVersion,
+                        localVersionCode = currentVersionCode
+                    )
+                    return@withContext UpdateCheckResult(
+                        isAvailable = available,
+                        currentVersion = currentVersion,
+                        currentVersionCode = currentVersionCode,
+                        latestVersion = remoteVersion,
+                        latestVersionCode = remoteCode.takeIf { it > 0 },
+                        releaseNotes = manifest.notes.trim().ifBlank { null },
+                        apkFileName = androidAsset?.fileName?.trim()?.ifBlank { DEFAULT_APK_FILE_NAME }
+                            ?: DEFAULT_APK_FILE_NAME,
+                        expectedSha256 = androidAsset?.sha256?.trim()?.lowercase()?.ifBlank { null },
+                        sizeBytes = androidAsset?.sizeBytes ?: 0L,
+                        sourceBaseUrl = candidate.baseUrl,
+                        viaRelay = candidate.viaRelay
+                    )
+                }
+            } catch (ex: Exception) {
+                lastError = ex.message ?: ex.javaClass.simpleName
+                AppLogger.warn("AppUpdate", "check failed from ${candidate.baseUrl}: $lastError")
+            }
+        }
+
+        UpdateCheckResult(
+            isAvailable = false,
+            currentVersion = currentVersion,
+            currentVersionCode = currentVersionCode,
+            errorMessage = "检查更新失败：${lastError ?: "网络不可达"}"
+        )
+    }
+
+    /**
+     * 下载目标 APK 并执行 SHA-256 完整性校验，成功后返回本地缓存文件。
+     */
+    suspend fun downloadAndVerifyApk(
+        context: Context,
+        check: UpdateCheckResult,
+        effectiveRelayUrl: String?,
+        onProgress: (percent: Int, downloadedBytes: Long, totalBytes: Long) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val fileName = sanitizeApkFileName(check.apkFileName)
+        val candidates = buildOrderedDownloadSources(check.sourceBaseUrl, effectiveRelayUrl, githubDownloadBase)
+
+        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        cleanupOldUpdates(updatesDir)
+
+        val safeVersion = (check.latestVersion ?: "latest").replace(Regex("[^0-9A-Za-z._-]"), "_")
+        val targetFile = File(updatesDir, "ClipSync-$safeVersion.apk")
+        val partFile = File(updatesDir, "ClipSync-$safeVersion.apk.part")
+        var lastErr = "下载失败"
+
+        for (candidate in candidates) {
+            val downloadUrl = "${candidate.baseUrl}$fileName"
+            val req = Request.Builder()
+                .url(downloadUrl)
+                .header("User-Agent", "ClipSync-Android/$currentVersion")
+                .get()
+                .build()
+            try {
+                downloadClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        lastErr = "HTTP ${resp.code}"
+                        return@use
+                    }
+                    val body = resp.body ?: run {
+                        lastErr = "响应体为空"
+                        return@use
+                    }
+                    val totalBytes = body.contentLength().takeIf { it > 0L } ?: check.sizeBytes
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var downloaded = 0L
+                    var lastReportedPct = -1
+                    var lastReportTimeMs = 0L
+
+                    if (partFile.exists()) partFile.delete()
+                    FileOutputStream(partFile).use { fos ->
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                fos.write(buf, 0, read)
+                                digest.update(buf, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                val pct = if (totalBytes > 0L) {
+                                    ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                } else {
+                                    0
+                                }
+                                if (pct != lastReportedPct && (now - lastReportTimeMs >= 120L || pct == 100)) {
+                                    lastReportedPct = pct
+                                    lastReportTimeMs = now
+                                    onProgress(pct, downloaded, totalBytes)
+                                }
+                            }
+                            fos.flush()
+                        }
+                    }
+
+                    if (downloaded <= 0L) {
+                        partFile.delete()
+                        lastErr = "下载文件为空"
+                        return@use
+                    }
+
+                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                    val expectedSha = check.expectedSha256?.trim()?.lowercase()
+                    if (!expectedSha.isNullOrBlank() && actualSha != expectedSha) {
+                        partFile.delete()
+                        lastErr = "安装包 SHA-256 校验不一致"
+                        AppLogger.warn("AppUpdate", "sha mismatch from $downloadUrl: actual=$actualSha expected=$expectedSha")
+                        return@use
+                    }
+
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.copyTo(targetFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    onProgress(100, downloaded, totalBytes.coerceAtLeast(downloaded))
+                    return@withContext Result.success(targetFile)
+                }
+            } catch (ex: Exception) {
+                partFile.delete()
+                lastErr = ex.message ?: ex.javaClass.simpleName
+                AppLogger.warn("AppUpdate", "download failed from $downloadUrl: $lastErr")
+            }
+        }
+
+        Result.failure(IllegalStateException(lastErr))
+    }
+
+    /** 检查当前应用是否已获得“安装未知应用”系统权限。 */
+    fun canInstallPackages(context: Context): Boolean = context.packageManager.canRequestPackageInstalls()
+
+    /** 构造跳转系统“允许安装未知应用”设置页的 Intent。 */
+    fun buildUnknownSourcesSettingsIntent(context: Context): Intent =
+        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+
+    /** 通过 FileProvider 构造调起系统 APK 安装器的 Intent。 */
+    fun buildInstallIntent(context: Context, apkFile: File): Intent {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+        return Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    private fun cleanupOldUpdates(updatesDir: File) {
+        updatesDir.listFiles()?.forEach { file ->
+            runCatching { file.delete() }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_APK_FILE_NAME = "ClipSync-Android.apk"
+        const val DEFAULT_GITHUB_DOWNLOAD_BASE = "https://github.com/mjping/clip-sync/releases/latest/download/"
+
+        /**
+         * 将规范化后的中转 WebSocket 地址（`ws://` / `wss://`）转换为对应的 HTTP 更新代理基地址 `/updates/`。
+         */
+        fun deriveRelayUpdatesBaseUrl(effectiveRelayUrl: String?): String? {
+            val raw = effectiveRelayUrl?.trim().orEmpty()
+            if (raw.isBlank()) return null
+            val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+            val httpScheme = when (uri.scheme?.lowercase()) {
+                "ws", "http" -> "http"
+                "wss", "https" -> "https"
+                else -> return null
+            }
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+            val portPart = if (uri.port > 0 &&
+                !((httpScheme == "http" && uri.port == 80) || (httpScheme == "https" && uri.port == 443))
+            ) {
+                ":${uri.port}"
+            } else {
+                ""
+            }
+            val rawPath = uri.path.orEmpty().trimEnd('/')
+            val prefixPath = when {
+                rawPath.equals("/ws", ignoreCase = true) -> ""
+                rawPath.endsWith("/ws", ignoreCase = true) -> rawPath.dropLast(3)
+                else -> rawPath
+            }
+            return "$httpScheme://$host$portPart$prefixPath/updates/"
+        }
+
+        /** 构建有序的更新源列表：优先中转站代理，其次 GitHub Releases。 */
+        fun buildCandidateSources(
+            effectiveRelayUrl: String?,
+            githubDownloadBase: String = DEFAULT_GITHUB_DOWNLOAD_BASE
+        ): List<UpdateSourceCandidate> {
+            val list = mutableListOf<UpdateSourceCandidate>()
+            deriveRelayUpdatesBaseUrl(effectiveRelayUrl)?.let { relayBase ->
+                list += UpdateSourceCandidate(relayBase, viaRelay = true)
+            }
+            val normalizedGithub = if (githubDownloadBase.endsWith("/")) githubDownloadBase else "$githubDownloadBase/"
+            if (list.none { it.baseUrl.equals(normalizedGithub, ignoreCase = true) }) {
+                list += UpdateSourceCandidate(normalizedGithub, viaRelay = false)
+            }
+            return list
+        }
+
+        internal fun buildOrderedDownloadSources(
+            preferredBaseUrl: String?,
+            effectiveRelayUrl: String?,
+            githubDownloadBase: String = DEFAULT_GITHUB_DOWNLOAD_BASE
+        ): List<UpdateSourceCandidate> {
+            val defaults = buildCandidateSources(effectiveRelayUrl, githubDownloadBase)
+            val preferred = preferredBaseUrl?.trim()?.takeIf { it.isNotBlank() } ?: return defaults
+            val hit = defaults.firstOrNull { it.baseUrl.equals(preferred, ignoreCase = true) }
+                ?: UpdateSourceCandidate(
+                    if (preferred.endsWith("/")) preferred else "$preferred/",
+                    viaRelay = !preferred.contains("github.com", ignoreCase = true)
+                )
+            return listOf(hit) + defaults.filterNot { it.baseUrl.equals(hit.baseUrl, ignoreCase = true) }
+        }
+
+        /** 判断远端发布版本是否高于本地已安装版本。 */
+        fun isRemoteVersionNewer(
+            remoteVersion: String,
+            remoteVersionCode: Int,
+            localVersion: String,
+            localVersionCode: Int
+        ): Boolean {
+            val semVerCmp = compareSemVer(remoteVersion, localVersion)
+            if (semVerCmp > 0) return true
+            if (semVerCmp < 0) return false
+            return remoteVersionCode > 0 && localVersionCode > 0 && remoteVersionCode > localVersionCode
+        }
+
+        /** 比较两个语义化版本号（如 `2.1.0` 与 `2.0.0`），返回值 `> 0` 表示 `left` 更新。 */
+        fun compareSemVer(left: String, right: String): Int {
+            val a = parseSemVerParts(left)
+            val b = parseSemVerParts(right)
+            for (i in 0 until 3) {
+                if (a[i] != b[i]) return a[i].compareTo(b[i])
+            }
+            val aPre = left.substringAfter('-', "")
+            val bPre = right.substringAfter('-', "")
+            if (aPre.isEmpty() && bPre.isNotEmpty()) return 1
+            if (aPre.isNotEmpty() && bPre.isEmpty()) return -1
+            return aPre.compareTo(bPre, ignoreCase = true)
+        }
+
+        private fun parseSemVerParts(raw: String): IntArray {
+            val core = raw.trim().trimStart('v', 'V').substringBefore('-').substringBefore('+')
+            val parts = core.split('.')
+            return IntArray(3) { idx ->
+                parts.getOrNull(idx)?.toIntOrNull() ?: 0
+            }
+        }
+
+        private fun sanitizeApkFileName(name: String): String {
+            val cleaned = name.trim().substringAfterLast('/').substringAfterLast('\\')
+            return if (cleaned.endsWith(".apk", ignoreCase = true) && cleaned.matches(Regex("[A-Za-z0-9._-]+"))) {
+                cleaned
+            } else {
+                DEFAULT_APK_FILE_NAME
+            }
+        }
+    }
+}

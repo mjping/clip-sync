@@ -1,12 +1,18 @@
+using System.Net;
+using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Text.Json;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Sync;
 using ClipSync.Protocol.Transport;
 using ClipSync.Protocol.Wire;
 using ClipSync.Relay;
+using ClipSync.Relay.Hub;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace ClipSync.Relay.Tests;
@@ -737,6 +743,116 @@ public class RelayIntegrationTests
                 return ControlMessageParser.Deserialize<T>(json);
         }
         throw new TimeoutException($"Did not receive control message '{expectedType}'.");
+    }
+
+    [Fact]
+    public async Task Healthz_ReportsAppVersionAndUpdateProxyStatus()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        using var client = factory.CreateClient();
+
+        using var resp = await client.GetAsync("/healthz");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        var body = await resp.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal("ok", doc.RootElement.GetProperty("status").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("appVersion").GetString()));
+        Assert.True(doc.RootElement.GetProperty("updateProxyEnabled").GetBoolean());
+    }
+
+    [Fact]
+    public async Task UpdateProxy_AllowsWhitelistedFiles_CachesOnDisk_AndRejectsDisallowedNames()
+    {
+        var tempCacheDir = Path.Combine(Path.GetTempPath(), $"clipsync-update-proxy-test-{Guid.NewGuid():N}");
+        var upstreamHits = 0;
+        var fakeHandler = new FakeUpstreamHandler(req =>
+        {
+            Interlocked.Increment(ref upstreamHits);
+            var fileName = Path.GetFileName(req.RequestUri!.AbsolutePath);
+            if (fileName == "latest.json")
+            {
+                var r = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"version":"2.1.0"}""")
+                };
+                r.Headers.ETag = new EntityTagHeaderValue("\"etag-v210\"");
+                return r;
+            }
+            if (fileName == "ClipSyncApp-2.1.0-delta.nupkg")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent([1, 2, 3, 4, 5])
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        try
+        {
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureServices(services =>
+                {
+                    var opts = new RelayOptions
+                    {
+                        EnableUpdateProxy = true,
+                        UpdateCacheDir = tempCacheDir,
+                        UpdateUpstreamBaseUrl = "https://updates.example.test/releases/",
+                        UpdateManifestTtlSeconds = 300
+                    };
+                    services.RemoveAll<RelayOptions>();
+                    services.AddSingleton(opts);
+                    services.RemoveAll<UpdateProxyService>();
+                    services.AddSingleton(sp => new UpdateProxyService(
+                        opts,
+                        sp.GetRequiredService<ILogger<UpdateProxyService>>(),
+                        new HttpClient(fakeHandler)));
+                });
+            });
+
+            using var client = factory.CreateClient();
+
+            // 1. Disallowed filenames & traversal must return 404 without hitting upstream
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/updates/secret.txt")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/updates/evil.exe")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/updates/..%2Fappsettings.json")).StatusCode);
+            Assert.Equal(0, upstreamHits);
+
+            // 2. Whitelisted manifest fetched once, second request served from disk cache
+            var r1 = await client.GetAsync("/updates/latest.json");
+            Assert.Equal(HttpStatusCode.OK, r1.StatusCode);
+            Assert.Contains("2.1.0", await r1.Content.ReadAsStringAsync());
+            Assert.Equal(1, upstreamHits);
+
+            var r2 = await client.GetAsync("/updates/latest.json");
+            Assert.Equal(HttpStatusCode.OK, r2.StatusCode);
+            Assert.Equal(1, upstreamHits);
+
+            // 3. Whitelisted Velopack delta nupkg fetched & cached immutably + HEAD supported
+            var nupkgResp = await client.GetAsync("/updates/ClipSyncApp-2.1.0-delta.nupkg");
+            Assert.Equal(HttpStatusCode.OK, nupkgResp.StatusCode);
+            Assert.Equal(new byte[] { 1, 2, 3, 4, 5 }, await nupkgResp.Content.ReadAsByteArrayAsync());
+            Assert.Equal(2, upstreamHits);
+
+            using var headReq = new HttpRequestMessage(HttpMethod.Head, "/updates/ClipSyncApp-2.1.0-delta.nupkg");
+            var headResp = await client.SendAsync(headReq);
+            Assert.Equal(HttpStatusCode.OK, headResp.StatusCode);
+            Assert.Equal(5, headResp.Content.Headers.ContentLength);
+            Assert.Equal(2, upstreamHits);
+        }
+        finally
+        {
+            if (Directory.Exists(tempCacheDir))
+                Directory.Delete(tempCacheDir, recursive: true);
+        }
+    }
+
+    private sealed class FakeUpstreamHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(responder(request));
     }
 
     private static async Task<byte[]?> ReceiveFirstBinaryAsync(WebSocketConnection conn, int timeoutMs)

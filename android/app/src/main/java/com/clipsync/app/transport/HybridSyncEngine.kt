@@ -1011,6 +1011,7 @@ class HybridSyncEngine(
 
     private fun emitDiscoveredDevices() {
         val localGroupId = keys?.groupId ?: ""
+        val relayPeerIds = relayClient?.peers?.mapTo(HashSet()) { it.deviceId }.orEmpty()
         val connectedByDeviceId = HashMap<String, Pair<String, PeerInfo>>()
         for ((ep, client) in lanClients) {
             if (!client.isReady) continue
@@ -1023,7 +1024,9 @@ class HybridSyncEngine(
         for ((id, dev) in rawScannedDevices) {
             val isConnected = connectedByDeviceId.containsKey(id) ||
                 lanClients[dev.endpoint]?.isReady == true
-            val sameGroup = localGroupId.isNotBlank() && dev.groupId.equals(localGroupId, ignoreCase = true)
+            val sameGroup = dev.isSameGroup ||
+                relayPeerIds.contains(id) ||
+                (localGroupId.isNotBlank() && dev.groupId.equals(localGroupId, ignoreCase = true))
             merged[id] = dev.copy(isSameGroup = sameGroup || isConnected, isConnected = isConnected)
         }
 
@@ -1057,6 +1060,7 @@ class HybridSyncEngine(
 
     private fun emitLobbyRooms() {
         val currentRelayPublicId = relayClient?.publicRoomId
+        val relayPeerIds = relayClient?.peers?.mapTo(HashSet()) { it.deviceId }.orEmpty()
         val relaySnapshot = synchronized(lobbyGate) { relayLobbyRooms.toList() }
         val lanSnapshot = _discoveredLanDevices.value
         val savedRooms = configStore.current.savedRooms
@@ -1075,15 +1079,34 @@ class HybridSyncEngine(
             return false
         }
 
+        fun isSameRoomLanHost(d: ScannedLanDevice): Boolean =
+            d.isConnected || d.isSameGroup || relayPeerIds.contains(d.deviceId)
+
         val result = ArrayList<LobbyRoomItem>()
+        val mergedLanDeviceIds = HashSet<String>()
         for (r in relaySnapshot) {
             val isCurrent = !currentRelayPublicId.isNullOrBlank() &&
                 r.publicRoomId.equals(currentRelayPublicId, ignoreCase = true)
-            val matchedLan = if (isCurrent) {
-                lanSnapshot.firstOrNull { it.wsPort > 0 && (it.isSameGroup || it.isConnected) }
-            } else null
-
             val displayName = r.roomName.ifBlank { "未命名房间" }
+
+            val matchedLan = if (isCurrent) {
+                lanSnapshot
+                    .filter { it.wsPort > 0 && isSameRoomLanHost(it) }
+                    .sortedByDescending { it.isConnected }
+                    .firstOrNull()
+            } else {
+                lanSnapshot.firstOrNull {
+                    it.wsPort > 0 &&
+                        !isSameRoomLanHost(it) &&
+                        !mergedLanDeviceIds.contains(it.deviceId) &&
+                        !it.roomName.isNullOrBlank() &&
+                        it.roomName.trim().equals(displayName.trim(), ignoreCase = true)
+                }
+            }
+            if (matchedLan != null) {
+                mergedLanDeviceIds.add(matchedLan.deviceId)
+            }
+
             result.add(
                 LobbyRoomItem(
                     roomKey = "relay:${r.publicRoomId}",
@@ -1106,10 +1129,14 @@ class HybridSyncEngine(
         val hasCurrentRelay = result.any { it.isCurrentRoom }
         for (host in lanSnapshot) {
             if (host.wsPort <= 0) continue
-            val isSameRoom = host.isConnected || host.isSameGroup
+            if (mergedLanDeviceIds.contains(host.deviceId)) continue
+            val isSameRoom = isSameRoomLanHost(host)
             if (isSameRoom && hasCurrentRelay) continue
 
             val name = host.roomName?.takeIf { it.isNotBlank() } ?: "${host.deviceName} 的房间"
+            if (!isSameRoom && result.any { !it.isCurrentRoom && it.roomName.trim().equals(name.trim(), ignoreCase = true) }) {
+                continue
+            }
             result.add(
                 LobbyRoomItem(
                     roomKey = "lan:${host.deviceId}",

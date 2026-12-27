@@ -733,6 +733,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     {
         PruneStaleDiscoveredDevices();
         var connectedIds = GetConnectedLanPeerIds();
+        var relayPeerIds = (_relayClient?.Peers ?? []).Select(p => p.DeviceId).ToHashSet(StringComparer.Ordinal);
         var currentRelayPublicId = _relayClient?.PublicRoomId;
 
         List<LobbyRoomInfo> relayRooms;
@@ -742,10 +743,16 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
 
         var result = new List<LobbyRoomDisplayItem>();
-        var matchedRelayIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var mergedLanDeviceIds = new HashSet<string>(StringComparer.Ordinal);
 
         var savedRooms = _getSavedRooms?.Invoke() ?? _settings.SavedRooms ?? [];
         var currentGid = _keys.GroupId;
+
+        bool IsSameRoomHost(DiscoveredLanDevice d) =>
+            connectedIds.Contains(d.DeviceId) ||
+            d.IsSameGroup ||
+            _sameGroupLanDeviceIds.ContainsKey(d.DeviceId) ||
+            relayPeerIds.Contains(d.DeviceId);
 
         bool IsRemembered(string? publicRoomId, string? roomName)
         {
@@ -768,18 +775,30 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         {
             var isCurrent = !string.IsNullOrWhiteSpace(currentRelayPublicId) &&
                             string.Equals(r.PublicRoomId, currentRelayPublicId, StringComparison.OrdinalIgnoreCase);
+            var displayName = string.IsNullOrWhiteSpace(r.RoomName) ? "未命名房间" : r.RoomName;
 
-            // Try to correlate with a LAN host in the same room (only when current room, or matching room name)
+            // Correlate with matching LAN host (same-room host for current room, or matching unique room name)
             DiscoveredLanDevice? matchedLan = null;
             if (isCurrent)
             {
                 matchedLan = _discoveredLanDevices.Values
-                    .Where(d => d.WsPort > 0 && (d.IsSameGroup || connectedIds.Contains(d.DeviceId)))
+                    .Where(d => d.WsPort > 0 && IsSameRoomHost(d))
                     .OrderByDescending(d => connectedIds.Contains(d.DeviceId))
                     .FirstOrDefault();
             }
+            else
+            {
+                matchedLan = _discoveredLanDevices.Values
+                    .FirstOrDefault(d =>
+                        d.WsPort > 0 &&
+                        !IsSameRoomHost(d) &&
+                        !mergedLanDeviceIds.Contains(d.DeviceId) &&
+                        !string.IsNullOrWhiteSpace(d.RoomName) &&
+                        string.Equals(d.RoomName.Trim(), displayName.Trim(), StringComparison.OrdinalIgnoreCase));
+            }
+            if (matchedLan is not null)
+                mergedLanDeviceIds.Add(matchedLan.DeviceId);
 
-            var displayName = string.IsNullOrWhiteSpace(r.RoomName) ? "未命名房间" : r.RoomName;
             result.Add(new LobbyRoomDisplayItem(
                 RoomKey: $"relay:{r.PublicRoomId}",
                 RoomName: displayName,
@@ -794,31 +813,31 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 LanDeviceName: matchedLan?.DeviceName,
                 IsLanConnected: matchedLan is not null && connectedIds.Contains(matchedLan.DeviceId),
                 IsRememberedRoom: !isCurrent && IsRemembered(r.PublicRoomId, displayName)));
-            matchedRelayIds.Add(r.PublicRoomId);
         }
 
-        // 2. Add LAN-discovered Windows hosts as LAN rooms (deduplicated if already merged into current relay room)
+        // 2. Add LAN-discovered Windows hosts as LAN rooms (deduplicated if already merged into a Relay room)
         var lanHosts = _discoveredLanDevices.Values
             .Where(d => d.WsPort > 0)
             .OrderByDescending(d => connectedIds.Contains(d.DeviceId))
-            .ThenByDescending(d => d.IsSameGroup)
+            .ThenByDescending(d => IsSameRoomHost(d))
             .ThenBy(d => d.DeviceName, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var existingCurrentMerged = result.Any(r => r.IsCurrentRoom && r.HasLan);
+        var hasCurrentRelay = result.Any(r => r.IsCurrentRoom);
         foreach (var host in lanHosts)
         {
+            if (mergedLanDeviceIds.Contains(host.DeviceId))
+                continue;
             var isConnected = connectedIds.Contains(host.DeviceId);
-            var isSameRoom = isConnected || host.IsSameGroup || _sameGroupLanDeviceIds.ContainsKey(host.DeviceId);
-            if (isSameRoom && existingCurrentMerged)
+            var isSameRoom = IsSameRoomHost(host);
+            if (isSameRoom && hasCurrentRelay)
                 continue;
 
             var roomName = !string.IsNullOrWhiteSpace(host.RoomName)
                 ? host.RoomName!
                 : $"{host.DeviceName} 的房间";
 
-            // Avoid duplicating a Relay room that has the exact same room name when it's our own room
-            if (isSameRoom && result.Any(r => r.IsCurrentRoom))
+            if (!isSameRoom && result.Any(r => !r.IsCurrentRoom && string.Equals(r.RoomName.Trim(), roomName.Trim(), StringComparison.OrdinalIgnoreCase)))
                 continue;
 
             result.Add(new LobbyRoomDisplayItem(

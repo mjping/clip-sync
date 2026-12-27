@@ -7,16 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布版本号标签（例如 v1.0.0）'
+        description: '发布版本号标签（例如 v2.1.0）'
         required: true
-        default: 'v1.0.0'
+        default: 'v2.1.0'
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
-    name: Build Windows (win-x64 Standalone)
+    name: Build Windows (Velopack Setup + Portable + Delta)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,34 +26,72 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Resolve Version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+          $semver = $tag -replace '^[vV]', ''
+          if (-not ($semver -match '^\d+\.\d+\.\d+')) { $semver = '2.0.0' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "semver=$semver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Run .NET Protocol Tests
         run: dotnet test dotnet/ClipSync.Protocol.Tests/ClipSync.Protocol.Tests.csproj -c Release
 
       - name: Run .NET Relay Integration Tests
         run: dotnet test dotnet/ClipSync.Relay.Tests/ClipSync.Relay.Tests.csproj -c Release
 
-      - name: Publish Windows Standalone Single-File
+      - name: Install Velopack CLI (vpk)
+        shell: pwsh
+        run: dotnet tool install -g vpk --version 1.2.161
+
+      - name: Download Previous Release Velopack History (Best-Effort for Delta)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path publish/velopack | Out-Null
+          try {
+            gh release download --pattern "releases.win.json" --pattern "RELEASES" --pattern "ClipSyncApp-*-full.nupkg" --dir publish/velopack --clobber
+          } catch {
+            Write-Host "No previous Velopack release assets found (first Velopack release); building full package."
+          }
+
+      - name: Publish Windows App & Pack Velopack Installer + Portable
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          $ver = "${{ steps.ver.outputs.semver }}"
           dotnet publish dotnet/ClipSync.Windows/ClipSync.Windows.csproj `
             -c Release `
             -r win-x64 `
             --self-contained true `
-            -p:PublishSingleFile=true `
-            -p:IncludeNativeLibrariesForSelfExtract=true `
-            -p:EnableCompressionInSingleFile=true `
+            -p:Version=$ver `
             -p:DebugType=none `
             -p:DebugSymbols=false `
-            -o publish/windows
+            -o publish/windows-raw
 
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path publish/windows/* -DestinationPath dist/ClipSync-Windows-win-x64.zip -Force
+          vpk pack `
+            --packId ClipSyncApp `
+            --packTitle ClipSync `
+            --packVersion $ver `
+            --packDir publish/windows-raw `
+            --mainExe ClipSync.exe `
+            --icon dotnet/ClipSync.Windows/Assets/app.ico `
+            --outputDir publish/velopack
+
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item publish/velopack/releases.win.json dist-win/ -Force
+          if (Test-Path publish/velopack/RELEASES) { Copy-Item publish/velopack/RELEASES dist-win/ -Force }
+          Get-ChildItem publish/velopack -Filter "ClipSyncApp-$ver-*.nupkg" | Copy-Item -Destination dist-win/ -Force
+          Copy-Item publish/velopack/ClipSyncApp-win-Setup.exe dist-win/ -Force
+          Copy-Item publish/velopack/ClipSyncApp-win-Portable.zip dist-win/ -Force
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: dist/ClipSync-Windows-win-x64.zip
+          path: dist-win/*
           if-no-files-found: error
 
   build-relay:
@@ -69,10 +107,14 @@ jobs:
 
       - name: Publish Linux Relay Single-File
         run: |
+          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+          VER="${TAG#v}"
+          VER="${VER#V}"
           dotnet publish dotnet/ClipSync.Relay/ClipSync.Relay.csproj \
             -c Release \
             -r linux-x64 \
             --self-contained true \
+            -p:Version="$VER" \
             -p:PublishSingleFile=true \
             -p:EnableCompressionInSingleFile=true \
             -p:DebugType=none \
@@ -113,6 +155,23 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+          VER="${TAG#v}"
+          VER="${VER#V}"
+          VER_CORE="${VER%%-*}"
+          IFS='.' read -r MAJ MIN PAT <<< "$VER_CORE"
+          SEMVER_CODE=$(( ${MAJ:-0} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
+          GRADLE_CODE="$(sed -n 's/.*versionCode[[:space:]]*=[[:space:]]*[^0-9]*\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -n1)"
+          GRADLE_CODE="${GRADLE_CODE:-6}"
+          if [ "$SEMVER_CODE" -gt "$GRADLE_CODE" ]; then
+            FINAL_VER_CODE="$SEMVER_CODE"
+          else
+            FINAL_VER_CODE="$GRADLE_CODE"
+          fi
+          export CLIPSYNC_VERSION_NAME="$VER"
+          export CLIPSYNC_VERSION_CODE="$FINAL_VER_CODE"
+          echo "Building Android versionName=$CLIPSYNC_VERSION_NAME versionCode=$CLIPSYNC_VERSION_CODE"
+
           gradle testDebugUnitTest --no-daemon
           mkdir -p ../dist
 
@@ -133,7 +192,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
+    name: Publish GitHub Release & Unified Update Manifest
     needs: [build-windows, build-relay, build-android]
     runs-on: ubuntu-latest
     steps:
@@ -145,10 +204,54 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate Checksums
+      - name: Generate latest.json & SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          sha256sum ClipSync-Windows-win-x64.zip ClipSync-Android.apk ClipSync-Relay-linux-x64.tar.gz > SHA256SUMS.txt
+          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+          VER="${TAG#v}"
+          VER="${VER#V}"
+          PUB_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          VER_CORE="${VER%%-*}"
+          IFS='.' read -r MAJ MIN PAT <<< "$VER_CORE"
+          SEMVER_CODE=$(( ${MAJ:-0} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
+          GRADLE_CODE="$(sed -n 's/.*versionCode[[:space:]]*=[[:space:]]*[^0-9]*\([0-9][0-9]*\).*/\1/p' ../android/app/build.gradle.kts | head -n1)"
+          GRADLE_CODE="${GRADLE_CODE:-6}"
+          if [ "$SEMVER_CODE" -gt "$GRADLE_CODE" ]; then
+            ANDROID_VER_CODE="$SEMVER_CODE"
+          else
+            ANDROID_VER_CODE="$GRADLE_CODE"
+          fi
+          ANDROID_SHA="$(sha256sum ClipSync-Android.apk | awk '{print $1}')"
+          ANDROID_SIZE="$(stat -c%s ClipSync-Android.apk)"
+          RELAY_SHA="$(sha256sum ClipSync-Relay-linux-x64.tar.gz | awk '{print $1}')"
+
+          cat <<EOF > latest.json
+          {
+            "version": "${VER}",
+            "tag": "${TAG}",
+            "publishedAt": "${PUB_AT}",
+            "notes": "ClipSync ${TAG} 正式发布",
+            "android": {
+              "versionCode": ${ANDROID_VER_CODE},
+              "fileName": "ClipSync-Android.apk",
+              "sha256": "${ANDROID_SHA}",
+              "sizeBytes": ${ANDROID_SIZE}
+            },
+            "windows": {
+              "packId": "ClipSyncApp",
+              "setupFileName": "ClipSyncApp-win-Setup.exe",
+              "portableFileName": "ClipSyncApp-win-Portable.zip",
+              "releasesFeed": "releases.win.json"
+            },
+            "relay": {
+              "fileName": "ClipSync-Relay-linux-x64.tar.gz",
+              "sha256": "${RELAY_SHA}"
+            }
+          }
+          EOF
+
+          sha256sum ClipSyncApp-win-Setup.exe ClipSyncApp-win-Portable.zip ClipSync-Android.apk ClipSync-Relay-linux-x64.tar.gz latest.json > SHA256SUMS.txt
+          cat latest.json
           cat SHA256SUMS.txt
 
       - name: Create or Update GitHub Release
@@ -157,11 +260,12 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           cat << 'EOF' > release-notes.md
-          ### 下载说明
-          - **`ClipSync-Windows-win-x64.zip`**：Windows 10/11 绿色免安装版（内置 .NET 运行时，无需额外安装环境，解压后直接运行 `ClipSync.exe`）
-          - **`ClipSync-Android.apk`**：Android 客户端安装包（支持 Android 10+）
-          - **`ClipSync-Relay-linux-x64.tar.gz`**：VPS 跨网中转服务 Linux x64 单文件版
-          - **`SHA256SUMS.txt`**：各安装包 SHA-256 校验值
+          ### 下载与更新说明
+          - **`ClipSyncApp-win-Setup.exe`（推荐）**：Windows 安装版，免管理员权限、自动保留数据目录，后续在「系统设置 → 软件更新」支持 1~2MB 二进制差量自动更新
+          - **`ClipSyncApp-win-Portable.zip`**：Windows 免安装便携版
+          - **`ClipSync-Android.apk`**：Android 正式签名安装包（支持应用内直接检测、校验并覆盖升级）
+          - **`ClipSync-Relay-linux-x64.tar.gz`**：Linux x64 中转服务单文件版（支持 `deploy/update-relay.sh` 一键升级与探活回滚）
+          - **`latest.json` / `releases.win.json` / `*.nupkg` / `SHA256SUMS.txt`**：自动更新清单、差量包与校验值
           EOF
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

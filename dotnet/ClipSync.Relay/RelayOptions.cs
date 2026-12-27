@@ -11,6 +11,11 @@ public sealed class RelayOptions
     public int AuthTimeoutMs { get; set; } = 10_000;
     public bool EnableRoomLobby { get; set; } = true;
     public int MaxRoomPasswordFailuresPerMinute { get; set; } = 8;
+    public bool EnableUpdateProxy { get; set; } = true;
+    public string UpdateRepo { get; set; } = "mjping/clip-sync";
+    public string? UpdateCacheDir { get; set; }
+    public string? UpdateUpstreamBaseUrl { get; set; }
+    public int UpdateManifestTtlSeconds { get; set; } = 300;
 
     public HashSet<string> GetAllowedGroupSet()
     {

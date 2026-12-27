@@ -84,6 +84,7 @@ public partial class MainWindow : Window
     public event Action<DiscoveredLanDevice>? ConnectLanDeviceRequested;
     public event Action<string>? DisconnectLanDeviceRequested;
     public event Action? CancelOutboundPairRequested;
+    public event Action? UpdateActionClicked;
 
     public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
     public Func<LobbyRoomDisplayItem, SavedRoom?>? FindMatchingSavedRoomHandler { get; set; }
@@ -788,6 +789,52 @@ public partial class MainWindow : Window
             }
         });
     }
+
+    public void UpdateAppUpdateUi(
+        string currentVersion,
+        bool isInstalledMode,
+        string statusText,
+        string buttonText,
+        bool buttonEnabled,
+        bool usePrimaryAccent = false,
+        int? progressPercent = null)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            AppVersionText.Text = $"v{currentVersion}";
+            if (isInstalledMode)
+            {
+                AppInstallModeBadge.Background = new SolidColorBrush(MediaColor.FromRgb(0xE6, 0xF8, 0xF3));
+                AppInstallModeText.Foreground = new SolidColorBrush(MediaColor.FromRgb(0x04, 0x78, 0x57));
+                AppInstallModeText.Text = "安装版 · 差量更新";
+            }
+            else
+            {
+                AppInstallModeBadge.Background = new SolidColorBrush(MediaColor.FromRgb(0xF1, 0xF5, 0xF9));
+                AppInstallModeText.Foreground = new SolidColorBrush(MediaColor.FromRgb(0x47, 0x55, 0x69));
+                AppInstallModeText.Text = "便携版";
+            }
+            UpdateStatusText.Text = statusText;
+            UpdateActionButton.Content = buttonText;
+            UpdateActionButton.IsEnabled = buttonEnabled;
+            UpdateActionButton.Style = (Style)FindResource(usePrimaryAccent ? "PrimaryButton" : "PillButton");
+            UpdateActionButton.Height = 32;
+            UpdateActionButton.FontSize = 12;
+            UpdateActionButton.Padding = new Thickness(13, 0, 13, 0);
+
+            if (progressPercent.HasValue)
+            {
+                UpdateProgressBar.Visibility = Visibility.Visible;
+                UpdateProgressBar.Value = Math.Clamp(progressPercent.Value, 0, 100);
+            }
+            else
+            {
+                UpdateProgressBar.Visibility = Visibility.Collapsed;
+            }
+        });
+    }
+
+    private void OnUpdateActionClick(object sender, RoutedEventArgs e) => UpdateActionClicked?.Invoke();
 
     public void SetQuickPopupControlsEnabled(bool enabled)
     {

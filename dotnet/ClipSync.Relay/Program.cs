@@ -1,3 +1,4 @@
+using System.Reflection;
 using ClipSync.Relay;
 using ClipSync.Relay.Hub;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -28,10 +29,22 @@ if (long.TryParse(Environment.GetEnvironmentVariable("CLIPSYNC_MAX_CACHE_BYTES")
 if (Environment.GetEnvironmentVariable("CLIPSYNC_ENABLE_ROOM_LOBBY") is { } envLobby &&
     bool.TryParse(envLobby, out var lobbyEnabled))
     relayOptions.EnableRoomLobby = lobbyEnabled;
+if (Environment.GetEnvironmentVariable("CLIPSYNC_ENABLE_UPDATE_PROXY") is { } envUpdateProxy &&
+    bool.TryParse(envUpdateProxy, out var updateProxyEnabled))
+    relayOptions.EnableUpdateProxy = updateProxyEnabled;
+if (Environment.GetEnvironmentVariable("CLIPSYNC_UPDATE_REPO") is { } envUpdateRepo &&
+    !string.IsNullOrWhiteSpace(envUpdateRepo))
+    relayOptions.UpdateRepo = envUpdateRepo.Trim();
+if (Environment.GetEnvironmentVariable("CLIPSYNC_UPDATE_CACHE_DIR") is { } envUpdateCacheDir &&
+    !string.IsNullOrWhiteSpace(envUpdateCacheDir))
+    relayOptions.UpdateCacheDir = envUpdateCacheDir.Trim();
+if (int.TryParse(Environment.GetEnvironmentVariable("CLIPSYNC_UPDATE_MANIFEST_TTL_SECONDS"), out var envManifestTtl) && envManifestTtl >= 30)
+    relayOptions.UpdateManifestTtlSeconds = envManifestTtl;
 
 builder.Services.AddSingleton(relayOptions);
 builder.Services.AddSingleton<GroupRoomManager>();
 builder.Services.AddSingleton<RelayConnectionHandler>();
+builder.Services.AddSingleton<UpdateProxyService>();
 
 var bindUrl = Environment.GetEnvironmentVariable("CLIPSYNC_BIND_URL");
 if (!string.IsNullOrWhiteSpace(bindUrl))
@@ -51,17 +64,34 @@ app.UseWebSockets(new WebSocketOptions
     KeepAliveInterval = TimeSpan.FromSeconds(25)
 });
 
-app.MapGet("/healthz", (GroupRoomManager rooms) =>
+var appVersionRaw = Assembly.GetExecutingAssembly()
+    .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+    ?? Assembly.GetExecutingAssembly().GetName().Version?.ToString(3)
+    ?? "2.0.0";
+var appVersion = appVersionRaw.Split('+')[0];
+
+app.MapGet("/healthz", (GroupRoomManager rooms, RelayOptions opts) =>
 {
     var stats = rooms.GetStats();
     return Results.Ok(new
     {
         status = "ok",
         version = 1,
+        appVersion,
+        updateProxyEnabled = opts.EnableUpdateProxy,
         groups = stats.ActiveGroups,
         peers = stats.ActivePeers,
         cachedBytes = stats.CachedBytes
     });
+});
+
+app.MapMethods("/updates/{fileName}", ["GET", "HEAD"], async (string fileName, UpdateProxyService proxy, CancellationToken ct) =>
+{
+    var (filePath, statusCode) = await proxy.GetOrFetchAsync(fileName, ct).ConfigureAwait(false);
+    if (filePath is null)
+        return Results.StatusCode(statusCode);
+
+    return Results.File(filePath, UpdateProxyService.GetContentType(fileName), enableRangeProcessing: true);
 });
 
 app.Map("/ws", (HttpContext ctx, RelayConnectionHandler handler) => handler.HandleAsync(ctx));
