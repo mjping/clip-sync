@@ -77,12 +77,18 @@ public partial class App : System.Windows.Application
         _mainWindow.TogglePauseClicked += TogglePause;
         _mainWindow.SyncEnabledChanged += SetSyncEnabled;
         _mainWindow.SettingsSaved += OnSettingsSaved;
-        _mainWindow.PairingKeySaved += OnPairingKeySaved;
-        _mainWindow.RoomMetaChanged += OnRoomMetaChanged;
-        _mainWindow.CreateNewRoomRequested += OnCreateNewRoomRequested;
+        _mainWindow.CreateRoomCompleted += OnCreateRoomCompleted;
+        _mainWindow.DirectJoinRoomRequested += OnDirectJoinRoomRequested;
         _mainWindow.SwitchSavedRoomRequested += OnSwitchSavedRoomRequested;
         _mainWindow.DeleteSavedRoomRequested += OnDeleteSavedRoomRequested;
         _mainWindow.JoinLobbyRoomRequested += OnJoinLobbyRoomRequested;
+        _mainWindow.UpdateRoomMetaHandler = HandleUpdateRoomMetaAsync;
+        _mainWindow.CheckNewRoomNameAvailableHandler = (name, ct) =>
+            _syncEngine is not null
+                ? _syncEngine.CheckNewRoomNameAvailableAsync(name, _settings.SavedRooms, ct)
+                : Task.FromResult((true, (string?)null));
+        _mainWindow.PickRandomRoomNameHandler = () =>
+            _syncEngine?.PickUniqueRandomRoomName(_settings.SavedRooms) ?? RoomNameGenerator.Generate();
         _mainWindow.RequestLanPairForRoomRequested += room =>
         {
             if (string.IsNullOrWhiteSpace(room.LanHost) || room.LanWsPort <= 0 || string.IsNullOrWhiteSpace(room.LanDeviceId)) return;
@@ -178,6 +184,20 @@ public partial class App : System.Windows.Application
         };
         engine.DiscoveredDevicesChanged += devices => _mainWindow?.UpdateLanDevices(devices);
         engine.LobbyRoomsChanged += (rooms, notice) => _mainWindow?.UpdateLobbyRooms(rooms, notice);
+        engine.RoomMetaSynced += (syncedName, syncedVisible) =>
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (string.Equals(_settings.RoomName, syncedName, StringComparison.Ordinal) &&
+                    _settings.RoomVisibleInLobby == syncedVisible)
+                    return;
+                _settings.RoomName = RoomNameGenerator.Normalize(syncedName, _settings.RoomName);
+                _settings.RoomVisibleInLobby = syncedVisible;
+                _settings.UpsertCurrentRoomIntoSaved();
+                AppSettingsStore.Save(_settings);
+                _mainWindow?.LoadPairingSettings(_settings);
+            });
+        };
         engine.HistoryAdded += item => _mainWindow?.AddHistoryItem(item);
         engine.HistoryStatusUpdated += (id, transport, status, isError, isPending) =>
             _mainWindow?.ApplyHistoryStatusUpdate(id, transport, status, isError, isPending);
@@ -430,38 +450,85 @@ public partial class App : System.Windows.Application
         await RestartSyncEngineAsync().ConfigureAwait(true);
     }
 
-    private async void OnPairingKeySaved(string key)
+    private async Task<HybridSyncEngine.RoomMetaUpdateResult> HandleUpdateRoomMetaAsync(
+        string roomName,
+        bool visibleInLobby,
+        CancellationToken ct)
     {
-        _settings = _settings.WithSyncKey(key);
-        AppSettingsStore.Save(_settings);
-        _mainWindow?.LoadPairingSettings(_settings);
-        await RestartSyncEngineAsync().ConfigureAwait(true);
-        _mainWindow?.ShowNotice("房间密码已更新，正在重新连接");
-    }
+        var normalized = RoomNameGenerator.Normalize(roomName, string.Empty);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return new HybridSyncEngine.RoomMetaUpdateResult(false, _settings.RoomName, _settings.RoomVisibleInLobby, "房间名不能为空");
 
-    private void OnRoomMetaChanged(string roomName, bool visibleInLobby)
-    {
-        _settings.RoomName = RoomNameGenerator.Normalize(roomName, _settings.RoomName);
+        // Prevent duplicate names inside local SavedRooms (excluding current room)
+        var currentGid = string.Empty;
+        try { currentGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(_settings.SyncKey).GroupId; } catch { }
+        if (_settings.SavedRooms.Any(r =>
+                !string.Equals(r.GroupId, currentGid, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(r.RoomName?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new HybridSyncEngine.RoomMetaUpdateResult(
+                false,
+                _settings.RoomName,
+                _settings.RoomVisibleInLobby,
+                $"「我的房间」中已存在同名房间「{normalized}」，请换一个名称");
+        }
+
+        if (_syncEngine is not null)
+        {
+            var res = await _syncEngine.UpdateRoomMetaAsync(normalized, visibleInLobby, ct).ConfigureAwait(true);
+            if (!res.Ok)
+                return res;
+            normalized = res.RoomName;
+            visibleInLobby = res.VisibleInLobby;
+        }
+
+        var nameChanged = !string.Equals(_settings.RoomName, normalized, StringComparison.Ordinal);
+        _settings.RoomName = normalized;
         _settings.RoomVisibleInLobby = visibleInLobby;
         _settings.UpsertCurrentRoomIntoSaved();
         AppSettingsStore.Save(_settings);
         _mainWindow?.LoadPairingSettings(_settings);
-        _syncEngine?.UpdateRoomMeta(_settings.RoomName, _settings.RoomVisibleInLobby);
-        _mainWindow?.ShowNotice(visibleInLobby
-            ? $"房间「{_settings.RoomName}」已在大厅公开显示"
-            : $"房间「{_settings.RoomName}」已设为隐藏");
+        _mainWindow?.ShowNotice(nameChanged
+            ? $"房间名已改为「{_settings.RoomName}」"
+            : (visibleInLobby ? $"房间「{_settings.RoomName}」已在大厅公开显示" : $"房间「{_settings.RoomName}」已设为隐藏"));
+        return new HybridSyncEngine.RoomMetaUpdateResult(true, _settings.RoomName, _settings.RoomVisibleInLobby, null);
     }
 
-    private async void OnCreateNewRoomRequested()
+    private async void OnCreateRoomCompleted(string roomName, string password, bool visibleInLobby)
     {
         _settings.UpsertCurrentRoomIntoSaved();
-        var newName = RoomNameGenerator.Generate();
-        var newKey = ClipSync.Protocol.Crypto.SyncCrypto.GenerateSyncKey();
-        _settings = _settings.WithSyncKey(newKey, newName, visibleInLobby: true);
+        _settings = _settings.WithSyncKey(password, roomName, visibleInLobby);
         AppSettingsStore.Save(_settings);
         _mainWindow?.LoadPairingSettings(_settings);
         await RestartSyncEngineAsync().ConfigureAwait(true);
-        _mainWindow?.ShowNotice($"已新建并切换到房间「{newName}」");
+        _mainWindow?.ShowNotice($"已新建并进入房间「{_settings.RoomName}」");
+    }
+
+    private async void OnDirectJoinRoomRequested(string password, bool filesOnly)
+    {
+        var key = password.Trim();
+        if (key.Length < 8) return;
+
+        string targetGid;
+        try { targetGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(key).GroupId; }
+        catch { return; }
+
+        _settings.UpsertCurrentRoomIntoSaved();
+        var existingSaved = _settings.SavedRooms.FirstOrDefault(r =>
+            string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
+        var initialName = existingSaved is not null && !string.IsNullOrWhiteSpace(existingSaved.RoomName)
+            ? existingSaved.RoomName
+            : (_syncEngine?.PickUniqueRandomRoomName(_settings.SavedRooms) ?? RoomNameGenerator.Generate());
+        var visible = existingSaved?.VisibleInLobby ?? true;
+
+        _settings = _settings.WithSyncKey(key, initialName, visible);
+        _settings.SyncEnabled = !filesOnly;
+        AppSettingsStore.Save(_settings);
+        _mainWindow?.LoadPairingSettings(_settings);
+        await RestartSyncEngineAsync().ConfigureAwait(true);
+        _mainWindow?.ShowNotice(filesOnly
+            ? $"已进入房间「{_settings.RoomName}」（已临时关闭剪贴板，仅传文件）"
+            : $"已进入房间「{_settings.RoomName}」");
     }
 
     private async void OnSwitchSavedRoomRequested(SavedRoom room)

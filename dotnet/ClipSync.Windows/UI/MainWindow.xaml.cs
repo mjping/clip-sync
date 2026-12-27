@@ -59,9 +59,8 @@ public partial class MainWindow : Window
     public event Action? TogglePauseClicked;
     public event Action<bool>? SyncEnabledChanged;
     public event Action<AppSettings>? SettingsSaved;
-    public event Action<string>? PairingKeySaved;
-    public event Action<string, bool>? RoomMetaChanged;
-    public event Action? CreateNewRoomRequested;
+    public event Action<string, string, bool>? CreateRoomCompleted;
+    public event Action<string, bool>? DirectJoinRoomRequested;
     public event Action<SavedRoom>? SwitchSavedRoomRequested;
     public event Action<string>? DeleteSavedRoomRequested;
     public event Action<LobbyRoomDisplayItem, string, bool>? JoinLobbyRoomRequested;
@@ -79,6 +78,9 @@ public partial class MainWindow : Window
     public event Action? CancelOutboundPairRequested;
 
     public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
+    public Func<string, bool, CancellationToken, Task<HybridSyncEngine.RoomMetaUpdateResult>>? UpdateRoomMetaHandler { get; set; }
+    public Func<string, CancellationToken, Task<(bool Available, string? ErrorMessage)>>? CheckNewRoomNameAvailableHandler { get; set; }
+    public Func<string>? PickRandomRoomNameHandler { get; set; }
 
     public MainWindow(AppSettings initialSettings, HistoryDatabase historyDb)
     {
@@ -568,15 +570,16 @@ public partial class MainWindow : Window
                 SyncKeyBox.Text = settings.SyncKey;
             if (nameChanged || string.IsNullOrWhiteSpace(RoomNameBox.Text))
                 RoomNameBox.Text = settings.RoomName;
+            RoomNameErrorText.Visibility = Visibility.Collapsed;
             RoomVisibleCheck.IsChecked = settings.RoomVisibleInLobby;
             RoomClipboardSyncCheck.IsChecked = settings.SyncEnabled;
             ClipboardPausedBanner.Visibility = settings.SyncEnabled ? Visibility.Collapsed : Visibility.Visible;
+            CopySyncKeyButton.IsEnabled = !string.IsNullOrWhiteSpace(settings.SyncKey);
         }
         finally
         {
             _loadingSettingsForm = prevLoading;
         }
-        UpdatePairingActions();
         UpdateRoomNameActions();
         RebuildSavedRoomsPanel();
         RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
@@ -1378,7 +1381,12 @@ public partial class MainWindow : Window
         SyncEnabledChanged?.Invoke(RoomClipboardSyncCheck.IsChecked == true);
     }
 
-    private void OnRoomNameChanged(object sender, TextChangedEventArgs e) => UpdateRoomNameActions();
+    private void OnRoomNameChanged(object sender, TextChangedEventArgs e)
+    {
+        if (RoomNameErrorText is not null)
+            RoomNameErrorText.Visibility = Visibility.Collapsed;
+        UpdateRoomNameActions();
+    }
 
     private void UpdateRoomNameActions()
     {
@@ -1388,35 +1396,80 @@ public partial class MainWindow : Window
         SaveRoomNameButton.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void OnRandomRoomNameClick(object sender, RoutedEventArgs e)
+    private async void OnRandomRoomNameClick(object sender, RoutedEventArgs e)
     {
-        var generated = RoomNameGenerator.Generate();
+        var generated = PickRandomRoomNameHandler?.Invoke() ?? RoomNameGenerator.Generate();
         RoomNameBox.Text = generated;
-        RoomMetaChanged?.Invoke(generated, RoomVisibleCheck.IsChecked == true);
+        await SubmitRoomMetaChangeAsync(generated, RoomVisibleCheck.IsChecked == true).ConfigureAwait(true);
     }
 
-    private void OnSaveRoomNameClick(object sender, RoutedEventArgs e)
+    private async void OnSaveRoomNameClick(object sender, RoutedEventArgs e)
     {
         var name = RoomNameBox.Text.Trim();
         if (string.IsNullOrEmpty(name))
         {
-            ShowNotice("房间名不能为空");
+            ShowRoomNameError("房间名不能为空");
             RoomNameBox.Focus();
             return;
         }
-        RoomMetaChanged?.Invoke(name, RoomVisibleCheck.IsChecked == true);
+        await SubmitRoomMetaChangeAsync(name, RoomVisibleCheck.IsChecked == true).ConfigureAwait(true);
     }
 
-    private void OnRoomVisibleChanged(object sender, RoutedEventArgs e)
+    private async void OnRoomVisibleChanged(object sender, RoutedEventArgs e)
     {
         if (!IsInitialized || _loadingSettingsForm || RoomVisibleCheck is null) return;
-        var name = string.IsNullOrWhiteSpace(RoomNameBox.Text) ? _settings.RoomName : RoomNameBox.Text.Trim();
-        RoomMetaChanged?.Invoke(name, RoomVisibleCheck.IsChecked == true);
+        await SubmitRoomMetaChangeAsync(_settings.RoomName, RoomVisibleCheck.IsChecked == true).ConfigureAwait(true);
+    }
+
+    private async Task SubmitRoomMetaChangeAsync(string name, bool visibleInLobby)
+    {
+        if (UpdateRoomMetaHandler is null) return;
+        SaveRoomNameButton.IsEnabled = false;
+        RandomRoomNameButton.IsEnabled = false;
+        RoomVisibleCheck.IsEnabled = false;
+        try
+        {
+            var res = await UpdateRoomMetaHandler(name, visibleInLobby, CancellationToken.None).ConfigureAwait(true);
+            if (!res.Ok)
+            {
+                ShowRoomNameError(res.ErrorMessage ?? "房间名已被其他房间占用，请换一个名称");
+                var prev = _loadingSettingsForm;
+                _loadingSettingsForm = true;
+                RoomVisibleCheck.IsChecked = res.VisibleInLobby;
+                _loadingSettingsForm = prev;
+                ShowNotice(res.ErrorMessage ?? "房间名重复");
+                return;
+            }
+            RoomNameErrorText.Visibility = Visibility.Collapsed;
+        }
+        finally
+        {
+            SaveRoomNameButton.IsEnabled = true;
+            RandomRoomNameButton.IsEnabled = true;
+            RoomVisibleCheck.IsEnabled = true;
+        }
+    }
+
+    private void ShowRoomNameError(string msg)
+    {
+        RoomNameErrorText.Text = msg;
+        RoomNameErrorText.Visibility = Visibility.Visible;
     }
 
     private void OnCreateNewRoomClick(object sender, RoutedEventArgs e)
     {
-        CreateNewRoomRequested?.Invoke();
+        var pickName = PickRandomRoomNameHandler ?? RoomNameGenerator.Generate;
+        var checkName = CheckNewRoomNameAvailableHandler ?? ((_, _) => Task.FromResult((true, (string?)null)));
+        var dialog = new CreateRoomWindow(pickName, checkName) { Owner = this };
+        if (dialog.ShowDialog() == true)
+            CreateRoomCompleted?.Invoke(dialog.CreatedRoomName, dialog.CreatedPassword, dialog.CreatedVisibleInLobby);
+    }
+
+    private void OnDirectJoinRoomClick(object sender, RoutedEventArgs e)
+    {
+        var dialog = new DirectJoinRoomWindow { Owner = this };
+        if (dialog.ShowDialog() == true && !string.IsNullOrWhiteSpace(dialog.RoomPassword))
+            DirectJoinRoomRequested?.Invoke(dialog.RoomPassword, dialog.FilesOnly);
     }
 
     private void OnLobbyRoomActionClick(object sender, RoutedEventArgs e)
@@ -1613,41 +1666,10 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnSyncKeyChanged(object sender, TextChangedEventArgs e) => UpdatePairingActions();
-
-    private void UpdatePairingActions()
-    {
-        var changed = SyncKeyBox.Text.Trim() != _settings.SyncKey;
-        PairingActions.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
-        CopySyncKeyButton.IsEnabled = !changed && !string.IsNullOrWhiteSpace(_settings.SyncKey);
-    }
-
     private void OnCopySyncKeyClick(object sender, RoutedEventArgs e)
     {
+        if (string.IsNullOrWhiteSpace(_settings.SyncKey)) return;
         CopyPairingTextRequested?.Invoke(_settings.SyncKey, "已复制房间密码");
-    }
-
-    private void OnRegenerateKeyClick(object sender, RoutedEventArgs e)
-    {
-        SyncKeyBox.Text = SyncCrypto.GenerateSyncKey();
-    }
-
-    private void OnCancelSyncKeyClick(object sender, RoutedEventArgs e)
-    {
-        SyncKeyBox.Text = _settings.SyncKey;
-    }
-
-    private void OnSaveSyncKeyClick(object sender, RoutedEventArgs e)
-    {
-        var key = SyncKeyBox.Text.Trim();
-        if (key.Length < 8)
-        {
-            ShowNotice("房间密码至少需要 8 位");
-            SyncKeyBox.Focus();
-            return;
-        }
-        if (key != _settings.SyncKey)
-            PairingKeySaved?.Invoke(key);
     }
 
     private void OnCopyGroupIdClick(object sender, RoutedEventArgs e)

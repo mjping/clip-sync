@@ -35,6 +35,8 @@ public sealed class ManagedWsClient : IAsyncDisposable
     private readonly ChunkReassembler _reassembler = new();
     private readonly ConcurrentDictionary<long, TaskCompletionSource<bool>> _pendingPongs = new();
     private TaskCompletionSource<List<LobbyRoomInfo>>? _pendingRoomsList;
+    private TaskCompletionSource<RoomMetaResultMessage>? _pendingRoomMetaResult;
+    private TaskCompletionSource<CheckRoomNameResultMessage>? _pendingRoomNameCheck;
 
     private volatile WebSocketConnection? _activeConn;
     private volatile WsClientState _state = WsClientState.Disconnected;
@@ -62,6 +64,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
     public event Action<FileDoneMessage>? FileDoneReceived;
     public event Action<FileAckMessage>? FileAckReceived;
     public event Action<FileCancelMessage>? FileCancelReceived;
+    public event Action<string, bool>? RoomMetaSynced;
 
     public ManagedWsClient(
         Uri endpoint,
@@ -125,17 +128,55 @@ public sealed class ManagedWsClient : IAsyncDisposable
             await conn.SendControlAsync(message, ct).ConfigureAwait(false);
     }
 
-    public async Task SendRoomMetaAsync(string roomName, bool visibleInLobby, CancellationToken ct = default)
+    public async Task<RoomMetaResultMessage?> SendRoomMetaAsync(string roomName, bool visibleInLobby, CancellationToken ct = default)
     {
         var conn = _activeConn;
-        if (conn is null || !conn.IsOpen || _state != WsClientState.Ready) return;
+        if (conn is null || !conn.IsOpen || _state != WsClientState.Ready) return null;
+
+        var tcs = new TaskCompletionSource<RoomMetaResultMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prev = Interlocked.Exchange(ref _pendingRoomMetaResult, tcs);
+        prev?.TrySetCanceled();
+
         try
         {
             await conn.SendControlAsync(RoomMetaMessage.Create(roomName, visibleInLobby), ct).ConfigureAwait(false);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+            return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
         catch
         {
-            // Ignore transient write errors; next reconnect sends latest room meta in auth.
+            return null;
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _pendingRoomMetaResult, null, tcs);
+        }
+    }
+
+    public async Task<CheckRoomNameResultMessage?> CheckRoomNameAvailableAsync(string roomName, CancellationToken ct = default)
+    {
+        var conn = _activeConn;
+        if (conn is null || !conn.IsOpen || _state != WsClientState.Ready) return null;
+
+        var tcs = new TaskCompletionSource<CheckRoomNameResultMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prev = Interlocked.Exchange(ref _pendingRoomNameCheck, tcs);
+        prev?.TrySetCanceled();
+
+        try
+        {
+            await conn.SendControlAsync(CheckRoomNameMessage.Create(roomName), ct).ConfigureAwait(false);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+            return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _pendingRoomNameCheck, null, tcs);
         }
     }
 
@@ -391,6 +432,27 @@ public sealed class ManagedWsClient : IAsyncDisposable
                         var resp = ControlMessageParser.Deserialize<RoomsListMessage>(json);
                         var waiter = Interlocked.Exchange(ref _pendingRoomsList, null);
                         waiter?.TrySetResult(resp.Rooms ?? []);
+                        break;
+                    }
+                    case "room_meta_res":
+                    {
+                        var resp = ControlMessageParser.Deserialize<RoomMetaResultMessage>(json);
+                        var waiter = Interlocked.Exchange(ref _pendingRoomMetaResult, null);
+                        waiter?.TrySetResult(resp);
+                        break;
+                    }
+                    case "check_room_name_res":
+                    {
+                        var resp = ControlMessageParser.Deserialize<CheckRoomNameResultMessage>(json);
+                        var waiter = Interlocked.Exchange(ref _pendingRoomNameCheck, null);
+                        waiter?.TrySetResult(resp);
+                        break;
+                    }
+                    case "room_meta":
+                    {
+                        var meta = ControlMessageParser.Deserialize<RoomMetaMessage>(json);
+                        if (!string.IsNullOrWhiteSpace(meta.RoomName))
+                            RoomMetaSynced?.Invoke(meta.RoomName, meta.RoomVisible);
                         break;
                     }
                     case "ack":

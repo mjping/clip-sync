@@ -9,6 +9,8 @@ import com.clipsync.app.protocol.AuthMessage
 import com.clipsync.app.protocol.AuthOkMessage
 import com.clipsync.app.protocol.BinaryChunkCodec
 import com.clipsync.app.protocol.ChallengeMessage
+import com.clipsync.app.protocol.CheckRoomNameMessage
+import com.clipsync.app.protocol.CheckRoomNameResultMessage
 import com.clipsync.app.protocol.ChunkReassembler
 import com.clipsync.app.protocol.DecodedFileChunkFrame
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
@@ -26,6 +28,7 @@ import com.clipsync.app.protocol.PongMessage
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import com.clipsync.app.protocol.RoomMetaMessage
+import com.clipsync.app.protocol.RoomMetaResultMessage
 import com.clipsync.app.protocol.RoomsListMessage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -77,7 +80,8 @@ class ManagedWsClient(
     private val onFileDoneReceived: (FileDoneMessage) -> Unit = {},
     private val onFileAckReceived: (FileAckMessage) -> Unit = {},
     private val onFileCancelReceived: (FileCancelMessage) -> Unit = {},
-    private val getRoomMeta: (() -> Pair<String, Boolean>)? = null
+    private val getRoomMeta: (() -> Pair<String, Boolean>)? = null,
+    private val onRoomMetaSynced: (String, Boolean) -> Unit = { _, _ -> }
 ) {
     private val backoffSec = intArrayOf(1, 2, 4, 8, 15, 30)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -87,6 +91,12 @@ class ManagedWsClient(
 
     @Volatile
     private var pendingRoomsList: CompletableDeferred<List<LobbyRoomInfo>>? = null
+
+    @Volatile
+    private var pendingRoomMetaResult: CompletableDeferred<RoomMetaResultMessage>? = null
+
+    @Volatile
+    private var pendingRoomNameCheck: CompletableDeferred<CheckRoomNameResultMessage>? = null
 
     @Volatile
     var publicRoomId: String? = null
@@ -157,10 +167,40 @@ class ManagedWsClient(
         return runCatching { ws.send(json) }.getOrDefault(false)
     }
 
-    fun sendRoomMeta(roomName: String, visibleInLobby: Boolean) {
-        val ws = activeSocket ?: return
-        if (state != WsClientState.Ready) return
-        runCatching { ws.send(ProtocolJson.encode(RoomMetaMessage(roomName = roomName, roomVisible = visibleInLobby))) }
+    suspend fun sendRoomMetaAndAwait(roomName: String, visibleInLobby: Boolean): RoomMetaResultMessage? {
+        val ws = activeSocket ?: return null
+        if (state != WsClientState.Ready) return null
+        val deferred = CompletableDeferred<RoomMetaResultMessage>()
+        pendingRoomMetaResult?.cancel()
+        pendingRoomMetaResult = deferred
+        val sent = runCatching {
+            ws.send(ProtocolJson.encode(RoomMetaMessage(roomName = roomName, roomVisible = visibleInLobby)))
+        }.getOrDefault(false)
+        if (!sent) {
+            pendingRoomMetaResult = null
+            return null
+        }
+        return withTimeoutOrNull(2_500L) { deferred.await() }.also {
+            if (pendingRoomMetaResult === deferred) pendingRoomMetaResult = null
+        }
+    }
+
+    suspend fun checkRoomNameAvailable(roomName: String): CheckRoomNameResultMessage? {
+        val ws = activeSocket ?: return null
+        if (state != WsClientState.Ready) return null
+        val deferred = CompletableDeferred<CheckRoomNameResultMessage>()
+        pendingRoomNameCheck?.cancel()
+        pendingRoomNameCheck = deferred
+        val sent = runCatching {
+            ws.send(ProtocolJson.encode(CheckRoomNameMessage(roomName = roomName)))
+        }.getOrDefault(false)
+        if (!sent) {
+            pendingRoomNameCheck = null
+            return null
+        }
+        return withTimeoutOrNull(2_500L) { deferred.await() }.also {
+            if (pendingRoomNameCheck === deferred) pendingRoomNameCheck = null
+        }
     }
 
     suspend fun requestRoomsList(): List<LobbyRoomInfo>? {
@@ -312,6 +352,29 @@ class ManagedWsClient(
                             runCatching {
                                 val msg = ProtocolJson.decode<RoomsListMessage>(text)
                                 pendingRoomsList?.complete(msg.rooms)
+                            }
+                        }
+
+                        "room_meta_res" -> {
+                            runCatching {
+                                val msg = ProtocolJson.decode<RoomMetaResultMessage>(text)
+                                pendingRoomMetaResult?.complete(msg)
+                            }
+                        }
+
+                        "check_room_name_res" -> {
+                            runCatching {
+                                val msg = ProtocolJson.decode<CheckRoomNameResultMessage>(text)
+                                pendingRoomNameCheck?.complete(msg)
+                            }
+                        }
+
+                        "room_meta" -> {
+                            runCatching {
+                                val msg = ProtocolJson.decode<RoomMetaMessage>(text)
+                                if (msg.roomName.isNotBlank()) {
+                                    onRoomMetaSynced(msg.roomName, msg.roomVisible)
+                                }
                             }
                         }
 

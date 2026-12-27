@@ -82,7 +82,8 @@ data class AuthOkMessage(
     val serverSig: String? = null,
     val peers: List<PeerInfo> = emptyList(),
     val latestMeta: LatestItemMeta? = null,
-    val publicRoomId: String? = null
+    val publicRoomId: String? = null,
+    val roomName: String? = null
 )
 
 /**
@@ -122,6 +123,38 @@ data class RoomMetaMessage(
     val t: String = "room_meta",
     val roomName: String,
     val roomVisible: Boolean
+)
+
+/**
+ * 中转站对在线更新房间元信息的校验结果。
+ */
+@Serializable
+data class RoomMetaResultMessage(
+    val t: String = "room_meta_res",
+    val ok: Boolean,
+    val roomName: String,
+    val roomVisible: Boolean,
+    val code: String? = null,
+    val message: String? = null
+)
+
+/**
+ * 新建房间前检查中转站内该房间名是否可用。
+ */
+@Serializable
+data class CheckRoomNameMessage(
+    val t: String = "check_room_name",
+    val roomName: String
+)
+
+/**
+ * 中转站对房间名可用性的检查结果。
+ */
+@Serializable
+data class CheckRoomNameResultMessage(
+    val t: String = "check_room_name_res",
+    val available: Boolean,
+    val message: String? = null
 )
 
 @Serializable

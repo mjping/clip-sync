@@ -115,7 +115,12 @@ public sealed class RelayConnectionHandler
             joinedRoom = room;
 
             await conn.SendControlAsync(
-                AuthOkMessage.Create(session.SessionId, otherPeers, latestMeta, publicRoomId: room.PublicRoomId),
+                AuthOkMessage.Create(
+                    session.SessionId,
+                    otherPeers,
+                    latestMeta,
+                    publicRoomId: room.PublicRoomId,
+                    roomName: string.IsNullOrWhiteSpace(room.RoomName) ? null : room.RoomName),
                 ct).ConfigureAwait(false);
 
             _logger.LogInformation("Peer connected: device={Device} platform={Platform} group={Group} peers={Count}",
@@ -214,7 +219,17 @@ public sealed class RelayConnectionHandler
             case "room_meta":
             {
                 var meta = ControlMessageParser.Deserialize<RoomMetaMessage>(json);
-                _rooms.UpdateRoomMeta(room, session, meta.RoomName, meta.RoomVisible);
+                var res = await _rooms.TryUpdateRoomMetaAsync(room, session, meta.RoomName, meta.RoomVisible, ct).ConfigureAwait(false);
+                await session.Connection.SendControlAsync(res, ct).ConfigureAwait(false);
+                break;
+            }
+            case "check_room_name":
+            {
+                var req = ControlMessageParser.Deserialize<CheckRoomNameMessage>(json);
+                var (available, message) = _rooms.CheckRoomNameAvailable(req.RoomName);
+                await session.Connection.SendControlAsync(
+                    CheckRoomNameResultMessage.Create(available, message),
+                    ct).ConfigureAwait(false);
                 break;
             }
             case "file_offer":

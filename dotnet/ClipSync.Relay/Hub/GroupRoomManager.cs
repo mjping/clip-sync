@@ -206,20 +206,123 @@ public sealed class GroupRoomManager
         }
     }
 
-    public void UpdateRoomMeta(GroupRoom room, RelayPeerSession session, string? roomName, bool visibleInLobby)
+    public (bool Available, string? Message) CheckRoomNameAvailable(string rawRoomName, string? excludeGroupId = null)
     {
-        lock (room.Gate)
+        var normalized = RoomNameGenerator.Normalize(rawRoomName, string.Empty);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return (false, "房间名不能为空");
+
+        lock (_globalGate)
         {
-            room.LastActivityUtc = DateTimeOffset.UtcNow;
-            if (!string.IsNullOrWhiteSpace(roomName))
-            {
-                var normalized = RoomNameGenerator.Normalize(roomName, room.RoomName);
-                session.RoomName = normalized;
-                room.RoomName = normalized;
-            }
-            session.RoomVisible = visibleInLobby;
-            room.VisibleInLobby = visibleInLobby;
+            if (IsRoomNameTakenLocked(normalized, excludeGroupId))
+                return (false, $"房间名「{normalized}」已被其他房间占用，请换一个名称");
         }
+        return (true, null);
+    }
+
+    public async Task<RoomMetaResultMessage> TryUpdateRoomMetaAsync(
+        GroupRoom room,
+        RelayPeerSession session,
+        string? roomName,
+        bool visibleInLobby,
+        CancellationToken ct)
+    {
+        List<RelayPeerSession> otherPeers = [];
+        string effectiveName;
+
+        lock (_globalGate)
+        {
+            lock (room.Gate)
+            {
+                var requested = string.IsNullOrWhiteSpace(roomName)
+                    ? room.RoomName
+                    : RoomNameGenerator.Normalize(roomName, room.RoomName);
+
+                if (!string.IsNullOrWhiteSpace(requested) &&
+                    IsRoomNameTakenLocked(requested, excludeGroupId: room.GroupId))
+                {
+                    return RoomMetaResultMessage.Create(
+                        ok: false,
+                        roomName: room.RoomName,
+                        roomVisible: room.VisibleInLobby,
+                        code: "ROOM_NAME_TAKEN",
+                        message: $"房间名「{requested}」已被其他房间占用，请换一个名称");
+                }
+
+                room.LastActivityUtc = DateTimeOffset.UtcNow;
+                if (!string.IsNullOrWhiteSpace(requested))
+                {
+                    session.RoomName = requested;
+                    room.RoomName = requested;
+                }
+                session.RoomVisible = visibleInLobby;
+                room.VisibleInLobby = visibleInLobby;
+                effectiveName = room.RoomName;
+
+                otherPeers = room.Peers.Values
+                    .Where(p => !string.Equals(p.DeviceId, session.DeviceId, StringComparison.Ordinal))
+                    .ToList();
+            }
+        }
+
+        // Notify other online devices in the same room so their room name / visibility stays in sync.
+        if (!string.IsNullOrWhiteSpace(effectiveName) && otherPeers.Count > 0)
+        {
+            var syncMsg = RoomMetaMessage.Create(effectiveName, visibleInLobby);
+            foreach (var peer in otherPeers)
+            {
+                try
+                {
+                    if (peer.Connection.IsOpen)
+                        await peer.Connection.SendControlAsync(syncMsg, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Handled by peer receive loop.
+                }
+            }
+        }
+
+        return RoomMetaResultMessage.Create(ok: true, roomName: effectiveName, roomVisible: visibleInLobby);
+    }
+
+    private bool IsRoomNameTakenLocked(string normalizedName, string? excludeGroupId)
+    {
+        foreach (var candidate in _rooms.Values)
+        {
+            if (excludeGroupId is not null &&
+                string.Equals(candidate.GroupId, excludeGroupId, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            lock (candidate.Gate)
+            {
+                if (candidate.Peers.Count <= 0)
+                    continue;
+                if (!string.IsNullOrWhiteSpace(candidate.RoomName) &&
+                    string.Equals(candidate.RoomName.Trim(), normalizedName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private string ResolveUniqueRoomNameLocked(string preferredName, string ownGroupId)
+    {
+        var baseName = RoomNameGenerator.Normalize(preferredName);
+        if (!IsRoomNameTakenLocked(baseName, ownGroupId))
+            return baseName;
+
+        for (var idx = 2; idx <= 999; idx++)
+        {
+            var suffix = $"-{idx}";
+            var maxBaseLen = Math.Max(1, RoomNameGenerator.MaxLength - suffix.Length);
+            var trimmedBase = baseName.Length > maxBaseLen ? baseName[..maxBaseLen] : baseName;
+            var candidate = trimmedBase + suffix;
+            if (!IsRoomNameTakenLocked(candidate, ownGroupId))
+                return candidate;
+        }
+
+        return RoomNameGenerator.Normalize($"{baseName[..Math.Min(baseName.Length, 16)]}-{RandomNumberGenerator.GetInt32(1000, 9999)}");
     }
 
     public async Task<(GroupRoom Room, List<PeerInfo> OtherPeers, LatestItemMeta? LatestMeta)> JoinAsync(
@@ -242,26 +345,51 @@ public sealed class GroupRoomManager
                 _rooms[session.GroupId] = room;
                 _roomsByPublicId[room.PublicRoomId] = room;
             }
-        }
 
-        lock (room.Gate)
-        {
-            room.LastActivityUtc = DateTimeOffset.UtcNow;
-            if (!string.IsNullOrWhiteSpace(session.RoomName))
-                room.RoomName = RoomNameGenerator.Normalize(session.RoomName, room.RoomName);
-            if (session.RoomVisible.HasValue)
-                room.VisibleInLobby = session.RoomVisible.Value;
+            lock (room.Gate)
+            {
+                room.LastActivityUtc = DateTimeOffset.UtcNow;
+                var hadOtherActivePeers = room.Peers.Values.Any(p => !string.Equals(p.DeviceId, session.DeviceId, StringComparison.Ordinal));
 
-            if (room.Peers.TryGetValue(session.DeviceId, out var existing))
-                replaced = existing;
+                if (!hadOtherActivePeers)
+                {
+                    var desired = !string.IsNullOrWhiteSpace(session.RoomName)
+                        ? session.RoomName!
+                        : room.RoomName;
+                    if (!string.IsNullOrWhiteSpace(desired))
+                    {
+                        var uniqueName = ResolveUniqueRoomNameLocked(desired, room.GroupId);
+                        room.RoomName = uniqueName;
+                        session.RoomName = uniqueName;
+                    }
+                    if (session.RoomVisible.HasValue)
+                        room.VisibleInLobby = session.RoomVisible.Value;
+                }
+                else
+                {
+                    // Same room already has active peers: adopt its authoritative name if set,
+                    // otherwise assign a unique name from the incoming peer.
+                    if (string.IsNullOrWhiteSpace(room.RoomName) && !string.IsNullOrWhiteSpace(session.RoomName))
+                    {
+                        var uniqueName = ResolveUniqueRoomNameLocked(session.RoomName!, room.GroupId);
+                        room.RoomName = uniqueName;
+                    }
+                    session.RoomName = room.RoomName;
+                    if (session.RoomVisible.HasValue && !room.VisibleInLobby)
+                        room.VisibleInLobby = session.RoomVisible.Value;
+                }
 
-            room.Peers[session.DeviceId] = session;
-            otherPeers = room.Peers.Values
-                .Where(p => !string.Equals(p.DeviceId, session.DeviceId, StringComparison.Ordinal))
-                .Select(p => p.ToPeerInfo())
-                .ToList();
+                if (room.Peers.TryGetValue(session.DeviceId, out var existing))
+                    replaced = existing;
 
-            latestMeta = GetValidLatestLocked(room)?.Envelope.ToLatestMeta();
+                room.Peers[session.DeviceId] = session;
+                otherPeers = room.Peers.Values
+                    .Where(p => !string.Equals(p.DeviceId, session.DeviceId, StringComparison.Ordinal))
+                    .Select(p => p.ToPeerInfo())
+                    .ToList();
+
+                latestMeta = GetValidLatestLocked(room)?.Envelope.ToLatestMeta();
+            }
         }
 
         if (replaced is not null)

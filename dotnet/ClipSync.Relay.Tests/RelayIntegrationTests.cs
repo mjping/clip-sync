@@ -522,6 +522,54 @@ public class RelayIntegrationTests
         Assert.Equal("清风茶室", rooms[0].RoomName);
     }
 
+    [Fact]
+    public async Task RoomLobby_EnforcesUniqueRoomNames_AndReleasesWhenEmpty()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        var roomAKeys = SyncCrypto.DeriveKeys("room-a-unique-name-key");
+        var roomBKeys = SyncCrypto.DeriveKeys("room-b-unique-name-key");
+
+        await using var roomA = await ConnectAndAuthAsync(
+            factory, roomAKeys, "win-a", "PC-A", ProtocolConstants.PlatformWindows,
+            roomName: "薄荷工坊", roomVisible: true);
+        Assert.Equal("薄荷工坊", roomA.AuthOk.RoomName);
+
+        // Room B joins with duplicate preferred name -> auto-disambiguated so sync never breaks, names stay unique
+        await using var roomB = await ConnectAndAuthAsync(
+            factory, roomBKeys, "win-b", "PC-B", ProtocolConstants.PlatformWindows,
+            roomName: "薄荷工坊", roomVisible: true);
+        Assert.Equal("薄荷工坊-2", roomB.AuthOk.RoomName);
+
+        var rooms = await FetchRoomsUnauthenticatedAsync(factory);
+        Assert.Equal(2, rooms.Count);
+        Assert.Equal(2, rooms.Select(r => r.RoomName).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+
+        // CheckRoomName reports taken for "薄荷工坊" and available for "翡翠书房"
+        await roomB.Conn.SendControlAsync(CheckRoomNameMessage.Create("薄荷工坊"), CancellationToken.None);
+        var checkTaken = await ExpectControlAsync<CheckRoomNameResultMessage>(roomB.Conn, "check_room_name_res");
+        Assert.False(checkTaken.Available);
+
+        await roomB.Conn.SendControlAsync(CheckRoomNameMessage.Create("翡翠书房"), CancellationToken.None);
+        var checkFree = await ExpectControlAsync<CheckRoomNameResultMessage>(roomB.Conn, "check_room_name_res");
+        Assert.True(checkFree.Available);
+
+        // Explicit rename to Room A's name must be rejected with ROOM_NAME_TAKEN
+        await roomB.Conn.SendControlAsync(RoomMetaMessage.Create("薄荷工坊", roomVisible: true), CancellationToken.None);
+        var renameErr = await ExpectControlAsync<RoomMetaResultMessage>(roomB.Conn, "room_meta_res");
+        Assert.False(renameErr.Ok);
+        Assert.Equal("ROOM_NAME_TAKEN", renameErr.Code);
+        Assert.Equal("薄荷工坊-2", renameErr.RoomName);
+
+        // Once Room A leaves completely, "薄荷工坊" becomes available again and Room B can rename to it
+        await roomA.Conn.DisposeAsync();
+        await Task.Delay(50);
+
+        await roomB.Conn.SendControlAsync(RoomMetaMessage.Create("薄荷工坊", roomVisible: true), CancellationToken.None);
+        var renameOk = await ExpectControlAsync<RoomMetaResultMessage>(roomB.Conn, "room_meta_res");
+        Assert.True(renameOk.Ok);
+        Assert.Equal("薄荷工坊", renameOk.RoomName);
+    }
+
     private sealed record ConnectedPeer(WebSocketConnection Conn, AuthOkMessage AuthOk) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Conn.DisposeAsync();

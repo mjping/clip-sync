@@ -386,22 +386,26 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCreateNewRoom.setOnClickListener {
-            val updated = app.configStore.current.withNewRandomRoom()
-            savePairing(updated, toastMsg = "已新建并进入房间「${updated.roomName}」")
+            showCreateRoomDialog()
+        }
+
+        binding.btnDirectJoinRoom.setOnClickListener {
+            showDirectJoinRoomDialog()
         }
 
         binding.etRoomName.doAfterTextChanged {
+            binding.tilRoomName.error = null
             updateRoomNameActions()
         }
         binding.btnRandomRoomName.setOnClickListener {
-            val generated = RoomNameGenerator.generate()
+            val generated = app.syncEngine.pickUniqueRandomRoomName()
             binding.etRoomName.setText(generated)
             applyRoomMetaChange(generated, binding.switchRoomVisibleInLobby.isChecked)
         }
         binding.btnSaveRoomName.setOnClickListener {
             val name = binding.etRoomName.text?.toString()?.trim().orEmpty()
             if (name.isBlank()) {
-                Toast.makeText(this, "房间名不能为空", Toast.LENGTH_SHORT).show()
+                binding.tilRoomName.error = "房间名不能为空"
                 return@setOnClickListener
             }
             applyRoomMetaChange(name, binding.switchRoomVisibleInLobby.isChecked)
@@ -409,15 +413,11 @@ class MainActivity : AppCompatActivity() {
         }
         binding.switchRoomVisibleInLobby.setOnCheckedChangeListener { _, isChecked ->
             if (loadingSettingsUi) return@setOnCheckedChangeListener
-            val name = binding.etRoomName.text?.toString()?.trim().orEmpty().ifBlank { app.configStore.current.roomName }
-            applyRoomMetaChange(name, isChecked)
+            applyRoomMetaChange(app.configStore.current.roomName, isChecked)
         }
         binding.switchRoomClipboardSync.setOnCheckedChangeListener { _, isChecked ->
             if (loadingSettingsUi) return@setOnCheckedChangeListener
             setClipboardSyncEnabled(isChecked)
-        }
-        binding.btnRandomSyncKey.setOnClickListener {
-            binding.etSyncKey.setText(SyncCrypto.generateSyncKey())
         }
 
         binding.btnCopyGroupId.setOnClickListener {
@@ -498,28 +498,13 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
 
-        binding.etSyncKey.doAfterTextChanged {
-            binding.tilSyncKey.error = null
-            updatePairingActions()
-        }
-        binding.btnCancelSyncKey.setOnClickListener {
-            binding.etSyncKey.setText(app.configStore.current.syncKey)
-            finishEditingKey()
-        }
-        binding.btnSaveSyncKey.setOnClickListener {
-            val updated = try {
-                app.configStore.current.withPairingKey(binding.etSyncKey.text.toString())
-            } catch (err: IllegalArgumentException) {
-                binding.tilSyncKey.error = err.message
-                return@setOnClickListener
-            }
-            savePairing(updated)
-        }
         binding.btnCopySyncKey.setOnClickListener {
+            val key = app.configStore.current.syncKey
+            if (key.isBlank()) return@setOnClickListener
             app.clipboardController.copyFromHistoryLocally(
                 ProtocolConstants.KIND_TEXT,
                 ProtocolConstants.MIME_TEXT_PLAIN,
-                app.configStore.current.syncKey,
+                key,
                 null,
                 null
             )
@@ -984,6 +969,12 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }
         }
+
+        lifecycleScope.launch {
+            app.configStore.config.collect { cfg ->
+                loadRoomUi(cfg)
+            }
+        }
     }
 
     private fun loadMoreHistoryPage() {
@@ -1064,15 +1055,288 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyRoomMetaChange(roomName: String, visibleInLobby: Boolean) {
-        val updated = app.configStore.current.withRoomMeta(roomName, visibleInLobby)
-        app.configStore.save(updated)
-        app.syncEngine.updateRoomMeta(updated.roomName, updated.roomVisibleInLobby)
-        loadRoomUi(updated)
-        Toast.makeText(
-            this,
-            if (visibleInLobby) "房间「${updated.roomName}」已在大厅公开显示" else "房间「${updated.roomName}」已设为隐藏",
-            Toast.LENGTH_SHORT
-        ).show()
+        val prevName = app.configStore.current.roomName
+        binding.btnSaveRoomName.isEnabled = false
+        binding.btnRandomRoomName.isEnabled = false
+        binding.switchRoomVisibleInLobby.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                val res = app.syncEngine.updateRoomMetaSuspend(roomName, visibleInLobby)
+                if (!res.ok) {
+                    binding.tilRoomName.error = res.errorMessage ?: "房间名已被占用"
+                    loadingSettingsUi = true
+                    binding.switchRoomVisibleInLobby.isChecked = res.visibleInLobby
+                    loadingSettingsUi = false
+                    Toast.makeText(this@MainActivity, res.errorMessage ?: "房间名已被占用", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                binding.tilRoomName.error = null
+                loadRoomUi(app.configStore.current)
+                val msg = if (res.roomName != prevName) {
+                    "房间名已改为「${res.roomName}」"
+                } else if (res.visibleInLobby) {
+                    "房间「${res.roomName}」已在大厅公开显示"
+                } else {
+                    "房间「${res.roomName}」已设为隐藏"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            } finally {
+                binding.btnSaveRoomName.isEnabled = true
+                binding.btnRandomRoomName.isEnabled = true
+                binding.switchRoomVisibleInLobby.isEnabled = true
+            }
+        }
+    }
+
+    private fun showCreateRoomDialog() {
+        val dp = resources.displayMetrics.density
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
+        }
+
+        val nameLabel = TextView(this).apply {
+            text = "房间名（同一中转内不可重复）"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            textSize = 12f
+        }
+        val nameRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (4 * dp).toInt() }
+        }
+        val etName = EditText(this).apply {
+            setText(app.syncEngine.pickUniqueRandomRoomName())
+            hint = "最多 24 字"
+            isSingleLine = true
+            textSize = 14f
+            filters = arrayOf(android.text.InputFilter.LengthFilter(RoomNameGenerator.MAX_LENGTH))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnRandName = TextView(this).apply {
+            text = "随机"
+            setBackgroundResource(R.drawable.bg_pill_badge)
+            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.canvas_bg))
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = (8 * dp).toInt() }
+            setOnClickListener { etName.setText(app.syncEngine.pickUniqueRandomRoomName()) }
+        }
+        nameRow.addView(etName)
+        nameRow.addView(btnRandName)
+
+        val pwdLabel = TextView(this).apply {
+            text = "房间密码（至少 8 位）"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (10 * dp).toInt() }
+        }
+        val pwdRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (4 * dp).toInt() }
+        }
+        val etPwd = EditText(this).apply {
+            setText(SyncCrypto.generateSyncKey())
+            hint = "至少 8 位"
+            isSingleLine = true
+            typeface = Typeface.MONOSPACE
+            textSize = 13.5f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnRandPwd = TextView(this).apply {
+            text = "随机"
+            setBackgroundResource(R.drawable.bg_pill_badge)
+            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.canvas_bg))
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = (8 * dp).toInt() }
+            setOnClickListener { etPwd.setText(SyncCrypto.generateSyncKey()) }
+        }
+        pwdRow.addView(etPwd)
+        pwdRow.addView(btnRandPwd)
+
+        val cbVisible = CheckBox(this).apply {
+            text = "在大厅公开显示"
+            isChecked = true
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (8 * dp).toInt() }
+        }
+        val tvErr = TextView(this).apply {
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.rose_text))
+            textSize = 12f
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (4 * dp).toInt() }
+        }
+
+        etName.doAfterTextChanged { tvErr.visibility = View.GONE }
+        etPwd.doAfterTextChanged { tvErr.visibility = View.GONE }
+
+        container.addView(nameLabel)
+        container.addView(nameRow)
+        container.addView(pwdLabel)
+        container.addView(pwdRow)
+        container.addView(cbVisible)
+        container.addView(tvErr)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("新建房间")
+            .setView(container)
+            .setPositiveButton("创建并进入", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.show()
+
+        val posBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        posBtn.setOnClickListener {
+            val name = RoomNameGenerator.normalize(etName.text?.toString(), "")
+            val pwd = etPwd.text?.toString()?.trim().orEmpty()
+            if (name.isBlank()) {
+                tvErr.text = "请输入房间名"
+                tvErr.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+            if (pwd.length < 8) {
+                tvErr.text = "房间密码至少需要 8 位"
+                tvErr.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+
+            posBtn.isEnabled = false
+            posBtn.text = "检查名称中..."
+            etName.isEnabled = false
+            etPwd.isEnabled = false
+            cbVisible.isEnabled = false
+            tvErr.visibility = View.GONE
+
+            lifecycleScope.launch {
+                val (available, errMsg) = app.syncEngine.checkNewRoomNameAvailable(name)
+                if (!dialog.isShowing) return@launch
+                if (!available) {
+                    posBtn.isEnabled = true
+                    posBtn.text = "创建并进入"
+                    etName.isEnabled = true
+                    etPwd.isEnabled = true
+                    cbVisible.isEnabled = true
+                    tvErr.text = errMsg ?: "房间名「$name」已被占用"
+                    tvErr.visibility = View.VISIBLE
+                    return@launch
+                }
+                val visible = cbVisible.isChecked
+                dialog.dismiss()
+                val updated = app.configStore.current
+                    .withUpsertedCurrentRoom()
+                    .withPairingKey(pwd, newRoomName = name, visibleInLobby = visible)
+                savePairing(updated, toastMsg = "已新建并进入房间「${updated.roomName}」")
+            }
+        }
+    }
+
+    private fun showDirectJoinRoomDialog() {
+        val dp = resources.displayMetrics.density
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
+        }
+
+        val tvHint = TextView(this).apply {
+            text = "用于加入未在大厅公开的隐藏房间，连上后自动同步房间名"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+            textSize = 12f
+        }
+        val etPassword = EditText(this).apply {
+            hint = "输入对方分享的房间密码（至少 8 位）"
+            isSingleLine = true
+            typeface = Typeface.MONOSPACE
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (10 * dp).toInt() }
+        }
+        val tvError = TextView(this).apply {
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.rose_text))
+            textSize = 12f
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (4 * dp).toInt() }
+        }
+        val cbFilesOnly = CheckBox(this).apply {
+            text = "暂不同步剪贴板（仅传文件）"
+            isChecked = false
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (8 * dp).toInt() }
+        }
+
+        etPassword.doAfterTextChanged { tvError.visibility = View.GONE }
+        container.addView(tvHint)
+        container.addView(etPassword)
+        container.addView(tvError)
+        container.addView(cbFilesOnly)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("密码进房")
+            .setView(container)
+            .setPositiveButton("进入房间", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.show()
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val pwd = etPassword.text?.toString()?.trim().orEmpty()
+            if (pwd.length < 8) {
+                tvError.text = "房间密码至少需要 8 位"
+                tvError.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+
+            val filesOnly = cbFilesOnly.isChecked
+            dialog.dismiss()
+            val cur = app.configStore.current
+            val targetGid = runCatching { SyncCrypto.deriveKeys(pwd).groupId }.getOrDefault("")
+            val existingSaved = cur.savedRooms.firstOrNull { it.groupId.equals(targetGid, ignoreCase = true) }
+            val initialName = existingSaved?.roomName?.takeIf { it.isNotBlank() }
+                ?: app.syncEngine.pickUniqueRandomRoomName()
+            val visible = existingSaved?.visibleInLobby ?: true
+
+            val updated = cur.withUpsertedCurrentRoom()
+                .withPairingKey(pwd, newRoomName = initialName, visibleInLobby = visible)
+                .copy(syncEnabled = !filesOnly)
+            savePairing(
+                updated,
+                toastMsg = if (filesOnly) "已进入房间「${updated.roomName}」（仅传文件）" else "已进入房间「${updated.roomName}」"
+            )
+        }
     }
 
     private fun setClipboardSyncEnabled(enabled: Boolean) {
@@ -1306,12 +1570,11 @@ class MainActivity : AppCompatActivity() {
     private fun loadRoomUi(config: AppConfig) {
         loadingSettingsUi = true
         try {
-            if (binding.etRoomName.text?.toString() != config.roomName) {
+            if (!binding.etRoomName.hasFocus() && binding.etRoomName.text?.toString() != config.roomName) {
                 binding.etRoomName.setText(config.roomName)
             }
-            if (binding.etSyncKey.text?.toString() != config.syncKey) {
-                binding.etSyncKey.setText(config.syncKey)
-            }
+            binding.tvSyncKeyValue.text = config.syncKey.ifBlank { "尚未进入房间" }
+            binding.btnCopySyncKey.visibility = if (config.syncKey.isNotBlank()) View.VISIBLE else View.GONE
             binding.switchRoomVisibleInLobby.isChecked = config.roomVisibleInLobby
             binding.switchRoomClipboardSync.isChecked = config.syncEnabled
             binding.switchSyncEnabled.isChecked = config.syncEnabled
@@ -1319,26 +1582,16 @@ class MainActivity : AppCompatActivity() {
         } finally {
             loadingSettingsUi = false
         }
-        updatePairingActions()
         updateRoomNameActions()
         rebuildSavedRoomsChips(config)
     }
 
-    private fun updatePairingActions() {
-        val saved = app.configStore.current.syncKey
-        val changed = binding.etSyncKey.text.toString().trim() != saved
-        binding.btnCopySyncKey.visibility = if (!changed && saved.isNotBlank()) View.VISIBLE else View.GONE
-        binding.pairingActions.visibility = if (changed) View.VISIBLE else View.GONE
-        binding.tvChangeGroupHint.visibility = if (changed && saved.isNotBlank()) View.VISIBLE else View.GONE
-    }
-
     private fun finishEditingKey() {
-        binding.etSyncKey.clearFocus()
         binding.etRoomName.clearFocus()
         WindowCompat.getInsetsController(window, binding.root).hide(WindowInsetsCompat.Type.ime())
     }
 
-    private fun savePairing(updated: AppConfig, toastMsg: String = "房间密码已保存，正在连接…") {
+    private fun savePairing(updated: AppConfig, toastMsg: String = "已切换房间，正在连接…") {
         app.configStore.save(updated)
         loadRoomUi(updated)
         finishEditingKey()

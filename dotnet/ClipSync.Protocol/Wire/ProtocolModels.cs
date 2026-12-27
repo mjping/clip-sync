@@ -77,7 +77,8 @@ public sealed record AuthOkMessage(
     string? ServerSig,
     List<PeerInfo> Peers,
     LatestItemMeta? LatestMeta,
-    string? PublicRoomId = null)
+    string? PublicRoomId = null,
+    string? RoomName = null)
 {
     public static AuthOkMessage Create(
         string sessionId,
@@ -85,8 +86,9 @@ public sealed record AuthOkMessage(
         LatestItemMeta? latestMeta,
         string? serverDeviceId = null,
         string? serverSig = null,
-        string? publicRoomId = null) =>
-        new("auth_ok", ProtocolConstants.ProtocolVersion, sessionId, serverDeviceId, serverSig, peers, latestMeta, publicRoomId);
+        string? publicRoomId = null,
+        string? roomName = null) =>
+        new("auth_ok", ProtocolConstants.ProtocolVersion, sessionId, serverDeviceId, serverSig, peers, latestMeta, publicRoomId, roomName);
 }
 
 /// <summary>
@@ -130,6 +132,49 @@ public sealed record RoomMetaMessage(
 {
     public static RoomMetaMessage Create(string roomName, bool roomVisible) =>
         new("room_meta", roomName, roomVisible);
+}
+
+/// <summary>
+/// 中转站对在线更新房间元信息的校验结果（含房间名冲突错误码 ROOM_NAME_TAKEN）。
+/// </summary>
+public sealed record RoomMetaResultMessage(
+    string T,
+    bool Ok,
+    string RoomName,
+    bool RoomVisible,
+    string? Code = null,
+    string? Message = null)
+{
+    public static RoomMetaResultMessage Create(
+        bool ok,
+        string roomName,
+        bool roomVisible,
+        string? code = null,
+        string? message = null) =>
+        new("room_meta_res", ok, roomName, roomVisible, code, message);
+}
+
+/// <summary>
+/// 新建房间前检查中转站内该房间名是否可用。
+/// </summary>
+public sealed record CheckRoomNameMessage(
+    string T,
+    string RoomName)
+{
+    public static CheckRoomNameMessage Create(string roomName) =>
+        new("check_room_name", roomName);
+}
+
+/// <summary>
+/// 中转站对房间名可用性的检查结果。
+/// </summary>
+public sealed record CheckRoomNameResultMessage(
+    string T,
+    bool Available,
+    string? Message = null)
+{
+    public static CheckRoomNameResultMessage Create(bool available, string? message = null) =>
+        new("check_room_name_res", available, message);
 }
 
 public sealed record AuthErrorMessage(

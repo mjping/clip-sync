@@ -339,9 +339,149 @@ class HybridSyncEngine(
         _relayLobbyNotice.value = fetched.errorMessage
     }
 
-    fun updateRoomMeta(roomName: String, visibleInLobby: Boolean) {
-        val normalized = RoomNameGenerator.normalize(roomName, configStore.current.roomName)
-        relayClient?.sendRoomMeta(normalized, visibleInLobby)
+    /**
+     * 在线更新当前房间名与大厅可见性的校验结果。
+     */
+    data class RoomMetaUpdateResult(
+        val ok: Boolean,
+        val roomName: String,
+        val visibleInLobby: Boolean,
+        val errorMessage: String? = null
+    )
+
+    suspend fun updateRoomMetaSuspend(roomName: String, visibleInLobby: Boolean): RoomMetaUpdateResult {
+        val cur = configStore.current
+        val normalized = RoomNameGenerator.normalize(roomName, "")
+        if (normalized.isBlank()) {
+            return RoomMetaUpdateResult(false, cur.roomName, cur.roomVisibleInLobby, "房间名不能为空")
+        }
+
+        val currentGid = keys?.groupId ?: ""
+        if (cur.savedRooms.any {
+                !it.groupId.equals(currentGid, ignoreCase = true) &&
+                    it.roomName.trim().equals(normalized, ignoreCase = true)
+            }
+        ) {
+            return RoomMetaUpdateResult(
+                false,
+                cur.roomName,
+                cur.roomVisibleInLobby,
+                "「我的房间」中已存在同名房间「$normalized」，请换一个名称"
+            )
+        }
+
+        if (isRoomNameTakenInKnownOtherRooms(normalized)) {
+            return RoomMetaUpdateResult(
+                false,
+                cur.roomName,
+                cur.roomVisibleInLobby,
+                "房间名「$normalized」已被其他房间占用，请换一个名称"
+            )
+        }
+
+        var finalName = normalized
+        var finalVisible = visibleInLobby
+        val activeRelay = relayClient
+        if (activeRelay != null && activeRelay.isReady) {
+            val resp = activeRelay.sendRoomMetaAndAwait(normalized, visibleInLobby)
+            if (resp != null) {
+                if (!resp.ok) {
+                    return RoomMetaUpdateResult(
+                        false,
+                        resp.roomName.ifBlank { cur.roomName },
+                        resp.roomVisible,
+                        resp.message ?: "房间名「$normalized」已被其他房间占用，请换一个名称"
+                    )
+                }
+                if (resp.roomName.isNotBlank()) finalName = resp.roomName
+                finalVisible = resp.roomVisible
+            }
+        }
+
+        val updated = cur.withRoomMeta(finalName, finalVisible)
+        configStore.save(updated)
+        emitLobbyRooms()
+        return RoomMetaUpdateResult(true, updated.roomName, updated.roomVisibleInLobby, null)
+    }
+
+    suspend fun checkNewRoomNameAvailable(rawName: String): Pair<Boolean, String?> {
+        val cur = configStore.current
+        val normalized = RoomNameGenerator.normalize(rawName, "")
+        if (normalized.isBlank()) return Pair(false, "房间名不能为空")
+
+        if (cur.roomName.trim().equals(normalized, ignoreCase = true)) {
+            return Pair(false, "房间名「$normalized」已被当前房间使用，请换一个名称")
+        }
+
+        if (cur.savedRooms.any { it.roomName.trim().equals(normalized, ignoreCase = true) }) {
+            return Pair(false, "「我的房间」中已存在同名房间「$normalized」，请换一个名称")
+        }
+
+        if (isRoomNameTakenInKnownOtherRooms(normalized)) {
+            return Pair(false, "房间名「$normalized」已被其他房间占用，请换一个名称")
+        }
+
+        val activeRelay = relayClient
+        if (activeRelay != null && activeRelay.isReady) {
+            val res = activeRelay.checkRoomNameAvailable(normalized)
+            if (res != null && !res.available) {
+                return Pair(false, res.message ?: "房间名「$normalized」已被其他房间占用，请换一个名称")
+            }
+        } else if (cur.effectiveRelayUrl.isNotBlank()) {
+            val fetched = RoomLobbyClient.fetchRelayRooms(cur.effectiveRelayUrl, cur.effectiveRelayToken.ifBlank { null })
+            if (fetched.rooms.any { it.roomName.trim().equals(normalized, ignoreCase = true) }) {
+                return Pair(false, "房间名「$normalized」已被其他房间占用，请换一个名称")
+            }
+        }
+
+        return Pair(true, null)
+    }
+
+    fun pickUniqueRandomRoomName(): String {
+        val used = collectUsedRoomNames(includeCurrent = true)
+        repeat(32) {
+            val candidate = RoomNameGenerator.generate()
+            if (used.none { it.equals(candidate, ignoreCase = true) }) return candidate
+        }
+        return RoomNameGenerator.normalize("${RoomNameGenerator.generate()}-${(10..99).random()}")
+    }
+
+    private fun collectUsedRoomNames(includeCurrent: Boolean): Set<String> {
+        val cur = configStore.current
+        val used = HashSet<String>()
+        if (includeCurrent && cur.roomName.isNotBlank()) used.add(cur.roomName.trim())
+        if (includeCurrent) {
+            for (r in cur.savedRooms) {
+                if (r.roomName.isNotBlank()) used.add(r.roomName.trim())
+            }
+        }
+        val currentRelayPublicId = relayClient?.publicRoomId
+        synchronized(lobbyGate) {
+            for (r in relayLobbyRooms) {
+                if (!includeCurrent && !currentRelayPublicId.isNullOrBlank() &&
+                    r.publicRoomId.equals(currentRelayPublicId, ignoreCase = true)
+                ) continue
+                if (r.roomName.isNotBlank()) used.add(r.roomName.trim())
+            }
+        }
+        for (d in _discoveredLanDevices.value) {
+            if (!includeCurrent && (d.isSameGroup || d.isConnected)) continue
+            val rn = d.roomName?.trim()
+            if (!rn.isNullOrBlank()) used.add(rn)
+        }
+        return used
+    }
+
+    private fun isRoomNameTakenInKnownOtherRooms(normalized: String): Boolean {
+        return collectUsedRoomNames(includeCurrent = false).any { it.equals(normalized, ignoreCase = true) }
+    }
+
+    private fun syncAuthoritativeRoomMeta(syncedName: String, syncedVisible: Boolean?) {
+        val cur = configStore.current
+        val targetName = RoomNameGenerator.normalize(syncedName, cur.roomName)
+        val targetVisible = syncedVisible ?: cur.roomVisibleInLobby
+        if (cur.roomName == targetName && cur.roomVisibleInLobby == targetVisible) return
+        configStore.save(cur.withRoomMeta(targetName, targetVisible))
         emitLobbyRooms()
     }
 
@@ -906,7 +1046,12 @@ class HybridSyncEngine(
                 emitStatus()
                 emitDiscoveredDevices()
             },
-            onAuthenticated = { authOk -> handleAuthenticated(client, authOk, config, isLanDirect, transportLabel) },
+            onAuthenticated = { authOk ->
+                if (!isLanDirect && !authOk.roomName.isNullOrBlank()) {
+                    syncAuthoritativeRoomMeta(authOk.roomName, null)
+                }
+                handleAuthenticated(client, authOk, config, isLanDirect, transportLabel)
+            },
             onEnvelopeReceived = { env ->
                 handleIncomingEnvelope(env, transportLabel) { ackJson ->
                     client.sendControlJson(ackJson)
@@ -934,6 +1079,9 @@ class HybridSyncEngine(
                     val cur = configStore.current
                     Pair(cur.roomName, cur.roomVisibleInLobby)
                 }
+            },
+            onRoomMetaSynced = if (isLanDirect) { _, _ -> } else { syncedName, syncedVisible ->
+                syncAuthoritativeRoomMeta(syncedName, syncedVisible)
             }
         )
         return client

@@ -188,6 +188,16 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<FileTransferItem>? RemoteFileReceived;
     public event Action<IReadOnlyList<DiscoveredLanDevice>>? DiscoveredDevicesChanged;
     public event Action<IReadOnlyList<LobbyRoomDisplayItem>, string?>? LobbyRoomsChanged;
+    public event Action<string, bool>? RoomMetaSynced;
+
+    /// <summary>
+    /// 在线更新当前房间名与大厅可见性的校验结果。
+    /// </summary>
+    public sealed record RoomMetaUpdateResult(
+        bool Ok,
+        string RoomName,
+        bool VisibleInLobby,
+        string? ErrorMessage);
 
     public HybridSyncEngine(
         AppSettings settings,
@@ -288,7 +298,24 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             };
             _relayClient.SessionDisconnected += () => _fileTransferManager?.OnChannelDisconnected("relay");
             _relayClient.AckReceived += ack => HandleAck(ack, "中转");
-            _relayClient.Authenticated += authOk => _ = HandleAuthenticatedAsync(_relayClient, authOk, isLanDirect: false, transportLabel: "中转");
+            _relayClient.Authenticated += authOk =>
+            {
+                if (!string.IsNullOrWhiteSpace(authOk.RoomName) &&
+                    !string.Equals(authOk.RoomName.Trim(), _roomName, StringComparison.Ordinal))
+                {
+                    _roomName = RoomNameGenerator.Normalize(authOk.RoomName, _roomName);
+                    RoomMetaSynced?.Invoke(_roomName, _roomVisibleInLobby);
+                    EmitLobbyRooms();
+                }
+                _ = HandleAuthenticatedAsync(_relayClient, authOk, isLanDirect: false, transportLabel: "中转");
+            };
+            _relayClient.RoomMetaSynced += (syncedName, syncedVisible) =>
+            {
+                _roomName = RoomNameGenerator.Normalize(syncedName, _roomName);
+                _roomVisibleInLobby = syncedVisible;
+                RoomMetaSynced?.Invoke(_roomName, _roomVisibleInLobby);
+                EmitLobbyRooms();
+            };
             _relayClient.EnvelopeReceived += env =>
                 _ = HandleIncomingEnvelopeAsync(env, "中转", (ack, ct) => _relayClient.SendControlAsync(ack, ct));
             _relayClient.FileOfferReceived += offer =>
@@ -316,15 +343,128 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         EmitStatus();
     }
 
-    public void UpdateRoomMeta(string roomName, bool visibleInLobby)
+    public async Task<RoomMetaUpdateResult> UpdateRoomMetaAsync(string roomName, bool visibleInLobby, CancellationToken ct = default)
     {
-        _roomName = RoomNameGenerator.Normalize(roomName, _roomName);
+        var normalized = RoomNameGenerator.Normalize(roomName, string.Empty);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return new RoomMetaUpdateResult(false, _roomName, _roomVisibleInLobby, "房间名不能为空");
+
+        if (IsRoomNameTakenInKnownOtherRooms(normalized))
+            return new RoomMetaUpdateResult(false, _roomName, _roomVisibleInLobby, $"房间名「{normalized}」已被其他房间占用，请换一个名称");
+
+        if (_relayClient is { IsReady: true })
+        {
+            var resp = await _relayClient.SendRoomMetaAsync(normalized, visibleInLobby, ct).ConfigureAwait(false);
+            if (resp is not null)
+            {
+                if (!resp.Ok)
+                {
+                    return new RoomMetaUpdateResult(
+                        false,
+                        string.IsNullOrWhiteSpace(resp.RoomName) ? _roomName : resp.RoomName,
+                        resp.RoomVisible,
+                        resp.Message ?? $"房间名「{normalized}」已被其他房间占用，请换一个名称");
+                }
+                normalized = string.IsNullOrWhiteSpace(resp.RoomName) ? normalized : resp.RoomName;
+                visibleInLobby = resp.RoomVisible;
+            }
+        }
+
+        _roomName = normalized;
         _roomVisibleInLobby = visibleInLobby;
-        if (_relayClient is not null)
-            _ = _relayClient.SendRoomMetaAsync(_roomName, _roomVisibleInLobby);
         if (_udpDiscovery is not null && visibleInLobby)
-            _ = _udpDiscovery.BroadcastAnnounceNowAsync();
+            _ = _udpDiscovery.BroadcastAnnounceNowAsync(ct);
         EmitLobbyRooms();
+        return new RoomMetaUpdateResult(true, _roomName, _roomVisibleInLobby, null);
+    }
+
+    public async Task<(bool Available, string? ErrorMessage)> CheckNewRoomNameAvailableAsync(
+        string rawName,
+        IReadOnlyList<SavedRoom>? savedRooms,
+        CancellationToken ct = default)
+    {
+        var normalized = RoomNameGenerator.Normalize(rawName, string.Empty);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return (false, "房间名不能为空");
+
+        if (string.Equals(normalized, _roomName, StringComparison.OrdinalIgnoreCase))
+            return (false, $"房间名「{normalized}」已被当前房间使用，请换一个名称");
+
+        if (savedRooms is not null &&
+            savedRooms.Any(r => string.Equals(r.RoomName?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)))
+            return (false, $"「我的房间」中已存在同名房间「{normalized}」，请换一个名称");
+
+        if (IsRoomNameTakenInKnownOtherRooms(normalized))
+            return (false, $"房间名「{normalized}」已被其他房间占用，请换一个名称");
+
+        if (_relayClient is { IsReady: true })
+        {
+            var res = await _relayClient.CheckRoomNameAvailableAsync(normalized, ct).ConfigureAwait(false);
+            if (res is not null && !res.Available)
+                return (false, res.Message ?? $"房间名「{normalized}」已被其他房间占用，请换一个名称");
+        }
+        else if (!string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl) &&
+                 Uri.TryCreate(_settings.EffectiveRelayUrl, UriKind.Absolute, out var relayUri))
+        {
+            var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct).ConfigureAwait(false);
+            if (fetched.Rooms.Any(r => string.Equals(r.RoomName?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)))
+                return (false, $"房间名「{normalized}」已被其他房间占用，请换一个名称");
+        }
+
+        return (true, null);
+    }
+
+    public string PickUniqueRandomRoomName(IReadOnlyList<SavedRoom>? savedRooms)
+    {
+        var used = CollectUsedRoomNames(savedRooms, includeCurrent: true);
+        for (var i = 0; i < 32; i++)
+        {
+            var candidate = RoomNameGenerator.Generate();
+            if (!used.Contains(candidate))
+                return candidate;
+        }
+        return RoomNameGenerator.Normalize($"{RoomNameGenerator.Generate()}-{Random.Shared.Next(10, 99)}");
+    }
+
+    private HashSet<string> CollectUsedRoomNames(IReadOnlyList<SavedRoom>? savedRooms, bool includeCurrent)
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (includeCurrent && !string.IsNullOrWhiteSpace(_roomName))
+            used.Add(_roomName.Trim());
+        if (savedRooms is not null)
+        {
+            foreach (var r in savedRooms)
+            {
+                if (!string.IsNullOrWhiteSpace(r.RoomName))
+                    used.Add(r.RoomName.Trim());
+            }
+        }
+        var currentRelayPublicId = _relayClient?.PublicRoomId;
+        lock (_lobbyGate)
+        {
+            foreach (var r in _relayLobbyRooms)
+            {
+                if (!includeCurrent && !string.IsNullOrWhiteSpace(currentRelayPublicId) &&
+                    string.Equals(r.PublicRoomId, currentRelayPublicId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!string.IsNullOrWhiteSpace(r.RoomName))
+                    used.Add(r.RoomName.Trim());
+            }
+        }
+        foreach (var d in _discoveredLanDevices.Values)
+        {
+            if (!includeCurrent && (d.IsSameGroup || _sameGroupLanDeviceIds.ContainsKey(d.DeviceId)))
+                continue;
+            if (!string.IsNullOrWhiteSpace(d.RoomName))
+                used.Add(d.RoomName.Trim());
+        }
+        return used;
+    }
+
+    private bool IsRoomNameTakenInKnownOtherRooms(string normalized)
+    {
+        var usedByOthers = CollectUsedRoomNames(savedRooms: null, includeCurrent: false);
+        return usedByOthers.Contains(normalized);
     }
 
     public async Task RefreshLobbyRoomsAsync(CancellationToken ct = default)
