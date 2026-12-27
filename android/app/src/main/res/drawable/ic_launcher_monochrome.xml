@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="14"
+        android:translateY="14"
+        android:scaleX="0.625"
+        android:scaleY="0.625">
+
+        <!-- Non-overlapping back card silhouette (translucent) -->
+        <path
+            android:fillAlpha="0.45"
+            android:fillColor="#FFFFFF"
+            android:pathData="M38.5,23 H67.5 A13.5,13.5 0,0 1,81 36.5 V39 H60.5 A13.5,13.5 0,0 0,47 52.5 V89 H38.5 A13.5,13.5 0,0 1,25 75.5 V36.5 A13.5,13.5 0,0 1,38.5 23 Z" />
+
+        <!-- Front card with true evenOdd transparent cutout two-way sync arrows -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M60.5,39 H89.5 A13.5,13.5 0,0 1,103 52.5 V91.5 A13.5,13.5 0,0 1,89.5 105 H60.5 A13.5,13.5 0,0 1,47 91.5 V52.5 A13.5,13.5 0,0 1,60.5 39 Z
+                M61,59.2 H82.0 L79.4,56.6 A2.2,2.2 0,1 1,82.5 53.5 L89.2,60.1 A2.0,2.0 0,0 1,89.2 62.9 L82.5,69.5 A2.2,2.2 0,1 1,79.4 66.4 L82.0,63.8 H61 A2.3,2.3 0,1 1,61 59.2 Z
+                M89,84.8 H68.0 L70.6,87.4 A2.2,2.2 0,1 1,67.5 90.5 L60.8,83.9 A2.0,2.0 0,0 1,60.8 81.1 L67.5,74.5 A2.2,2.2 0,1 1,70.6 77.6 L68.0,80.2 H89 A2.3,2.3 0,1 1,89 84.8 Z" />
+    </group>
+</vector>

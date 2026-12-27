@@ -50,6 +50,7 @@
                 <!-- Brand Identity -->
                 <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,12,0">
                     <Image Width="28" Height="28" Margin="0,0,10,0"
+                           RenderOptions.BitmapScalingMode="HighQuality"
                            Source="{Binding Icon, RelativeSource={RelativeSource AncestorType=Window}}"/>
                     <TextBlock Text="ClipSync"
                                FontSize="15"

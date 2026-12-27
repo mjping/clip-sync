@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="28dp"
+    android:height="28dp"
+    android:viewportWidth="128"
+    android:viewportHeight="128">
+
+    <!-- Ceramic white rounded tile -->
+    <path
+        android:pathData="M32,4 H96 A28,28 0,0 1,124 32 V96 A28,28 0,0 1,96 124 H32 A28,28 0,0 1,4 96 V32 A28,28 0,0 1,32 4 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="26"
+                android:endY="128"
+                android:type="linear">
+                <item android:color="#FFFFFF" android:offset="0.0" />
+                <item android:color="#E9EFF7" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle ceramic border -->
+    <path
+        android:pathData="M32,5 H96 A27,27 0,0 1,123 32 V96 A27,27 0,0 1,96 123 H32 A27,27 0,0 1,5 96 V32 A27,27 0,0 1,32 5 Z"
+        android:strokeColor="#D2DFEE"
+        android:strokeWidth="2.0" />
+
+    <!-- Soft mint frosted back card -->
+    <path
+        android:pathData="M38.5,23 H67.5 A13.5,13.5 0,0 1,81 36.5 V75.5 A13.5,13.5 0,0 1,67.5 89 H38.5 A13.5,13.5 0,0 1,25 75.5 V36.5 A13.5,13.5 0,0 1,38.5 23 Z"
+        android:strokeColor="#B3FFFFFF"
+        android:strokeWidth="1.2">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="25"
+                android:startY="23"
+                android:endX="48"
+                android:endY="89"
+                android:type="linear">
+                <item android:color="#B3F4E2" android:offset="0.0" />
+                <item android:color="#7EE5C9" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft emerald shadow beneath front card -->
+    <path
+        android:fillColor="#1A007A5C"
+        android:pathData="M60.5,43 H89.5 A14.5,14.5 0,0 1,104 57.5 V94.5 A14.5,14.5 0,0 1,89.5 109 H60.5 A14.5,14.5 0,0 1,46 94.5 V57.5 A14.5,14.5 0,0 1,60.5 43 Z" />
+
+    <!-- Vivid Termius emerald front card -->
+    <path
+        android:pathData="M60.5,39 H89.5 A13.5,13.5 0,0 1,103 52.5 V91.5 A13.5,13.5 0,0 1,89.5 105 H60.5 A13.5,13.5 0,0 1,47 91.5 V52.5 A13.5,13.5 0,0 1,60.5 39 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="52"
+                android:startY="39"
+                android:endX="98"
+                android:endY="105"
+                android:type="linear">
+                <item android:color="#14D6A5" android:offset="0.0" />
+                <item android:color="#00AB80" android:offset="0.52" />
+                <item android:color="#008565" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp white two-way sync arrows -->
+    <path
+        android:pathData="M61,63 H87.5 M81,56.6 L87.5,63 L81,69.4 M89,81 H62.5 M69,74.6 L62.5,81 L69,87.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.2" />
+</vector>

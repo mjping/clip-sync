@@ -70,7 +70,7 @@ public sealed class TrayIconHost : IDisposable
         if (_iconCache.TryGetValue((level, size), out var cached))
             return cached;
 
-        using var bitmap = ClipSyncIcon.Render(size, level);
+        using var bitmap = ClipSyncIcon.RenderTray(size, level);
         var handle = bitmap.GetHicon();
         try
         {

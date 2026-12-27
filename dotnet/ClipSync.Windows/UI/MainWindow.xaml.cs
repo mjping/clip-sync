@@ -1071,7 +1071,7 @@ public partial class MainWindow : Window
             DrawFinderEye(g, origin + (activeModules - 7) * cell, origin, cell, darkNavy, brandEmerald);
             DrawFinderEye(g, origin, origin + (activeModules - 7) * cell, cell, darkNavy, brandEmerald);
 
-            // 3. Draw centered ClipSync brand emblem badge
+            // 3. Draw centered ClipSync brand emblem badge (A1 ceramic layered cards)
             var badgeOuterSize = logoModules * cell;
             var badgeX = origin + logoStart * cell;
             var badgeY = origin + logoStart * cell;
@@ -1085,52 +1085,12 @@ public partial class MainWindow : Window
                 g.DrawPath(haloPen, whiteBg);
             }
 
-            var pad = badgeOuterSize * 0.11f;
-            var innerRect = new RectangleF(badgeX + pad, badgeY + pad, badgeOuterSize - pad * 2f, badgeOuterSize - pad * 2f);
-            using (var iconBg = CreateRoundedRectPath(innerRect, innerRect.Width * 0.26f))
-            using (var gradBrush = new System.Drawing.Drawing2D.LinearGradientBrush(
-                       innerRect,
-                       System.Drawing.Color.FromArgb(0, 196, 149),
-                       System.Drawing.Color.FromArgb(0, 152, 114),
-                       LinearGradientMode.ForwardDiagonal))
+            var pad = badgeOuterSize * 0.06f;
+            var badgeDrawSize = Math.Max(32, (int)Math.Ceiling(badgeOuterSize - pad * 2f));
+            using (var brandBmp = ClipSyncIcon.RenderApp(badgeDrawSize))
             {
-                g.FillPath(gradBrush, iconBg);
-            }
-
-            // Draw minimalist white clipboard silhouette inside emblem
-            var cx = innerRect.X + innerRect.Width / 2f;
-            var cy = innerRect.Y + innerRect.Height / 2f;
-            var boardW = innerRect.Width * 0.48f;
-            var boardH = innerRect.Height * 0.56f;
-            var boardRect = new RectangleF(cx - boardW / 2f, cy - boardH / 2f + innerRect.Height * 0.04f, boardW, boardH);
-            using (var boardPath = CreateRoundedRectPath(boardRect, boardW * 0.18f))
-            using (var boardPen = new System.Drawing.Pen(System.Drawing.Color.White, Math.Max(2.5f, innerRect.Width * 0.075f)))
-            {
-                g.DrawPath(boardPen, boardPath);
-            }
-
-            var clipW = innerRect.Width * 0.26f;
-            var clipH = innerRect.Height * 0.15f;
-            var clipRect = new RectangleF(cx - clipW / 2f, boardRect.Y - clipH * 0.52f, clipW, clipH);
-            using (var clipPath = CreateRoundedRectPath(clipRect, clipH * 0.4f))
-            using (var whiteBrush = new SolidBrush(System.Drawing.Color.White))
-            {
-                g.FillPath(whiteBrush, clipPath);
-            }
-
-            // Two crisp horizontal sync lines on the clipboard
-            using (var linePen = new System.Drawing.Pen(System.Drawing.Color.White, Math.Max(2f, innerRect.Width * 0.055f))
-            {
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round
-            })
-            {
-                var lineLeft = boardRect.X + boardRect.Width * 0.24f;
-                var lineRight = boardRect.Right - boardRect.Width * 0.24f;
-                var y1 = boardRect.Y + boardRect.Height * 0.44f;
-                var y2 = boardRect.Y + boardRect.Height * 0.68f;
-                g.DrawLine(linePen, lineLeft, y1, lineRight, y1);
-                g.DrawLine(linePen, lineLeft, y2, lineRight - boardRect.Width * 0.16f, y2);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(brandBmp, new RectangleF(badgeX + pad, badgeY + pad, badgeOuterSize - pad * 2f, badgeOuterSize - pad * 2f));
             }
         }
 
@@ -1429,7 +1389,34 @@ public partial class MainWindow : Window
     {
         try
         {
-            using var bmp = ClipSyncIcon.Render(64);
+            var resourceInfo = System.Windows.Application.GetResourceStream(
+                new Uri("pack://application:,,,/Assets/app.ico", UriKind.Absolute));
+            if (resourceInfo?.Stream is not null)
+            {
+                using var stream = resourceInfo.Stream;
+                var decoder = new IconBitmapDecoder(
+                    stream,
+                    BitmapCreateOptions.PreservePixelFormat,
+                    BitmapCacheOption.OnLoad);
+                var frame = decoder.Frames
+                    .OrderByDescending(f => f.PixelWidth)
+                    .FirstOrDefault(f => f.PixelWidth <= 128)
+                    ?? decoder.Frames.OrderByDescending(f => f.PixelWidth).FirstOrDefault();
+                if (frame is not null)
+                {
+                    frame.Freeze();
+                    return frame;
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to GDI+ rendered fallback icon.
+        }
+
+        try
+        {
+            using var bmp = ClipSyncIcon.RenderApp(128);
             using var ms = new MemoryStream();
             bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
             ms.Position = 0;
