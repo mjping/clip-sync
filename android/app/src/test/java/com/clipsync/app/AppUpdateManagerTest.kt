@@ -61,4 +61,19 @@ class AppUpdateManagerTest {
         assertFalse(AppUpdateManager.isRemoteVersionNewer("2.0.0", 6, "2.0.0", 6))
         assertFalse(AppUpdateManager.isRemoteVersionNewer("1.9.9", 99, "2.0.0", 6))
     }
+
+    @Test
+    fun formatFriendlyErrors_returnsClearChineseMessages() {
+        assertEquals("暂未检测到线上发布版本", AppUpdateManager.formatFriendlyHttpError(404))
+        assertEquals("更新服务暂时不可用，请稍后再试", AppUpdateManager.formatFriendlyHttpError(503))
+        assertEquals("更新源访问受限，请稍后再试", AppUpdateManager.formatFriendlyHttpError(429))
+        assertEquals(
+            "连接更新源超时，请检查网络",
+            AppUpdateManager.formatFriendlyException(java.net.SocketTimeoutException("timeout"))
+        )
+        assertEquals(
+            "无法连接更新源，请检查网络",
+            AppUpdateManager.formatFriendlyException(java.io.IOException("connection refused"))
+        )
+    }
 }

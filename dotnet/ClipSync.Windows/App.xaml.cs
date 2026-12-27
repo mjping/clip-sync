@@ -848,14 +848,16 @@ public partial class App : System.Windows.Application
             }
             catch (Exception ex)
             {
+                AppLogger.Warn("Update", $"Velopack download failed: {ex.Message}");
+                var friendly = AppUpdateService.FormatFriendlyError(ex);
                 _mainWindow?.UpdateAppUpdateUi(
                     readyToDownload.CurrentVersion,
                     true,
-                    $"下载失败：{ex.Message}",
+                    $"下载失败：{friendly}",
                     "重试下载",
                     buttonEnabled: true,
                     usePrimaryAccent: true);
-                _mainWindow?.ShowNotice($"更新下载失败：{ex.Message}");
+                _mainWindow?.ShowNotice($"更新下载失败：{friendly}");
             }
             finally
             {

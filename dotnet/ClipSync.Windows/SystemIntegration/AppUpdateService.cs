@@ -1,4 +1,6 @@
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text.Json;
 using ClipSync.Windows.Storage;
@@ -210,7 +212,7 @@ public sealed class AppUpdateService
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                lastError = ex.Message;
+                lastError = FormatFriendlyError(ex);
                 AppLogger.Warn("Update", $"Velopack check failed via {label} ({baseUrl}): {ex.Message}");
             }
         }
@@ -221,7 +223,7 @@ public sealed class AppUpdateService
             HasUpdate = false,
             IsInstalledMode = true,
             CurrentVersion = CurrentVersion,
-            ErrorMessage = $"检查更新失败：{lastError ?? "无法连接更新源"}"
+            ErrorMessage = lastError ?? "无法连接更新源，请检查网络"
         };
     }
 
@@ -238,7 +240,7 @@ public sealed class AppUpdateService
                 var manifest = await FetchLatestManifestAsync(baseUrl, viaRelay, ct).ConfigureAwait(false);
                 if (manifest is null || string.IsNullOrWhiteSpace(manifest.Version))
                 {
-                    lastError = "更新清单格式无效";
+                    lastError = "线上更新清单格式无效";
                     continue;
                 }
 
@@ -261,7 +263,7 @@ public sealed class AppUpdateService
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                lastError = ex.Message;
+                lastError = FormatFriendlyError(ex);
                 AppLogger.Warn("Update", $"Manifest check failed via {label} ({baseUrl}): {ex.Message}");
             }
         }
@@ -272,9 +274,53 @@ public sealed class AppUpdateService
             HasUpdate = false,
             IsInstalledMode = false,
             CurrentVersion = CurrentVersion,
-            ErrorMessage = $"检查更新失败：{lastError ?? "无法连接更新源"}"
+            ErrorMessage = lastError ?? "无法连接更新源，请检查网络"
         };
     }
+
+    /// <summary>
+    /// 将底层 HTTP/网络异常转换为面向用户的简明中文提示。
+    /// </summary>
+    public static string FormatFriendlyError(Exception ex)
+    {
+        if (ex is TaskCanceledException or TimeoutException)
+            return "连接更新源超时，请检查网络";
+
+        if (ex is HttpRequestException httpEx)
+        {
+            if (httpEx.StatusCode is { } status)
+                return FormatFriendlyStatusCode(status);
+
+            if (httpEx.InnerException is SocketException)
+                return "无法连接更新源，请检查网络";
+            return "无法连接更新源，请检查网络";
+        }
+
+        if (ex is JsonException)
+            return "线上更新清单格式异常，请稍后再试";
+
+        var msg = ex.Message ?? string.Empty;
+        if (msg.Contains("404", StringComparison.OrdinalIgnoreCase) || msg.Contains("Not Found", StringComparison.OrdinalIgnoreCase))
+            return "暂未检测到线上发布版本";
+        if (msg.Contains("502", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("503", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("504", StringComparison.OrdinalIgnoreCase))
+            return "更新服务暂时不可用，请稍后再试";
+        if (msg.Contains("403", StringComparison.OrdinalIgnoreCase) || msg.Contains("429", StringComparison.OrdinalIgnoreCase))
+            return "更新源访问受限，请稍后再试";
+        if (msg.Contains("timeout", StringComparison.OrdinalIgnoreCase) || msg.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+            return "连接更新源超时，请检查网络";
+
+        return "检查更新失败，请检查网络后重试";
+    }
+
+    private static string FormatFriendlyStatusCode(HttpStatusCode status) => status switch
+    {
+        HttpStatusCode.NotFound => "暂未检测到线上发布版本",
+        HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests => "更新源访问受限，请稍后再试",
+        HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout => "更新服务暂时不可用，请稍后再试",
+        _ => $"更新源返回异常状态（{(int)status}）"
+    };
 
     public async Task DownloadVelopackUpdateAsync(
         AppUpdateCheckResult result,

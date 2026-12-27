@@ -15,7 +15,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -154,18 +156,19 @@ class AppUpdateManager(
                 val client = if (candidate.viaRelay) relayManifestClient else manifestClient
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        lastError = "HTTP ${resp.code}"
+                        lastError = formatFriendlyHttpError(resp.code)
+                        AppLogger.warn("AppUpdate", "check HTTP ${resp.code} from ${candidate.baseUrl}")
                         return@use
                     }
                     val body = resp.body?.string().orEmpty()
                     if (body.isBlank()) {
-                        lastError = "更新清单为空"
+                        lastError = "线上更新清单为空"
                         return@use
                     }
                     val manifest = json.decodeFromString(ReleaseManifest.serializer(), body)
                     val remoteVersion = manifest.version.trim().trimStart('v', 'V')
                     if (remoteVersion.isBlank()) {
-                        lastError = "更新清单缺少版本号"
+                        lastError = "线上更新清单缺少版本号"
                         return@use
                     }
                     val androidAsset = manifest.android
@@ -192,8 +195,8 @@ class AppUpdateManager(
                     )
                 }
             } catch (ex: Exception) {
-                lastError = ex.message ?: ex.javaClass.simpleName
-                AppLogger.warn("AppUpdate", "check failed from ${candidate.baseUrl}: $lastError")
+                lastError = formatFriendlyException(ex)
+                AppLogger.warn("AppUpdate", "check failed from ${candidate.baseUrl}: ${ex.message ?: ex.javaClass.simpleName}")
             }
         }
 
@@ -201,7 +204,7 @@ class AppUpdateManager(
             isAvailable = false,
             currentVersion = currentVersion,
             currentVersionCode = currentVersionCode,
-            errorMessage = "检查更新失败：${lastError ?: "网络不可达"}"
+            errorMessage = lastError ?: "无法连接更新源，请检查网络"
         )
     }
 
@@ -236,7 +239,8 @@ class AppUpdateManager(
                 val client = if (candidate.viaRelay) relayDownloadClient else downloadClient
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        lastErr = "HTTP ${resp.code}"
+                        lastErr = formatFriendlyHttpError(resp.code)
+                        AppLogger.warn("AppUpdate", "download HTTP ${resp.code} from $downloadUrl")
                         return@use
                     }
                     val body = resp.body ?: run {
@@ -300,8 +304,8 @@ class AppUpdateManager(
                 }
             } catch (ex: Exception) {
                 partFile.delete()
-                lastErr = ex.message ?: ex.javaClass.simpleName
-                AppLogger.warn("AppUpdate", "download failed from $downloadUrl: $lastErr")
+                lastErr = formatFriendlyException(ex)
+                AppLogger.warn("AppUpdate", "download failed from $downloadUrl: ${ex.message ?: ex.javaClass.simpleName}")
             }
         }
 
@@ -437,6 +441,21 @@ class AppUpdateManager(
             } else {
                 DEFAULT_APK_FILE_NAME
             }
+        }
+
+        /** 将 HTTP 状态码转换为用户友好的中文提示。 */
+        fun formatFriendlyHttpError(statusCode: Int): String = when (statusCode) {
+            404 -> "暂未检测到线上发布版本"
+            403, 429 -> "更新源访问受限，请稍后再试"
+            502, 503, 504 -> "更新服务暂时不可用，请稍后再试"
+            else -> "更新源返回异常状态（$statusCode）"
+        }
+
+        /** 将网络或解析异常转换为用户友好的中文提示。 */
+        fun formatFriendlyException(ex: Exception): String = when (ex) {
+            is SocketTimeoutException -> "连接更新源超时，请检查网络"
+            is IOException -> "无法连接更新源，请检查网络"
+            else -> "检查更新失败，请检查网络后重试"
         }
     }
 }
