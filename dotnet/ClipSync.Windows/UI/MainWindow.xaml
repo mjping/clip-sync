@@ -57,9 +57,6 @@
                                FontWeight="SemiBold"
                                Foreground="{StaticResource TextPrimaryBrush}"
                                VerticalAlignment="Center"/>
-                    <Border Background="#DCF4EC" CornerRadius="6" Padding="6,1.5" Margin="7,0,0,0" VerticalAlignment="Center">
-                        <TextBlock Text="E2EE" FontSize="9.5" FontWeight="Bold" Foreground="#047857"/>
-                    </Border>
                 </StackPanel>
 
                 <!-- Navigation Rail -->
@@ -237,18 +234,11 @@
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock x:Name="PageTitleText"
-                               Text="剪贴板同步"
+                               Text="剪贴板"
                                FontSize="16"
                                FontWeight="SemiBold"
                                Foreground="{StaticResource TextPrimaryBrush}"
                                VerticalAlignment="Center"/>
-                    <TextBlock x:Name="PageSubtitleText"
-                               Text="纯文本与图片静默双向加密同步"
-                               FontSize="12"
-                               Foreground="{StaticResource TextMutedBrush}"
-                               Margin="10,2,0,0"
-                               VerticalAlignment="Center"
-                               TextTrimming="CharacterEllipsis"/>
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
@@ -290,7 +280,7 @@
                                      Padding="30,0,28,0"
                                      Background="#FFFFFF"
                                      FontSize="12.5"
-                                     Tag="搜索剪贴板内容... (Ctrl+F)"
+                                     Tag="搜索剪贴板... (Ctrl+F)"
                                      TextChanged="OnHistorySearchTextChanged"
                                      PreviewKeyDown="OnHistorySearchKeyDown"/>
                             <TextBlock Text="&#xE721;"
@@ -356,7 +346,7 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock x:Name="HistorySubheaderText"
                                    Grid.Column="0"
-                                   Text="点击任意卡片可重新复制到本机剪贴板（保留时长：7 天 · 图片 ≤10MB）"
+                                   Text="保留 7 天 · 点击卡片复制"
                                    FontSize="12"
                                    Foreground="{StaticResource TextMutedBrush}"
                                    VerticalAlignment="Center"
@@ -387,13 +377,13 @@
                                            VerticalAlignment="Center"/>
                             </Border>
                             <TextBlock x:Name="EmptyHistoryTitle"
-                                       Text="暂无剪贴板同步记录"
+                                       Text="暂无剪贴板记录"
                                        FontSize="15"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}"
                                        HorizontalAlignment="Center"/>
                             <TextBlock x:Name="EmptyHistorySubtitle"
-                                       Text="在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。"
+                                       Text="复制文本或图片后会自动同步到这里"
                                        FontSize="12"
                                        Foreground="{StaticResource TextMutedBrush}"
                                        TextAlignment="Center"
@@ -653,12 +643,12 @@
                                 </Border>
 
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
-                                    <TextBlock Text="拖拽文件到此处，或点击选择文件发送"
+                                    <TextBlock Text="拖入文件或点击选择发送"
                                                FontSize="14"
                                                FontWeight="SemiBold"
                                                Foreground="{StaticResource TextPrimaryBrush}"/>
                                     <TextBlock x:Name="FileDropSubtitleText"
-                                               Text="端到端逐块加密流式传输 · 优先局域网直连，跨网自动中转 · 无文件大小上限"
+                                               Text="支持多选，优先局域网直连，跨网自动中转"
                                                FontSize="11.5"
                                                Foreground="{StaticResource TextMutedBrush}"
                                                Margin="0,3,0,0"
@@ -728,7 +718,7 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock x:Name="FileDirHintText"
                                    Grid.Column="0"
-                                   Text="接收文件自动保存至 Downloads\ClipSync（最多显示 50 条记录）"
+                                   Text="保存至 Downloads\ClipSync"
                                    FontSize="12"
                                    Foreground="{StaticResource TextMutedBrush}"
                                    VerticalAlignment="Center"
@@ -762,7 +752,7 @@
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}"
                                        HorizontalAlignment="Center"/>
-                            <TextBlock Text="直接把任意文档、安装包或图片拖进窗口即可加密发送到在线设备，收到的文件也会自动落盘在此。"
+                            <TextBlock Text="拖入文件或点击上方按钮即可发送，收到的文件会自动保存在接收目录"
                                        FontSize="12"
                                        Foreground="{StaticResource TextMutedBrush}"
                                        TextAlignment="Center"
@@ -963,7 +953,7 @@
                                     <TextBlock Text="配对口令" FontSize="15" FontWeight="SemiBold"
                                                VerticalAlignment="Center" Foreground="{StaticResource TextPrimaryBrush}"/>
                                 </DockPanel>
-                                <TextBlock Text="在其他设备上输入相同的配对口令，即可加入同一个同步组。"
+                                <TextBlock Text="在其他设备上输入相同口令即可加入同步组"
                                            FontSize="12" Foreground="{StaticResource TextMutedBrush}"
                                            TextWrapping="Wrap" Margin="0,5,0,10"/>
                                 <TextBox x:Name="SyncKeyBox" Style="{StaticResource ModernTextBox}"
@@ -1012,10 +1002,10 @@
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                     <TextBlock Text="扫码配对" FontSize="16" FontWeight="SemiBold"
                                                Foreground="{StaticResource TextPrimaryBrush}"/>
-                                    <TextBlock Text="打开手机上的 ClipSync，在「配对」页扫描左侧二维码。"
+                                    <TextBlock Text="打开手机 ClipSync，在「配对」页扫描左侧二维码"
                                                FontSize="12.5" Foreground="#334155" TextWrapping="Wrap"
                                                LineHeight="19" Margin="0,8,0,6"/>
-                                    <TextBlock Text="扫码会导入配对口令和连接信息。请勿向他人分享二维码或链接。"
+                                    <TextBlock Text="请勿向他人分享二维码或配对链接"
                                                FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"
                                                TextWrapping="Wrap" LineHeight="18" Margin="0,0,0,12"/>
                                     <Button Content="复制配对链接" Style="{StaticResource PillButton}"
@@ -1049,7 +1039,7 @@
                                                 <TextBlock x:Name="LanDevicesCountText" Text="0 台" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
                                             </Border>
                                         </StackPanel>
-                                        <TextBlock Text="选择附近的设备进行连接或配对"
+                                        <TextBlock Text="发现同一局域网下的设备"
                                                    FontSize="11.5"
                                                    Foreground="{StaticResource TextMutedBrush}"
                                                    Margin="0,3,0,0"
@@ -1106,7 +1096,7 @@
                                         BorderThickness="1"
                                         CornerRadius="10"
                                         Padding="16,14">
-                                    <TextBlock Text="暂未扫描到局域网内的其他 ClipSync 设备，请确认对方已打开软件并处于同一 Wi-Fi / 局域网，点击右上角「刷新扫描」重试。"
+                                    <TextBlock Text="暂未发现局域网设备，请确认对方已打开软件并在同一 Wi-Fi 下"
                                                FontSize="12"
                                                Foreground="{StaticResource TextMutedBrush}"
                                                TextWrapping="Wrap"
@@ -1256,7 +1246,7 @@
                                             </Border>
                                         </StackPanel>
                                         <TextBlock x:Name="RelayPeersSubtitleText"
-                                                   Text="当前同组已接入跨网中转站的在线设备"
+                                                   Text="通过中转站在线的同组设备"
                                                    FontSize="11.5"
                                                    Foreground="{StaticResource TextMutedBrush}"
                                                    Margin="0,3,0,0"
@@ -1284,7 +1274,7 @@
                                         CornerRadius="10"
                                         Padding="16,13">
                                     <TextBlock x:Name="EmptyRelayPeersText"
-                                               Text="当前中转站已连接，暂未检测到其他同组设备上线。"
+                                               Text="中转站已连接，等待其他同组设备上线"
                                                FontSize="12"
                                                Foreground="{StaticResource TextMutedBrush}"
                                                TextWrapping="Wrap"
@@ -1368,44 +1358,6 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- Pairing Details Card -->
-                        <Border Background="{StaticResource SurfaceBrush}"
-                                BorderBrush="{StaticResource BorderSubtleBrush}"
-                                BorderThickness="1"
-                                CornerRadius="14"
-                                Padding="18,16"
-                                Effect="{StaticResource CardShadow}">
-                            <StackPanel>
-                                <Border Background="#F4F6FA" CornerRadius="10" Padding="12,9">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                            <TextBlock Text="局域网直连入口" FontSize="11" Foreground="#8A94A6"/>
-                                            <TextBox x:Name="LanEndpointText"
-                                                     Text="-"
-                                                     IsReadOnly="True"
-                                                     BorderThickness="0"
-                                                     Background="Transparent"
-                                                     Padding="0"
-                                                     FontSize="12"
-                                                     Foreground="#1E293B"
-                                                     FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
-                                                     TextWrapping="Wrap"
-                                                     Margin="0,4,0,0"/>
-                                        </StackPanel>
-                                        <Button Grid.Column="1"
-                                                Content="复制"
-                                                Style="{StaticResource SubtleActionButton}"
-                                                VerticalAlignment="Center"
-                                                ToolTip="复制局域网直连入口"
-                                                Click="OnCopyLanEndpointClick"/>
-                                    </Grid>
-                                </Border>
-                            </StackPanel>
-                        </Border>
                     </StackPanel>
                 </ScrollViewer>
 
@@ -1442,7 +1394,7 @@
                                              Tag="输入当前电脑显示名称"
                                              Margin="0,0,0,12"/>
 
-                                    <TextBlock Text="剪贴板历史保留时长（不限制条数，按时长自动清理过期记录与缓存图片）" Style="{StaticResource FieldLabel}"/>
+                                    <TextBlock Text="历史保留时长" Style="{StaticResource FieldLabel}"/>
                                     <Border Background="#E8EDF5"
                                             CornerRadius="10"
                                             Padding="3"
@@ -1495,7 +1447,7 @@
                                                   Unchecked="OnAutoStartSettingChanged">
                                             <StackPanel>
                                                 <TextBlock Text="随 Windows 开机自启" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
-                                                <TextBlock Text="启动后自动最小化到系统托盘静默运行" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0"/>
+                                                <TextBlock Text="开机后自动在托盘运行" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0"/>
                                             </StackPanel>
                                         </CheckBox>
                                     </Border>
@@ -1516,7 +1468,7 @@
                                                FontWeight="SemiBold"
                                                Foreground="{StaticResource TextPrimaryBrush}"
                                                Margin="0,0,0,4"/>
-                                    <TextBlock Text="默认启用：随时按快捷键弹出浮窗，直接打字搜索、↑↓ 选择并回车自动粘贴回原输入框。"
+                                    <TextBlock Text="按快捷键快速搜索并粘贴历史记录"
                                                FontSize="11.5"
                                                Foreground="{StaticResource TextMutedBrush}"
                                                TextWrapping="Wrap"
@@ -1533,13 +1485,13 @@
                                                   Unchecked="OnQuickPopupSettingChanged">
                                             <StackPanel>
                                                 <TextBlock Text="接管系统剪贴板（Win + V）" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
-                                                <TextBlock Text="通过注册表 DisabledHotkeys 释放系统 Win + V 并用官方全局热键接管（切换时会重启一次资源管理器，任务栏会短暂闪烁）" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                                <TextBlock Text="用 ClipSync 替代系统 Win + V（切换时任务栏会闪一下）" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                             </StackPanel>
                                         </CheckBox>
                                     </Border>
 
                                     <StackPanel x:Name="AlternateShortcutPanel" Visibility="Visible" Margin="0,12,0,0">
-                                        <TextBlock Text="当前使用其他快捷键（系统原生 Win + V 保持不变）" Style="{StaticResource FieldLabel}"/>
+                                        <TextBlock Text="快捷键" Style="{StaticResource FieldLabel}"/>
                                         <Border Background="#E8EDF5"
                                                 CornerRadius="10"
                                                 Padding="3"
@@ -1571,20 +1523,6 @@
                                             </StackPanel>
                                         </Border>
                                     </StackPanel>
-
-                                    <Border x:Name="TakeOverWinVHintPanel"
-                                            Visibility="Collapsed"
-                                            Margin="0,10,0,0"
-                                            Background="#E6F8F3"
-                                            BorderBrush="#A7E8D4"
-                                            BorderThickness="1"
-                                            CornerRadius="10"
-                                            Padding="11,8">
-                                        <TextBlock Text="当前已接管 Win + V（采用官方全局热键，在管理员窗口中同样生效）。关闭上方开关将自动移除注册表项并重启资源管理器，立刻恢复系统原生 Win + V。"
-                                                   FontSize="11"
-                                                   Foreground="#047857"
-                                                   TextWrapping="Wrap"/>
-                                    </Border>
                                 </StackPanel>
                             </Border>
 
@@ -1685,7 +1623,7 @@
                                                   Unchecked="OnRelayEnabledChanged">
                                             <StackPanel>
                                                 <TextBlock Text="启用跨网中转服务" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
-                                                <TextBlock Text="跨网同步时，两台设备需使用同一中转站，并在「设备配对」页设置相同的配对口令。" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                                <TextBlock Text="跨网同步时，两端需使用同一中转地址和配对口令" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                             </StackPanel>
                                         </CheckBox>
                                     </Border>
@@ -1709,20 +1647,20 @@
                                         <TextBlock Text="中转服务地址" Style="{StaticResource FieldLabel}"/>
                                         <TextBox x:Name="RelayUrlBox"
                                                  Style="{StaticResource ModernTextBox}"
-                                                 Tag="填写域名或 IP:端口（如 clip.example.com 或 1.2.3.4:19528）"
+                                                 Tag="如 clip.example.com 或 1.2.3.4:19528"
                                                  TextChanged="OnRelayUrlTextChanged"
                                                  Margin="0,0,0,5"/>
                                         <TextBlock x:Name="RelayUrlPreviewText"
-                                                   Text="直接填域名默认加密 wss，填 IP:端口默认 ws，自动补全 /ws"
+                                                   Text="填域名或 IP:端口即可"
                                                    FontSize="11"
                                                    Foreground="#8A94A6"
                                                    TextWrapping="Wrap"
                                                    Margin="2,0,0,12"/>
 
-                                        <TextBlock Text="中转访问令牌（可选）" Style="{StaticResource FieldLabel}"/>
+                                        <TextBlock Text="访问口令（可选）" Style="{StaticResource FieldLabel}"/>
                                         <TextBox x:Name="RelayTokenBox"
                                                  Style="{StaticResource ModernTextBox}"
-                                                 Tag="仅 VPS 设置了 CLIPSYNC_ACCESS_TOKEN 时填写"/>
+                                                 Tag="服务器设置了访问口令时填写"/>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>
@@ -1765,7 +1703,7 @@
                                                            FontSize="14"
                                                            FontWeight="SemiBold"
                                                            Foreground="{StaticResource TextPrimaryBrush}"/>
-                                                <TextBlock Text="组 ID、局域网端口与运行日志"
+                                                <TextBlock Text="组 ID、局域网入口、端口与日志"
                                                            FontSize="11.5"
                                                            Foreground="{StaticResource TextMutedBrush}"
                                                            Margin="0,3,0,0"/>
@@ -1790,7 +1728,7 @@
                                                     <ColumnDefinition Width="Auto"/>
                                                 </Grid.ColumnDefinitions>
                                                 <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                                    <TextBlock Text="组 ID（中转白名单标识）" FontSize="11" Foreground="#8A94A6"/>
+                                                    <TextBlock Text="组 ID" FontSize="11" Foreground="#8A94A6"/>
                                                     <TextBox x:Name="GroupIdText"
                                                              Text="-"
                                                              IsReadOnly="True"
@@ -1807,8 +1745,37 @@
                                                         Content="复制"
                                                         Style="{StaticResource SubtleActionButton}"
                                                         VerticalAlignment="Center"
-                                                        ToolTip="复制完整组 ID"
+                                                        ToolTip="复制组 ID"
                                                         Click="OnCopyGroupIdClick"/>
+                                            </Grid>
+                                        </Border>
+
+                                        <Border Background="#F4F6FA" CornerRadius="10" Padding="12,9" Margin="0,0,0,10">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                                    <TextBlock Text="局域网直连入口" FontSize="11" Foreground="#8A94A6"/>
+                                                    <TextBox x:Name="LanEndpointText"
+                                                             Text="-"
+                                                             IsReadOnly="True"
+                                                             BorderThickness="0"
+                                                             Background="Transparent"
+                                                             Padding="0"
+                                                             FontSize="12"
+                                                             Foreground="#1E293B"
+                                                             FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
+                                                             TextWrapping="Wrap"
+                                                             Margin="0,4,0,0"/>
+                                                </StackPanel>
+                                                <Button Grid.Column="1"
+                                                        Content="复制"
+                                                        Style="{StaticResource SubtleActionButton}"
+                                                        VerticalAlignment="Center"
+                                                        ToolTip="复制局域网直连入口"
+                                                        Click="OnCopyLanEndpointClick"/>
                                             </Grid>
                                         </Border>
 
@@ -1823,7 +1790,7 @@
                                                 <TextBox x:Name="LanWsPortBox" Style="{StaticResource ModernTextBox}" Tag="19527"/>
                                             </StackPanel>
                                             <StackPanel Grid.Column="2">
-                                                <TextBlock Text="局域网 UDP 发现端口" Style="{StaticResource FieldLabel}"/>
+                                                <TextBlock Text="局域网 UDP 端口" Style="{StaticResource FieldLabel}"/>
                                                 <TextBox x:Name="LanUdpPortBox" Style="{StaticResource ModernTextBox}" Tag="19528"/>
                                             </StackPanel>
                                         </Grid>
@@ -1843,7 +1810,7 @@
                                                                FontSize="12.5"
                                                                FontWeight="Medium"
                                                                Foreground="#1E293B"/>
-                                                    <TextBlock Text="按天记录连接、传输与异常堆栈（不记录密钥与剪贴板明文），每日自动清理旧日志。"
+                                                    <TextBlock Text="仅记录运行故障，不含剪贴板内容"
                                                                FontSize="11"
                                                                Foreground="#8A94A6"
                                                                TextWrapping="Wrap"
@@ -1872,26 +1839,13 @@
                             BorderThickness="1"
                             CornerRadius="12"
                             Padding="14,10">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0"
-                                       Text="保存网络配置后会自动重连并刷新配对二维码"
-                                       FontSize="11.5"
-                                       Foreground="{StaticResource TextMutedBrush}"
-                                       VerticalAlignment="Center"
-                                       TextTrimming="CharacterEllipsis"/>
-                            <Button Grid.Column="1"
-                                    Content="保存设置并重连"
-                                    Style="{StaticResource PrimaryButton}"
-                                    Height="36"
-                                    FontSize="13"
-                                    Padding="18,0"
-                                    Margin="12,0,0,0"
-                                    Click="OnSaveSettingsClick"/>
-                        </Grid>
+                        <Button Content="保存并重连"
+                                Style="{StaticResource PrimaryButton}"
+                                Height="36"
+                                FontSize="13"
+                                Padding="20,0"
+                                HorizontalAlignment="Right"
+                                Click="OnSaveSettingsClick"/>
                     </Border>
                 </Grid>
             </Grid>
@@ -1907,7 +1861,7 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse Width="6" Height="6" Fill="{StaticResource AccentBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
                     <TextBlock x:Name="FooterNoticeText"
-                               Text="就绪 · 支持纯文本、HTML/富文本、图片 (≤10MB) 与流式文件传输（无大小上限）"
+                               Text="就绪"
                                FontSize="11.5"
                                Foreground="{StaticResource TextSecondaryBrush}"
                                TextTrimming="CharacterEllipsis"/>

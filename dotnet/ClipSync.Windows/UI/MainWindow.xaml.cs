@@ -127,7 +127,7 @@ public partial class MainWindow : Window
         {
             StatusTitleText.Text = snapshot.SummaryText;
             StatusDetailText.Text = string.IsNullOrWhiteSpace(snapshot.DetailText)
-                ? "等待设备连接或剪贴板变化"
+                ? "等待设备连接"
                 : snapshot.DetailText;
 
             PauseButtonLabel.Text = syncEnabled ? "暂停" : "恢复";
@@ -546,7 +546,7 @@ public partial class MainWindow : Window
                 ApplyRetentionSelection(settings.HistoryRetentionHours);
                 ApplyQuickPopupSelection(settings.TakeOverSystemWinV, settings.AlternatePopupShortcut);
 
-                FileDirHintText.Text = $"接收文件自动保存至 {settings.FileDownloadDir}（最多显示 50 条记录）";
+                FileDirHintText.Text = $"保存至 {settings.FileDownloadDir}";
 
                 _ = PruneExpiredHistoryAsync();
                 UpdateHistoryEmptyState();
@@ -574,7 +574,6 @@ public partial class MainWindow : Window
         var normalized = AppSettings.NormalizeAlternateShortcut(alternateShortcut);
         TakeOverWinVCheck.IsChecked = takeOverWinV;
         AlternateShortcutPanel.Visibility = takeOverWinV ? Visibility.Collapsed : Visibility.Visible;
-        TakeOverWinVHintPanel.Visibility = takeOverWinV ? Visibility.Visible : Visibility.Collapsed;
         AltShortcutAltVBtn.IsChecked = normalized == AppSettings.ShortcutAltV;
         AltShortcutCtrlAltVBtn.IsChecked = normalized == AppSettings.ShortcutCtrlAltV;
         AltShortcutCtrlShiftVBtn.IsChecked = normalized == AppSettings.ShortcutCtrlShiftV;
@@ -623,19 +622,21 @@ public partial class MainWindow : Window
         if (isFiltering && totalCount > 0)
         {
             var moreHint = _hasMoreHistory ? "+" : string.Empty;
-            HistorySubheaderText.Text = $"已加载 {loadedCount}{moreHint} 条匹配记录（共 {totalCount} 条）· 点击任意卡片可重新复制";
+            HistorySubheaderText.Text = $"匹配 {loadedCount}{moreHint} / 共 {totalCount} 条";
             EmptyHistoryIcon.Text = "\uE721";
-            EmptyHistoryTitle.Text = "未找到匹配的剪贴板记录";
-            EmptyHistorySubtitle.Text = "试试更换关键词或切换类型筛选（在搜索框按 Esc 可快速清空）。";
+            EmptyHistoryTitle.Text = "未找到匹配记录";
+            EmptyHistorySubtitle.Text = "试试更换关键词或切换类型筛选";
         }
         else
         {
             var retentionLabel = AppSettings.FormatRetentionLabel(_settings.HistoryRetentionHours);
-            var pagedNote = _hasMoreHistory ? $" · 已加载 {loadedCount}/{totalCount} 条，下滑加载更多" : string.Empty;
-            HistorySubheaderText.Text = $"点击任意卡片可重新复制（保留时长：{retentionLabel} · 图片 ≤10MB{pagedNote}）";
+            var pagedNote = _hasMoreHistory ? $"（已加载 {loadedCount}）" : string.Empty;
+            HistorySubheaderText.Text = totalCount > 0
+                ? $"共 {totalCount} 条{pagedNote} · 保留 {retentionLabel}"
+                : $"保留 {retentionLabel}";
             EmptyHistoryIcon.Text = "\uE77F";
-            EmptyHistoryTitle.Text = "暂无剪贴板同步记录";
-            EmptyHistorySubtitle.Text = "在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。";
+            EmptyHistoryTitle.Text = "暂无剪贴板记录";
+            EmptyHistorySubtitle.Text = "复制文本或图片后会自动同步到这里";
         }
     }
 
@@ -705,13 +706,13 @@ public partial class MainWindow : Window
         PairingView.Visibility = NavPairing.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         SettingsView.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
 
-        (PageTitleText.Text, PageSubtitleText.Text) = NavClipboard.IsChecked == true
-            ? ("剪贴板同步", "纯文本与图片静默双向加密同步")
+        PageTitleText.Text = NavClipboard.IsChecked == true
+            ? "剪贴板"
             : NavFiles.IsChecked == true
-                ? ("文件传输", "支持拖拽或多选流式发送，无文件大小上限")
+                ? "传文件"
                 : NavPairing.IsChecked == true
-                    ? ("设备配对", "使用配对口令、扫码或选择局域网设备连接")
-                    : ("系统设置", "常规、接收路径、中转与高级选项");
+                    ? "设备配对"
+                    : "系统设置";
 
         if (NavPairing.IsChecked == true)
             ScanLanDevicesRequested?.Invoke();
@@ -826,20 +827,20 @@ public partial class MainWindow : Window
             var only = _onlineFileTargets[0];
             FileTargetSelectorCard.Visibility = Visibility.Collapsed;
             FileDropSubtitleText.Text = only.HasLan
-                ? $"将优先经局域网直连发给 {only.DeviceName}（跨网自动中转 · 无文件大小上限）"
-                : $"将经跨网中转发给 {only.DeviceName} · 端到端加密流式传输 · 无文件大小上限";
+                ? $"当前将经局域网发给 {only.DeviceName}"
+                : $"当前将经中转发给 {only.DeviceName}";
             return;
         }
 
         if (_onlineFileTargets.Count == 0)
         {
             FileTargetSelectorCard.Visibility = Visibility.Collapsed;
-            FileDropSubtitleText.Text = "端到端逐块加密流式传输 · 优先局域网直连，跨网自动中转 · 无文件大小上限";
+            FileDropSubtitleText.Text = "支持多选，优先局域网直连，跨网自动中转";
             return;
         }
 
         FileTargetSelectorCard.Visibility = Visibility.Visible;
-        FileDropSubtitleText.Text = "端到端逐块加密流式传输 · 仅发给下方选定设备，不广播打扰其他在线设备";
+        FileDropSubtitleText.Text = "选择下方目标设备发送";
         FileTargetChipsPanel.Children.Clear();
 
         foreach (var device in _onlineFileTargets)
@@ -958,8 +959,8 @@ public partial class MainWindow : Window
         if (promptWhenMultipleTargets && _onlineFileTargets.Count >= 2)
         {
             var summary = filesOnly.Count == 1
-                ? $"将加密发送 {Path.GetFileName(filesOnly[0])}"
-                : $"将加密发送 {filesOnly.Count} 个文件";
+                ? $"将发送 {Path.GetFileName(filesOnly[0])}"
+                : $"将发送 {filesOnly.Count} 个文件";
             var picker = new FileTargetPickerWindow(_onlineFileTargets, _selectedFileTargetId, summary)
             {
                 Owner = this
@@ -979,8 +980,8 @@ public partial class MainWindow : Window
 
         var targetHint = target is not null ? $"给 {target.DeviceName} " : string.Empty;
         ShowNotice(filesOnly.Count == 1
-            ? $"正在加密发送{targetHint}{Path.GetFileName(filesOnly[0])}..."
-            : $"正在加密发送{targetHint}{filesOnly.Count} 个文件...");
+            ? $"正在发送{targetHint}{Path.GetFileName(filesOnly[0])}..."
+            : $"正在发送{targetHint}{filesOnly.Count} 个文件...");
         FilesSendRequested?.Invoke(filesOnly, target);
     }
 
@@ -991,7 +992,7 @@ public partial class MainWindow : Window
             if (!_files[i].IsInProgress)
                 _files.RemoveAt(i);
         }
-        ShowNotice("已清空已完成的文件记录（传输中及本地文件不受影响）");
+        ShowNotice("已清空已完成的文件记录");
     }
 
     private void OnCancelFileTransferClick(object sender, RoutedEventArgs e)
@@ -1393,7 +1394,7 @@ public partial class MainWindow : Window
     private void OnCopyGroupIdClick(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrWhiteSpace(_currentGroupId)) return;
-        CopyPairingTextRequested?.Invoke(_currentGroupId, "已复制组 ID，可用于中转站白名单");
+        CopyPairingTextRequested?.Invoke(_currentGroupId, "已复制组 ID");
     }
 
     private void OnCopyLanEndpointClick(object sender, RoutedEventArgs e)
@@ -1423,7 +1424,6 @@ public partial class MainWindow : Window
         if (!IsInitialized || _loadingSettingsForm ||
             TakeOverWinVCheck is null ||
             AlternateShortcutPanel is null ||
-            TakeOverWinVHintPanel is null ||
             AltShortcutCtrlAltVBtn is null ||
             AltShortcutCtrlShiftVBtn is null)
             return;
@@ -1431,7 +1431,6 @@ public partial class MainWindow : Window
         var takeOverWinV = TakeOverWinVCheck.IsChecked == true;
         var altShortcut = ReadSelectedAlternateShortcut();
         AlternateShortcutPanel.Visibility = takeOverWinV ? Visibility.Collapsed : Visibility.Visible;
-        TakeOverWinVHintPanel.Visibility = takeOverWinV ? Visibility.Visible : Visibility.Collapsed;
         QuickPopupConfigChanged?.Invoke(takeOverWinV, altShortcut);
     }
 
@@ -1456,7 +1455,7 @@ public partial class MainWindow : Window
         var raw = RelayUrlBox.Text.Trim();
         if (string.IsNullOrEmpty(raw))
         {
-            RelayUrlPreviewText.Text = "直接填域名默认加密 wss，填 IP:端口默认 ws，自动补全 /ws";
+            RelayUrlPreviewText.Text = "填域名或 IP:端口即可";
             RelayUrlPreviewText.Foreground = new SolidColorBrush(MediaColor.FromRgb(138, 148, 166));
             return;
         }

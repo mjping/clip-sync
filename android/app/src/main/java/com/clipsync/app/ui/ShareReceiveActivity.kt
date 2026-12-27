@@ -91,9 +91,9 @@ class ShareReceiveActivity : Activity() {
             targetDeviceName = singleTarget?.deviceName
         )
         val toastText = if (singleTarget != null) {
-            "开始发给 ${singleTarget.deviceName}：${source.fileName}"
+            "正在发给 ${singleTarget.deviceName}：${source.fileName}"
         } else {
-            "开始通过 ClipSync 流式发送：${source.fileName}"
+            "正在通过 ClipSync 发送：${source.fileName}"
         }
         Toast.makeText(this, toastText, Toast.LENGTH_SHORT).show()
         return false
@@ -126,7 +126,7 @@ class ShareReceiveActivity : Activity() {
                 pendingSourceForPicker = null
                 app.configStore.saveLastFileTargetDeviceId(chosen.deviceId)
                 app.syncEngine.sendLocalFile(source, chosen.deviceId, chosen.deviceName)
-                Toast.makeText(this, "开始发给 ${chosen.deviceName}：${source.fileName}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "正在发给 ${chosen.deviceName}：${source.fileName}", Toast.LENGTH_SHORT).show()
                 finish()
             }
             .setNegativeButton("取消") { _, _ ->

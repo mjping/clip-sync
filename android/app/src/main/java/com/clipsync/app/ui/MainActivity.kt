@@ -256,7 +256,7 @@ class MainActivity : AppCompatActivity() {
                         body?.htmlContent ?: item.htmlContent,
                         item.imageFilePath
                     )
-                    Toast.makeText(this@MainActivity, "已重新复制到本机剪贴板", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "已复制到本机剪贴板", Toast.LENGTH_SHORT).show()
                 }
             },
             onPinClick = { item ->
@@ -299,7 +299,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnReconnect.setOnClickListener {
             app.syncEngine.triggerReconnectAndProbe()
             app.shizukuBridge.refreshAndBind()
-            Toast.makeText(this, "已触发立即重连与局域网探测", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "正在重新连接...", Toast.LENGTH_SHORT).show()
         }
 
         binding.btnPushNow.setOnClickListener {
@@ -517,21 +517,21 @@ class MainActivity : AppCompatActivity() {
             val only = onlineFileTargets[0]
             binding.layoutFileTargetSelector.visibility = View.GONE
             binding.tvFilesHeroSubtitle.text = if (only.hasLan) {
-                "将优先经局域网直连发给 ${only.deviceName} · 存至 Download/ClipSync"
+                "当前将经局域网发给 ${only.deviceName}"
             } else {
-                "将经跨网中转发给 ${only.deviceName} · 存至 Download/ClipSync"
+                "当前将经中转发给 ${only.deviceName}"
             }
             return
         }
 
         if (onlineFileTargets.isEmpty()) {
             binding.layoutFileTargetSelector.visibility = View.GONE
-            binding.tvFilesHeroSubtitle.text = "支持多选 · 逐块加密流式传输（无大小上限）· 存至 Download/ClipSync"
+            binding.tvFilesHeroSubtitle.text = "支持多选，接收文件保存在 Download/ClipSync"
             return
         }
 
         binding.layoutFileTargetSelector.visibility = View.VISIBLE
-        binding.tvFilesHeroSubtitle.text = "仅发给下方选定设备，不广播打扰其他在线设备"
+        binding.tvFilesHeroSubtitle.text = "选择下方目标设备发送"
         binding.layoutFileTargetChips.removeAllViews()
 
         val dp = resources.displayMetrics.density
@@ -576,7 +576,7 @@ class MainActivity : AppCompatActivity() {
         val targetHint = target?.let { "给 ${it.deviceName} " }.orEmpty()
         Toast.makeText(
             this,
-            if (uris.size == 1) "开始流式加密发送${targetHint}文件..." else "开始依次发送${targetHint}${uris.size} 个文件...",
+            if (uris.size == 1) "正在发送${targetHint}文件..." else "正在发送${targetHint}${uris.size} 个文件...",
             Toast.LENGTH_SHORT
         ).show()
 
@@ -680,7 +680,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             app.syncEngine.status.collect { snap ->
                 binding.tvStatusTitle.text = snap.summaryText
-                binding.tvStatusDetail.text = snap.detailText.ifBlank { "等待设备连接或剪贴板变化" }
+                binding.tvStatusDetail.text = snap.detailText.ifBlank { "等待设备连接" }
                 val (dotColor, haloColor) = when (snap.level) {
                     StatusLevel.LanDirect -> 0xFF00B386.toInt() to 0xFFCCF3E8.toInt()
                     StatusLevel.RelayOnline -> 0xFF2563EB.toInt() to 0xFFDBEAFE.toInt()
@@ -770,7 +770,7 @@ class MainActivity : AppCompatActivity() {
                             }
                             val platformLabel = if (peer.platform.equals(ProtocolConstants.PLATFORM_ANDROID, true)) "Android" else "Windows"
                             val tvMeta = TextView(this@MainActivity).apply {
-                                text = "$platformLabel · 经跨网中转加密连接"
+                                text = "$platformLabel · 中转在线"
                                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
                                 textSize = 11.5f
                             }
@@ -811,7 +811,7 @@ class MainActivity : AppCompatActivity() {
                 binding.tvAdvancedShizukuDetail.text = if (sh.monitorActive) {
                     sh.message
                 } else {
-                    "未启用时电脑→手机仍全自动；授权 Shizuku 后手机在后台复制也可自动发往电脑。（当前：${sh.message}）"
+                    "授权后，手机后台复制也可自动同步到电脑（${sh.message}）"
                 }
 
                 val actionText = when {
@@ -934,16 +934,16 @@ class MainActivity : AppCompatActivity() {
             "匹配 ${loadedHistoryItems.size}$moreMark / 共 $historyTotalCount 条"
         } else {
             val loadedNote = if (historyHasMore) "（已加载 ${loadedHistoryItems.size}）" else ""
-            "共 $historyTotalCount 条$loadedNote · 保留$retentionLabel · 点击复制"
+            "共 $historyTotalCount 条$loadedNote · 保留 $retentionLabel"
         }
         binding.rvHistory.visibility = if (hasItems) View.VISIBLE else View.GONE
         binding.emptyStateCard.visibility = if (hasItems) View.GONE else View.VISIBLE
         if (!hasItems && isFiltering && historyTotalCount > 0) {
-            binding.tvEmptyHistoryTitle.text = "未找到匹配的剪贴板记录"
-            binding.tvEmptyHistorySubtitle.text = "试试更换关键词或切换筛选类型。"
+            binding.tvEmptyHistoryTitle.text = "未找到匹配记录"
+            binding.tvEmptyHistorySubtitle.text = "试试更换关键词或切换类型筛选"
         } else {
-            binding.tvEmptyHistoryTitle.text = "暂无剪贴板同步记录"
-            binding.tvEmptyHistorySubtitle.text = "在电脑或手机复制文本 / 图片后，将自动加密同步并显示在这里。"
+            binding.tvEmptyHistoryTitle.text = "暂无剪贴板记录"
+            binding.tvEmptyHistorySubtitle.text = "复制文本或图片后会自动同步到这里"
         }
     }
 
@@ -1053,7 +1053,7 @@ class MainActivity : AppCompatActivity() {
         val raw = rawInput.trim()
         if (raw.isEmpty()) {
             binding.tilRelayUrl.error = null
-            binding.tilRelayUrl.helperText = "直接填域名默认 wss，填 IP:端口默认 ws，自动补全 /ws"
+            binding.tilRelayUrl.helperText = "填域名或 IP:端口即可"
             return
         }
         val res = RelayUrlNormalizer.normalize(raw)
@@ -1105,25 +1105,25 @@ class MainActivity : AppCompatActivity() {
 
         // Permanent Settings keep-alive indicators
         if (batteryIgnored) {
-            binding.tvSettingsBatteryStatus.text = "已开启 · 不会因省电策略断连"
+            binding.tvSettingsBatteryStatus.text = "已开启 · 不会因省电断连"
             binding.tvSettingsBatteryStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald_text))
             binding.btnSettingsBattery.text = "查看"
         } else {
-            binding.tvSettingsBatteryStatus.text = "未开启 · 建议立即开启以防熄屏断连"
+            binding.tvSettingsBatteryStatus.text = "未开启 · 建议开启以防熄屏断连"
             binding.tvSettingsBatteryStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_text))
             binding.btnSettingsBattery.text = "去开启"
         }
 
         if (autoStartEnabled) {
             binding.tvSettingsAutoStartStatus.text = if (autoStartDetectable) {
-                "已开启 · 多任务划掉后同步服务可保活"
+                "已开启 · 后台同步可保活"
             } else {
-                "已确认开启 · 如仍被杀可在多任务中锁定卡片"
+                "已确认开启"
             }
             binding.tvSettingsAutoStartStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald_text))
             binding.btnSettingsAutoStart.text = "去检查"
         } else {
-            binding.tvSettingsAutoStartStatus.text = "未开启 · 防止多任务划掉后同步服务被强杀"
+            binding.tvSettingsAutoStartStatus.text = "未开启 · 防止划掉后台后停止同步"
             binding.tvSettingsAutoStartStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_text))
             binding.btnSettingsAutoStart.text = "去开启"
         }

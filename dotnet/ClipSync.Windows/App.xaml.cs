@@ -159,7 +159,7 @@ public partial class App : System.Windows.Application
         {
             if (_clipboardMonitor is not null)
                 _ = _clipboardMonitor.ApplyRemotePayloadAsync(payload);
-            _mainWindow?.ShowNotice($"已通过{transport}静默同步来自 {payload.SenderName} 的{(payload.Kind == "image" ? "图片" : "文本")}");
+            _mainWindow?.ShowNotice($"已同步来自 {payload.SenderName} 的{(payload.Kind == "image" ? "图片" : "文本")}（{transport}）");
         };
 
         _syncEngine = engine;
@@ -318,7 +318,7 @@ public partial class App : System.Windows.Application
 
         _mainWindow?.ShowNotice(ok
             ? (enabled ? "已开启随 Windows 开机自启" : "已关闭随 Windows 开机自启")
-            : "写入开机自启注册表失败，请检查权限或安全软件拦截");
+            : "设置开机自启失败，请检查系统权限");
     }
 
     private async void OnQuickPopupConfigChanged(bool takeOverWinV, string alternateShortcut)
@@ -338,8 +338,8 @@ public partial class App : System.Windows.Application
         if (needsExplorerRestart)
         {
             _mainWindow?.ShowNotice(takeOverWinV
-                ? "正在写入 DisabledHotkeys 并重启资源管理器以接管 Win + V..."
-                : "正在清理 DisabledHotkeys 并重启资源管理器以恢复系统原生 Win + V...");
+                ? "正在切换为 ClipSync 接管 Win + V（任务栏会短暂刷新）..."
+                : "正在恢复系统原生 Win + V（任务栏会短暂刷新）...");
         }
 
         try
@@ -356,7 +356,7 @@ public partial class App : System.Windows.Application
             }
             else if (takeOverWinV)
             {
-                _mainWindow?.ShowNotice("已接管系统剪贴板快捷键 Win + V（随时按 Win + V 呼出浮窗）");
+                _mainWindow?.ShowNotice("已接管 Win + V 快捷键");
             }
             else
             {
@@ -471,7 +471,7 @@ public partial class App : System.Windows.Application
             body?.HtmlContent,
             body?.RtfContent,
             item.ImageFilePath).ConfigureAwait(true);
-        _mainWindow?.ShowNotice("已重新复制到本机剪贴板（不重复广播）");
+        _mainWindow?.ShowNotice("已复制到本机剪贴板");
     }
 
     private void ShowMainWindow()

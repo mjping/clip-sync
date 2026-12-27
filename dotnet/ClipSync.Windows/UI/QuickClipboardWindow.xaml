@@ -166,7 +166,7 @@
 
                     <Grid Grid.Column="1" VerticalAlignment="Center">
                         <TextBlock x:Name="SearchPlaceholder"
-                                   Text="搜索剪贴板内容，↑↓ 选择，Enter 粘贴..."
+                                   Text="搜索剪贴板..."
                                    FontSize="13"
                                    Foreground="#94A3B8"
                                    VerticalAlignment="Center"
@@ -502,7 +502,7 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0"
-                               Text="↑↓ 选择 · Ctrl+Home 回顶 · Enter 粘贴 · Ctrl+P 置顶 · Esc 关闭"
+                               Text="Enter 粘贴 · Ctrl+P 置顶 · Esc 关闭"
                                FontSize="10"
                                Foreground="#94A3B8"
                                TextTrimming="CharacterEllipsis"

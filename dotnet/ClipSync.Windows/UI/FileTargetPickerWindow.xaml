@@ -43,7 +43,7 @@
                                FontWeight="SemiBold"
                                Foreground="#0F172A"/>
                     <TextBlock x:Name="FileSummaryText"
-                               Text="将加密发送 1 个文件"
+                               Text="将发送 1 个文件"
                                FontSize="12"
                                Foreground="#64748B"
                                Margin="0,2,0,0"
