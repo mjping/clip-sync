@@ -24,8 +24,12 @@ import java.util.Locale
 
 class HistoryAdapter(
     private val onClick: (SyncHistoryItem) -> Unit,
-    private val onPinClick: (SyncHistoryItem) -> Unit
+    private val onPinClick: (SyncHistoryItem) -> Unit,
+    private val onLongClick: (SyncHistoryItem) -> Unit = {}
 ) : ListAdapter<SyncHistoryItem, HistoryAdapter.VH>(Diff) {
+
+    fun getItemAt(position: Int): SyncHistoryItem? =
+        if (position in 0 until itemCount) getItem(position) else null
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val dateTimeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
@@ -102,6 +106,10 @@ class HistoryAdapter(
             }
 
             root.setOnClickListener { onClick(item) }
+            root.setOnLongClickListener {
+                onLongClick(item)
+                true
+            }
         }
     }
 

@@ -41,7 +41,6 @@ data class AppConfig(
     val relayEnabled: Boolean = false,
     val relayUrl: String,
     val relayToken: String,
-    val relayBypassSystemProxy: Boolean = false,
     val lanHint: String,
     val lanUdpPort: Int,
     val autoStartOnBoot: Boolean,
@@ -202,7 +201,6 @@ class AppConfigStore(context: Context) {
             relayUrl.isNotBlank()
         }
         val relayToken = prefs.getString("relay_token", "") ?: ""
-        val relayBypassSystemProxy = prefs.getBoolean("relay_bypass_system_proxy", false)
         val lanHint = prefs.getString("lan_hint", "") ?: ""
         val lanUdpPort = prefs.getInt("lan_udp_port", ProtocolConstants.DEFAULT_LAN_UDP_PORT)
         val autoStart = prefs.getBoolean("auto_start", true)
@@ -222,7 +220,6 @@ class AppConfigStore(context: Context) {
             relayEnabled = relayEnabled,
             relayUrl = relayUrl,
             relayToken = relayToken,
-            relayBypassSystemProxy = relayBypassSystemProxy,
             lanHint = lanHint,
             lanUdpPort = lanUdpPort,
             autoStartOnBoot = autoStart,
@@ -258,7 +255,6 @@ class AppConfigStore(context: Context) {
             .putBoolean("relay_enabled", normalized.relayEnabled)
             .putString("relay_url", normalized.relayUrl.trim())
             .putString("relay_token", normalized.relayToken.trim())
-            .putBoolean("relay_bypass_system_proxy", normalized.relayBypassSystemProxy)
             .putString("lan_hint", normalized.lanHint.trim())
             .putInt("lan_udp_port", normalized.lanUdpPort)
             .putBoolean("auto_start", normalized.autoStartOnBoot)
@@ -625,6 +621,34 @@ class HistoryStore internal constructor(
             }
             _items.value = updated
             persistSnapshot(updated)
+        }
+    }
+
+    /**
+     * 按 eventId 删除单条剪贴板历史，并清理无其他记录引用的本地缓存图片。
+     */
+    fun deleteByEventId(eventId: String): Boolean {
+        if (eventId.isBlank()) return false
+        synchronized(gate) {
+            if (sqliteDb != null) {
+                val res = sqliteDb.deleteByEventId(eventId)
+                if (!res.deleted) return false
+                if (!res.imageStillReferenced && !res.imageFilePath.isNullOrBlank()) {
+                    runCatching { File(res.imageFilePath).delete() }
+                }
+                bumpVersion()
+                return true
+            }
+            val current = _items.value
+            val target = current.firstOrNull { it.eventId == eventId } ?: return false
+            val remaining = current.filterNot { it.eventId == eventId }
+            _items.value = remaining
+            persistSnapshot(remaining)
+            val targetImg = target.imageFilePath
+            if (!targetImg.isNullOrBlank() && remaining.none { it.imageFilePath == targetImg }) {
+                runCatching { File(targetImg).delete() }
+            }
+            return true
         }
     }
 

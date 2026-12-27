@@ -47,7 +47,6 @@ public sealed class AppSettings
     public bool RelayEnabled { get; set; }
     public string RelayUrl { get; set; } = string.Empty;
     public string RelayToken { get; set; } = string.Empty;
-    public bool RelayBypassSystemProxy { get; set; }
     public int LanWsPort { get; set; } = ProtocolConstants.DefaultLanWsPort;
     public int LanUdpPort { get; set; } = ProtocolConstants.DefaultLanUdpPort;
     public string FileDownloadDir { get; set; } = string.Empty;

@@ -2008,32 +2008,6 @@
                                     android:textColor="@color/text_primary"
                                     android:textSize="13.5sp" />
                             </com.google.android.material.textfield.TextInputLayout>
-
-                            <LinearLayout
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="10dp"
-                                android:background="@drawable/bg_soft_container"
-                                android:orientation="vertical"
-                                android:paddingHorizontal="14dp"
-                                android:paddingVertical="4dp">
-
-                                <com.google.android.material.materialswitch.MaterialSwitch
-                                    android:id="@+id/switchRelayBypassSystemProxy"
-                                    style="@style/Widget.ClipSync.Switch"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:checked="false"
-                                    android:text="忽略系统代理" />
-                            </LinearLayout>
-
-                            <TextView
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="4dp"
-                                android:text="直连中转站，避免被系统 HTTP 代理绕行导致连不上或延迟变高"
-                                android:textColor="@color/text_muted"
-                                android:textSize="11.5sp" />
                         </LinearLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>

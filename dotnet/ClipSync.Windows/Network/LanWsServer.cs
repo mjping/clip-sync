@@ -96,6 +96,7 @@ public sealed class LanWsServer : IAsyncDisposable
     public event Action<string>? PeerDisconnected;
     public event Action<EncryptedBlobEnvelope, string, Func<AckMessage, CancellationToken, Task>>? EnvelopeReceived;
     public event Action<AckMessage>? AckReceived;
+    public event Action<DeleteItemMessage, string>? DeleteItemReceived;
     public event Action<FileOfferMessage, string, WebSocketConnection>? FileOfferReceived;
     public event Action<DecodedFileChunkFrame, string>? FileChunkReceived;
     public event Action<FileDoneMessage, string>? FileDoneReceived;
@@ -328,6 +329,16 @@ public sealed class LanWsServer : IAsyncDisposable
                             {
                                 var ack = ControlMessageParser.Deserialize<AckMessage>(json);
                                 AckReceived?.Invoke(ack);
+                                break;
+                            }
+                            case "delete_item":
+                            {
+                                var del = ControlMessageParser.Deserialize<DeleteItemMessage>(json);
+                                if (string.Equals(del.SenderId, peer.DeviceId, StringComparison.Ordinal) &&
+                                    !string.IsNullOrWhiteSpace(del.EventId))
+                                {
+                                    DeleteItemReceived?.Invoke(del, peer.DeviceId);
+                                }
                                 break;
                             }
                             case "pull_latest":

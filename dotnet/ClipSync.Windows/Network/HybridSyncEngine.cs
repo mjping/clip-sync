@@ -195,6 +195,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<ClipboardPayload, string>? RemoteClipboardArrived;
     public event Action<SyncHistoryItem, IReadOnlyList<string>>? HistoryAdded;
     public event Action<string, string, string, bool, bool>? HistoryStatusUpdated;
+    public event Action<string, bool>? HistoryDeleted;
     public event Action<FileTransferItem>? FileTransferAdded;
     public event Action<FileTransferItem>? RemoteFileReceived;
     public event Action<IReadOnlyList<DiscoveredLanDevice>>? DiscoveredDevicesChanged;
@@ -250,6 +251,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             EmitDiscoveredDevices();
         };
         _lanServer.AckReceived += ack => HandleAck(ack, "局域网");
+        _lanServer.DeleteItemReceived += (del, peerId) => _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: peerId);
         _lanServer.EnvelopeReceived += (env, peerId, replyAck) =>
             _ = HandleIncomingEnvelopeAsync(env, "局域网", replyAck);
         _lanServer.FileOfferReceived += (offer, peerId, conn) =>
@@ -292,8 +294,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 isLanDirect: false,
                 _settings.EffectiveRelayToken,
                 GetLatestMetaTuple,
-                () => (_roomName, _roomVisibleInLobby),
-                bypassSystemProxy: _settings.RelayBypassSystemProxy);
+                () => (_roomName, _roomVisibleInLobby));
             _relayClient.StateChanged += (state, _) =>
             {
                 if (state is WsClientState.AuthFailed or WsClientState.Reconnecting)
@@ -309,6 +310,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             };
             _relayClient.SessionDisconnected += () => _fileTransferManager?.OnChannelDisconnected("relay");
             _relayClient.AckReceived += ack => HandleAck(ack, "中转");
+            _relayClient.DeleteItemReceived += del => _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: null);
             _relayClient.Authenticated += authOk =>
             {
                 if (!string.IsNullOrWhiteSpace(authOk.PublicRoomId))
@@ -390,6 +392,121 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         EmitStatus();
     }
 
+    /// <summary>
+    /// 删除本机指定剪贴板记录，清理未引用图片与最新补发缓存，并向当前房间内在线设备及中转站广播删除指令。
+    /// </summary>
+    public async Task<(bool DeletedLocally, bool Broadcasted)> DeleteHistoryItemAndBroadcastAsync(
+        string eventId,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(eventId))
+            return (false, false);
+
+        var deleted = DeleteLocalHistoryByEventId(eventId);
+        var msg = DeleteItemMessage.Create(eventId, _settings.DeviceId, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var broadcasted = await BroadcastDeleteItemAsync(msg, excludeLanPeerId: null, includeRelay: true, ct).ConfigureAwait(false);
+        return (deleted, broadcasted);
+    }
+
+    private bool DeleteLocalHistoryByEventId(string eventId)
+    {
+        _dedup.TryMarkSeen(eventId);
+        lock (_latestGate)
+        {
+            if (_latestEnvelope is not null && string.Equals(_latestEnvelope.EventId, eventId, StringComparison.Ordinal))
+                _latestEnvelope = null;
+            if (_pendingBackfillItem is not null && string.Equals(_pendingBackfillItem.EventId, eventId, StringComparison.Ordinal))
+                _pendingBackfillItem = null;
+        }
+
+        var res = _historyDb.DeleteByEventId(eventId);
+        if (res.Deleted && !res.ImageStillReferenced && !string.IsNullOrWhiteSpace(res.ImageFilePath))
+        {
+            try
+            {
+                if (File.Exists(res.ImageFilePath))
+                    File.Delete(res.ImageFilePath);
+            }
+            catch
+            {
+                // Ignore transient file lock while thumbnail is releasing.
+            }
+        }
+        return res.Deleted;
+    }
+
+    private async Task<bool> BroadcastDeleteItemAsync(
+        DeleteItemMessage msg,
+        string? excludeLanPeerId,
+        bool includeRelay,
+        CancellationToken ct)
+    {
+        var sentAny = false;
+        var sentLanPeers = new HashSet<string>(StringComparer.Ordinal);
+
+        if (_lanServer is not null)
+        {
+            foreach (var peer in _lanServer.GetConnectedPeers())
+            {
+                if (excludeLanPeerId is not null && string.Equals(peer.DeviceId, excludeLanPeerId, StringComparison.Ordinal))
+                    continue;
+                if (!sentLanPeers.Add(peer.DeviceId))
+                    continue;
+                try
+                {
+                    await peer.Connection.SendControlAsync(msg, ct).ConfigureAwait(false);
+                    sentAny = true;
+                }
+                catch { }
+            }
+        }
+
+        foreach (var (peerId, client) in _outboundLanPeers)
+        {
+            if (!client.IsReady) continue;
+            if (excludeLanPeerId is not null && string.Equals(peerId, excludeLanPeerId, StringComparison.Ordinal))
+                continue;
+            if (!sentLanPeers.Add(peerId))
+                continue;
+            try
+            {
+                await client.SendControlAsync(msg, ct).ConfigureAwait(false);
+                sentAny = true;
+            }
+            catch { }
+        }
+
+        if (includeRelay && _relayClient is { IsReady: true })
+        {
+            try
+            {
+                await _relayClient.SendControlAsync(msg, ct).ConfigureAwait(false);
+                sentAny = true;
+            }
+            catch { }
+        }
+
+        return sentAny;
+    }
+
+    private async Task HandleRemoteDeleteItemAsync(DeleteItemMessage del, string? excludeLanPeerId)
+    {
+        if (string.IsNullOrWhiteSpace(del.EventId) ||
+            string.Equals(del.SenderId, _settings.DeviceId, StringComparison.Ordinal))
+            return;
+
+        // If received from a LAN peer on our LAN server, forward to any other LAN peers (pure LAN multi-device).
+        if (excludeLanPeerId is not null)
+        {
+            await BroadcastDeleteItemAsync(del, excludeLanPeerId, includeRelay: false, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        if (DeleteLocalHistoryByEventId(del.EventId))
+        {
+            HistoryDeleted?.Invoke(del.EventId, true);
+        }
+    }
+
     public async Task<(bool Available, string? ErrorMessage)> CheckNewRoomNameAvailableAsync(
         string rawName,
         IReadOnlyList<SavedRoom>? savedRooms,
@@ -418,7 +535,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         else if (!string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl) &&
                  Uri.TryCreate(_settings.EffectiveRelayUrl, UriKind.Absolute, out var relayUri))
         {
-            var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct, _settings.RelayBypassSystemProxy).ConfigureAwait(false);
+            var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct).ConfigureAwait(false);
             if (fetched.Rooms.Any(r => string.Equals(r.RoomName?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)))
                 return (false, $"房间名「{normalized}」已被其他房间占用，请换一个名称");
         }
@@ -572,7 +689,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             }
         }
 
-        var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct, _settings.RelayBypassSystemProxy).ConfigureAwait(false);
+        var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct).ConfigureAwait(false);
         lock (_lobbyGate)
         {
             _relayLobbyRooms = fetched.Rooms;
@@ -595,8 +712,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 candidatePassword,
                 _settings.DeviceId,
                 _settings.DeviceName,
-                ct,
-                _settings.RelayBypassSystemProxy).ConfigureAwait(false);
+                ct).ConfigureAwait(false);
         }
 
         if (room.HasLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0)
@@ -1409,6 +1525,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             EmitDiscoveredDevices();
         };
         client.AckReceived += ack => HandleAck(ack, "局域网");
+        client.DeleteItemReceived += del => _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: deviceId);
         client.Authenticated += authOk => _ = HandleAuthenticatedAsync(client, authOk, isLanDirect: true, transportLabel: "局域网");
         client.EnvelopeReceived += env =>
             _ = HandleIncomingEnvelopeAsync(env, "局域网", (ack, ct) => client.SendControlAsync(ack, ct));

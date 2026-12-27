@@ -74,6 +74,7 @@ public partial class QuickClipboardWindow : Window
 
     public event Action<SyncHistoryItem, IntPtr>? PasteRequested;
     public event Action<SyncHistoryItem>? TogglePinRequested;
+    public event Action<SyncHistoryItem>? DeleteRequested;
     public event Action<double?, double?>? PositionChanged;
 
     public QuickClipboardWindow(HistoryDatabase historyDb, double? savedLeft = null, double? savedTop = null)
@@ -729,6 +730,16 @@ public partial class QuickClipboardWindow : Window
                 var keepCount = Math.Clamp(_results.Count, PopupPageLimit, 300);
                 _ = QueryResultsAsync(_currentQuery, _kindFilter, preserveEventId: item.EventId, limit: keepCount);
             }
+            return;
+        }
+
+        if (key == Key.Delete && (mods & ModifierKeys.Control) == ModifierKeys.Control)
+        {
+            if (QuickList.SelectedItem is SyncHistoryItem delItem)
+            {
+                e.Handled = true;
+                RequestDeleteFromPopup(delItem);
+            }
         }
     }
 
@@ -778,6 +789,11 @@ public partial class QuickClipboardWindow : Window
         _handlingPinClick = true;
     }
 
+    private void OnQuickDeleteButtonMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        _handlingPinClick = true;
+    }
+
     private void OnQuickPinClick(object sender, RoutedEventArgs e)
     {
         e.Handled = true;
@@ -789,6 +805,103 @@ public partial class QuickClipboardWindow : Window
             _ = QueryResultsAsync(_currentQuery, _kindFilter, preserveEventId: item.EventId, limit: keepCount);
             SearchBox.Focus();
         }
+    }
+
+    private void OnQuickDeleteClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        _handlingPinClick = false;
+        if (sender is FrameworkElement { Tag: SyncHistoryItem item })
+        {
+            RequestDeleteFromPopup(item);
+        }
+    }
+
+    private void RequestDeleteFromPopup(SyncHistoryItem item)
+    {
+        if (item.IsPinned)
+        {
+            _suppressDeactivate = true;
+            StopOutsideClickWatch();
+            try
+            {
+                var confirm = System.Windows.MessageBox.Show(
+                    this,
+                    "该记录已置顶，确定删除吗？\n删除后将同时从当前房间内其他在线设备移除。",
+                    "确认删除置顶记录",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                if (confirm != MessageBoxResult.Yes)
+                {
+                    if (IsVisible)
+                    {
+                        Activate();
+                        SearchBox.Focus();
+                        Keyboard.Focus(SearchBox);
+                    }
+                    return;
+                }
+            }
+            finally
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+                {
+                    _suppressDeactivate = false;
+                    if (IsVisible)
+                    {
+                        UpdatePopupHitRect();
+                        StartOutsideClickWatch();
+                        StartForegroundWatch();
+                        SearchBox.Focus();
+                        Keyboard.Focus(SearchBox);
+                    }
+                });
+            }
+        }
+
+        DeleteRequested?.Invoke(item);
+        if (IsVisible)
+            SearchBox.Focus();
+    }
+
+    public void RemoveItemByEventId(string eventId)
+    {
+        if (string.IsNullOrWhiteSpace(eventId)) return;
+        Dispatcher.Invoke(() =>
+        {
+            var idx = -1;
+            for (var i = 0; i < _results.Count; i++)
+            {
+                if (string.Equals(_results[i].EventId, eventId, StringComparison.Ordinal))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+
+            if (idx < 0) return;
+            var wasSelected = QuickList.SelectedIndex == idx;
+            _results.RemoveAt(idx);
+            _totalCount = Math.Max(0, _totalCount - 1);
+            UpdateCountHint();
+
+            var count = _results.Count;
+            QuickList.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            EmptyStatePanel.Visibility = count > 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (count == 0)
+            {
+                QuickList.SelectedIndex = -1;
+            }
+            else if (wasSelected || QuickList.SelectedIndex < 0)
+            {
+                var nextIdx = Math.Clamp(idx, 0, count - 1);
+                QuickList.SelectedIndex = nextIdx;
+                QuickList.ScrollIntoView(_results[nextIdx]);
+            }
+
+            if (IsVisible)
+                Dispatcher.BeginInvoke(DispatcherPriority.Render, UpdatePopupHitRect);
+        });
     }
 
     private void OnQuickListItemClick(object sender, MouseButtonEventArgs e)

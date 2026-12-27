@@ -22,6 +22,7 @@ import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.protocol.AckMessage
 import com.clipsync.app.protocol.AuthOkMessage
 import com.clipsync.app.protocol.DeduplicationCache
+import com.clipsync.app.protocol.DeleteItemMessage
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
 import com.clipsync.app.protocol.EventIdGenerator
 import com.clipsync.app.protocol.LobbyRoomInfo
@@ -434,8 +435,7 @@ class HybridSyncEngine(
 
         val fetched = RoomLobbyClient.fetchRelayRooms(
             relayUrl = effectiveUrl,
-            relayToken = config.effectiveRelayToken.ifBlank { null },
-            bypassSystemProxy = config.relayBypassSystemProxy
+            relayToken = config.effectiveRelayToken.ifBlank { null }
         )
         synchronized(lobbyGate) { relayLobbyRooms = fetched.rooms }
         _relayLobbyNotice.value = fetched.errorMessage
@@ -465,11 +465,7 @@ class HybridSyncEngine(
                 return Pair(false, res.message ?: "房间名「$normalized」已被其他房间占用，请换一个名称")
             }
         } else if (cur.effectiveRelayUrl.isNotBlank()) {
-            val fetched = RoomLobbyClient.fetchRelayRooms(
-                cur.effectiveRelayUrl,
-                cur.effectiveRelayToken.ifBlank { null },
-                bypassSystemProxy = cur.relayBypassSystemProxy
-            )
+            val fetched = RoomLobbyClient.fetchRelayRooms(cur.effectiveRelayUrl, cur.effectiveRelayToken.ifBlank { null })
             if (fetched.rooms.any { it.roomName.trim().equals(normalized, ignoreCase = true) }) {
                 return Pair(false, "房间名「$normalized」已被其他房间占用，请换一个名称")
             }
@@ -547,8 +543,7 @@ class HybridSyncEngine(
                 expectedPublicRoomId = room.publicRoomId,
                 candidatePassword = candidatePassword,
                 deviceId = cfg.deviceId,
-                deviceName = cfg.deviceName,
-                bypassSystemProxy = cfg.relayBypassSystemProxy
+                deviceName = cfg.deviceName
             )
         }
 
@@ -687,6 +682,50 @@ class HybridSyncEngine(
         if (isSwitchingRoom || !config.syncEnabled || keys == null) return
         clipboardController.recordHandledClipSha(captured.sha256Hex)
         scope.launch { publishLocalCaptureSuspend(captured) }
+    }
+
+    /**
+     * 删除本机指定剪贴板记录，清理未引用图片与最新补发缓存，并向当前房间内在线设备及中转站广播删除指令。
+     */
+    suspend fun deleteHistoryItemAndBroadcastSuspend(eventId: String): Pair<Boolean, Boolean> {
+        if (eventId.isBlank()) return Pair(false, false)
+        val deleted = deleteLocalHistoryByEventId(eventId)
+        val msg = DeleteItemMessage(
+            eventId = eventId,
+            senderId = configStore.current.deviceId,
+            ts = System.currentTimeMillis()
+        )
+        val json = ProtocolJson.encode(msg)
+        var broadcasted = false
+        for (client in lanClients.values) {
+            if (client.isReady && client.sendControlJson(json)) {
+                broadcasted = true
+            }
+        }
+        val relay = relayClient
+        if (relay != null && relay.isReady && relay.sendControlJson(json)) {
+            broadcasted = true
+        }
+        return Pair(deleted, broadcasted)
+    }
+
+    private fun deleteLocalHistoryByEventId(eventId: String): Boolean {
+        dedup.tryMarkSeen(eventId)
+        synchronized(latestGate) {
+            if (latestEnvelope?.eventId == eventId) {
+                latestEnvelope = null
+            }
+        }
+        return historyStore.deleteByEventId(eventId)
+    }
+
+    private fun handleRemoteDeleteItem(del: DeleteItemMessage) {
+        if (del.eventId.isBlank() || del.senderId == configStore.current.deviceId) return
+        scope.launch {
+            if (deleteLocalHistoryByEventId(del.eventId)) {
+                _userNotices.tryEmit("已同步移除 1 条被其他设备删除的记录")
+            }
+        }
     }
 
     fun getOnlineFileTargets(): List<FileTargetDevice> = buildOnlineFileTargets()
@@ -1125,7 +1164,6 @@ class HybridSyncEngine(
             deviceName = config.deviceName,
             isLanDirect = isLanDirect,
             relayToken = if (isLanDirect) null else config.effectiveRelayToken.ifBlank { null },
-            bypassSystemProxy = !isLanDirect && config.relayBypassSystemProxy,
             getLatestLocalMeta = {
                 synchronized(latestGate) { Pair(latestEnvelope?.eventId, latestEnvelope?.ts ?: 0L) }
             },
@@ -1189,7 +1227,8 @@ class HybridSyncEngine(
             },
             onRoomMetaSynced = if (isLanDirect) { _, _ -> } else { syncedName, syncedVisible ->
                 syncAuthoritativeRoomMeta(syncedName, syncedVisible)
-            }
+            },
+            onDeleteItemReceived = { del -> handleRemoteDeleteItem(del) }
         )
         return client
     }

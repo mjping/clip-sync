@@ -114,4 +114,58 @@ class RoomLobbyTest {
         assertEquals(1, removed.savedRooms.size)
         assertFalse(removed.savedRooms.any { it.syncKey == created.syncKey })
     }
+
+    @Test
+    fun historyStore_deleteByEventId_removesSingleRowAndCleansUnreferencedImage() {
+        val tempDir = java.io.File(System.getProperty("java.io.tmpdir"), "clipsync-hist-del-${System.nanoTime()}")
+        val imgDir = java.io.File(tempDir, "imgs").apply { mkdirs() }
+        val histFile = java.io.File(tempDir, "history.json")
+        try {
+            val now = System.currentTimeMillis()
+            val store = com.clipsync.app.data.HistoryStore(imgDir, histFile, sqliteDb = null, nowMillisProvider = { now })
+            val imgFile = store.saveImageFile("evt-img-1", ProtocolConstants.MIME_IMAGE_PNG, byteArrayOf(1, 2, 3, 4))
+            assertTrue(imgFile.exists())
+
+            store.add(
+                com.clipsync.app.data.SyncHistoryItem(
+                    eventId = "evt-txt-1",
+                    timeMillis = now - 2000L,
+                    isIncoming = false,
+                    kind = ProtocolConstants.KIND_TEXT,
+                    mime = ProtocolConstants.MIME_TEXT_PLAIN,
+                    senderName = "Phone",
+                    previewText = "hello",
+                    fullText = "hello",
+                    imageFilePath = null,
+                    byteSize = 5,
+                    transportLabel = "局域网",
+                    statusLabel = "已同步"
+                )
+            )
+            store.add(
+                com.clipsync.app.data.SyncHistoryItem(
+                    eventId = "evt-img-1",
+                    timeMillis = now - 1000L,
+                    isIncoming = true,
+                    kind = ProtocolConstants.KIND_IMAGE,
+                    mime = ProtocolConstants.MIME_IMAGE_PNG,
+                    senderName = "PC",
+                    previewText = "[图片]",
+                    fullText = null,
+                    imageFilePath = imgFile.absolutePath,
+                    byteSize = 4,
+                    transportLabel = "局域网",
+                    statusLabel = "已同步"
+                )
+            )
+
+            assertTrue(store.deleteByEventId("evt-img-1"))
+            assertFalse(imgFile.exists())
+            assertFalse(store.deleteByEventId("evt-img-1"))
+            assertEquals(1, store.items.value.size)
+            assertEquals("evt-txt-1", store.items.value.first().eventId)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

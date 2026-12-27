@@ -14,6 +14,15 @@ enum class HistoryFtsMode {
     TRIGRAM
 }
 
+/**
+ * 单条删除剪贴板历史的返回结果（附带关联图片路径与是否仍被其他记录引用）。
+ */
+data class HistoryDeleteResult(
+    val deleted: Boolean,
+    val imageFilePath: String?,
+    val imageStillReferenced: Boolean
+)
+
 data class HistoryBody(
     val fullText: String?,
     val htmlContent: String?,
@@ -482,6 +491,54 @@ class HistoryDatabaseHelper(
                 arrayOf(if (nowPinned) 1 else 0, if (nowPinned) nowMs else 0L, eventId)
             )
             return nowPinned
+        }
+    }
+
+    /**
+     * 按 eventId 原子删除单条剪贴板历史（主表、正文表、FTS 索引），并返回关联图片是否仍被其他记录引用。
+     */
+    fun deleteByEventId(eventId: String): HistoryDeleteResult {
+        if (eventId.isBlank()) return HistoryDeleteResult(false, null, false)
+        synchronized(writeGate) {
+            val db = writableDatabase
+            db.beginTransactionNonExclusive()
+            try {
+                var rowId = -1L
+                var imagePath: String? = null
+                db.rawQuery(
+                    "SELECT id, image_file_path FROM clipboard_history WHERE event_id = ? LIMIT 1",
+                    arrayOf(eventId)
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        rowId = c.getLong(0)
+                        imagePath = if (c.isNull(1)) null else c.getString(1)
+                    }
+                }
+                if (rowId < 0L) {
+                    return HistoryDeleteResult(false, null, false)
+                }
+
+                if (ftsMode != HistoryFtsMode.NONE) {
+                    db.execSQL("DELETE FROM clipboard_history_fts WHERE rowid = ?", arrayOf(rowId.toString()))
+                }
+                db.delete("clipboard_history_body", "history_id = ?", arrayOf(rowId.toString()))
+                db.delete("clipboard_history", "id = ?", arrayOf(rowId.toString()))
+
+                var stillReferenced = false
+                if (!imagePath.isNullOrBlank()) {
+                    db.rawQuery(
+                        "SELECT 1 FROM clipboard_history WHERE image_file_path = ? LIMIT 1",
+                        arrayOf(imagePath)
+                    ).use { c ->
+                        stillReferenced = c.moveToFirst()
+                    }
+                }
+
+                db.setTransactionSuccessful()
+                return HistoryDeleteResult(true, imagePath, stillReferenced)
+            } finally {
+                db.endTransaction()
+            }
         }
     }
 

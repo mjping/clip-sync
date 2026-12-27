@@ -11,6 +11,11 @@ namespace ClipSync.Windows.Storage;
 /// </summary>
 public sealed record HistoryInsertResult(long RowId, List<string> ReplacedEventIds);
 
+/// <summary>
+/// 单条删除历史记录的返回结果（附带关联图片路径与是否仍被其他记录引用）。
+/// </summary>
+public sealed record HistoryDeleteResult(bool Deleted, string? ImageFilePath, bool ImageStillReferenced);
+
 public sealed record HistoryRowRecord(
     long Id,
     string EventId,
@@ -603,6 +608,69 @@ public sealed class HistoryDatabase : IDisposable
             cmd.Parameters.AddWithValue("@pinnedAtMs", pinnedAtMs);
             cmd.Parameters.AddWithValue("@eventId", eventId);
             cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>
+    /// 按 eventId 原子删除单条剪贴板历史（主表、正文外键级联、FTS 索引），并检查图片路径是否仍被其他记录引用。
+    /// </summary>
+    public HistoryDeleteResult DeleteByEventId(string eventId)
+    {
+        if (string.IsNullOrWhiteSpace(eventId))
+            return new HistoryDeleteResult(false, null, false);
+
+        lock (_writeGate)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            long rowId = -1;
+            string? imagePath = null;
+            using (var lookup = conn.CreateCommand())
+            {
+                lookup.Transaction = tx;
+                lookup.CommandText = "SELECT id, image_file_path FROM clipboard_history WHERE event_id = @eventId LIMIT 1;";
+                lookup.Parameters.AddWithValue("@eventId", eventId);
+                using var reader = lookup.ExecuteReader();
+                if (reader.Read())
+                {
+                    rowId = reader.GetInt64(0);
+                    imagePath = reader.IsDBNull(1) ? null : reader.GetString(1);
+                }
+            }
+
+            if (rowId < 0)
+                return new HistoryDeleteResult(false, null, false);
+
+            if (FtsMode != HistoryFtsMode.None)
+            {
+                using var ftsDel = conn.CreateCommand();
+                ftsDel.Transaction = tx;
+                ftsDel.CommandText = "DELETE FROM clipboard_history_fts WHERE rowid = @id;";
+                ftsDel.Parameters.AddWithValue("@id", rowId);
+                ftsDel.ExecuteNonQuery();
+            }
+
+            using (var del = conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM clipboard_history WHERE id = @id;";
+                del.Parameters.AddWithValue("@id", rowId);
+                del.ExecuteNonQuery();
+            }
+
+            var stillReferenced = false;
+            if (!string.IsNullOrWhiteSpace(imagePath))
+            {
+                using var refCmd = conn.CreateCommand();
+                refCmd.Transaction = tx;
+                refCmd.CommandText = "SELECT 1 FROM clipboard_history WHERE image_file_path = @path LIMIT 1;";
+                refCmd.Parameters.AddWithValue("@path", imagePath);
+                stillReferenced = refCmd.ExecuteScalar() is not null;
+            }
+
+            tx.Commit();
+            return new HistoryDeleteResult(true, imagePath, stillReferenced);
         }
     }
 

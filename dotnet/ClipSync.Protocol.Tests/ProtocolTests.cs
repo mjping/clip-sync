@@ -665,6 +665,56 @@ public class ProtocolTests
         }
     }
 
+    [Fact]
+    public void HistoryDatabase_DeleteByEventId_RemovesRowFtsAndChecksImageRefs()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "clipsync-delete-test-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        var dbPath = Path.Combine(tempDir, "history.db");
+
+        try
+        {
+            using var db = new HistoryDatabase(dbPath);
+            var t0 = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var sharedImg = Path.Combine(tempDir, "shared.png");
+            var soloImg = Path.Combine(tempDir, "solo.png");
+
+            db.InsertOrPromote("evt-txt-1", t0 + 1000, false, "text", ProtocolConstants.MimeTextPlain, "PC", "secret-token-xyz", "secret-token-xyz", null, null, null, 16, "局域网", "已同步");
+            db.InsertOrPromote("evt-img-shared-1", t0 + 2000, false, "image", ProtocolConstants.MimeImagePng, "PC", "[图片]", null, null, null, sharedImg, 100, "局域网", "已同步", isPinned: true, pinnedAtMs: t0 + 2000);
+            db.InsertOrPromote("evt-img-shared-2", t0 + 3000, false, "image", ProtocolConstants.MimeImagePng, "PC", "[图片]", null, null, null, sharedImg, 100, "局域网", "已同步", deduplicateUnpinned: false);
+            db.InsertOrPromote("evt-img-solo", t0 + 4000, false, "image", ProtocolConstants.MimeImagePng, "PC", "[图片]", null, null, null, soloImg, 100, "局域网", "已同步", deduplicateUnpinned: false);
+
+            // Deleting text removes main row, body, and FTS entry
+            var delTxt = db.DeleteByEventId("evt-txt-1");
+            Assert.True(delTxt.Deleted);
+            Assert.Null(db.GetBody("evt-txt-1"));
+            Assert.Empty(db.QueryPage("secret-token-xyz", "all", 20, 0).Items);
+
+            // Re-deleting is a clean no-op
+            Assert.False(db.DeleteByEventId("evt-txt-1").Deleted);
+
+            // Deleting one of two rows referencing sharedImg reports ImageStillReferenced=true
+            var delShared1 = db.DeleteByEventId("evt-img-shared-2");
+            Assert.True(delShared1.Deleted);
+            Assert.Equal(sharedImg, delShared1.ImageFilePath);
+            Assert.True(delShared1.ImageStillReferenced);
+
+            // Deleting soloImg reports ImageStillReferenced=false so caller can unlink cached file
+            var delSolo = db.DeleteByEventId("evt-img-solo");
+            Assert.True(delSolo.Deleted);
+            Assert.Equal(soloImg, delSolo.ImageFilePath);
+            Assert.False(delSolo.ImageStillReferenced);
+
+            Assert.Equal(1, db.GetTotalCount());
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private static string FindRepoFile(string relativePath)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

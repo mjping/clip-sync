@@ -51,6 +51,31 @@
             </Setter>
         </Style>
 
+        <Style x:Key="QuickDeleteButton" TargetType="Button">
+            <Setter Property="Width" Value="24"/>
+            <Setter Property="Height" Value="24"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Foreground" Value="#94A3B8"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#FEF2F2"/>
+                                <Setter Property="Foreground" Value="#DC2626"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="QuickFilterPillButton" TargetType="Button">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="BorderBrush" Value="Transparent"/>
@@ -414,6 +439,19 @@
                                                        FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                                                        FontSize="11.5"/>
                                         </Button>
+
+                                        <Button x:Name="DeleteBtn"
+                                                Style="{StaticResource QuickDeleteButton}"
+                                                Visibility="Collapsed"
+                                                Margin="2,0,0,0"
+                                                ToolTip="删除记录（Ctrl+Del，同房设备同步移除）"
+                                                Tag="{Binding}"
+                                                PreviewMouseLeftButtonUp="OnQuickDeleteButtonMouseUp"
+                                                Click="OnQuickDeleteClick">
+                                            <TextBlock Text="&#xE74D;"
+                                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                       FontSize="11.5"/>
+                                        </Button>
                                     </StackPanel>
                                 </Grid>
 
@@ -482,6 +520,12 @@
                                     <Setter TargetName="StatePill" Property="Background" Value="#FEF3C7"/>
                                     <Setter TargetName="StateTxt" Property="Foreground" Value="#B45309"/>
                                 </DataTrigger>
+                                <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+                                    <Setter TargetName="DeleteBtn" Property="Visibility" Value="Visible"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+                                    <Setter TargetName="DeleteBtn" Property="Visibility" Value="Visible"/>
+                                </DataTrigger>
                             </DataTemplate.Triggers>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
@@ -502,7 +546,7 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0"
-                               Text="Enter 粘贴 · Ctrl+P 置顶 · Esc 关闭"
+                               Text="Enter 粘贴 · Ctrl+P 置顶 · Ctrl+Del 删除 · Esc 关闭"
                                FontSize="10"
                                Foreground="#94A3B8"
                                TextTrimming="CharacterEllipsis"

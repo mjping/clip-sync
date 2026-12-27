@@ -229,6 +229,19 @@ public sealed record PullLatestMessage(
     public static PullLatestMessage Create(string eventId) => new("pull_latest", eventId);
 }
 
+/// <summary>
+/// 同步删除指定 eventId 的单条剪贴板历史记录（同房间在线设备同步移除并清理中转最新缓存）。
+/// </summary>
+public sealed record DeleteItemMessage(
+    string T,
+    string EventId,
+    string SenderId,
+    long Ts)
+{
+    public static DeleteItemMessage Create(string eventId, string senderId, long ts) =>
+        new("delete_item", eventId, senderId, ts);
+}
+
 public sealed record PairRequestMessage(
     string T,
     int V,

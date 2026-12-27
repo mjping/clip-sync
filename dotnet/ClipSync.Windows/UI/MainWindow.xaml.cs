@@ -76,6 +76,7 @@ public partial class MainWindow : Window
     public event Action<bool>? AutoStartChanged;
     public event Action<bool, string>? QuickPopupConfigChanged;
     public event Action<SyncHistoryItem>? HistoryRecopyRequested;
+    public event Action<SyncHistoryItem>? HistoryDeleteRequested;
     public event Action<IReadOnlyList<string>, FileTargetDevice?>? FilesSendRequested;
     public event Action<string>? FileTargetSelected;
     public event Action<string>? FileCancelRequested;
@@ -436,6 +437,33 @@ public partial class MainWindow : Window
         });
     }
 
+    public void RemoveHistoryItemFromUi(string eventId)
+    {
+        if (string.IsNullOrWhiteSpace(eventId)) return;
+        Dispatcher.Invoke(() =>
+        {
+            var removed = false;
+            for (var i = _history.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_history[i].EventId, eventId, StringComparison.Ordinal))
+                {
+                    _history.RemoveAt(i);
+                    removed = true;
+                }
+            }
+
+            if (removed)
+            {
+                _totalHistoryCount = Math.Max(0, _totalHistoryCount - 1);
+                UpdateHistoryEmptyState();
+            }
+            else if (!string.IsNullOrWhiteSpace(_historySearchQuery) || _historyKindFilter != "all")
+            {
+                _ = ReloadHistoryFromDbAsync();
+            }
+        });
+    }
+
     private async Task ReloadHistoryFromDbAsync()
     {
         _historyQueryCts?.Cancel();
@@ -742,7 +770,6 @@ public partial class MainWindow : Window
                 RelayUrlBox.Text = settings.RelayUrl;
                 UpdateRelayUrlPreview();
                 RelayTokenBox.Text = settings.RelayToken;
-                RelayBypassSystemProxyCheck.IsChecked = settings.RelayBypassSystemProxy;
                 LanWsPortBox.Text = settings.LanWsPort.ToString();
                 LanUdpPortBox.Text = settings.LanUdpPort.ToString();
                 FileDownloadDirBox.Text = settings.FileDownloadDir;
@@ -1815,6 +1842,26 @@ public partial class MainWindow : Window
             TogglePinItem(item);
     }
 
+    private void OnDeleteHistoryItemClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not FrameworkElement { Tag: SyncHistoryItem item }) return;
+
+        if (item.IsPinned)
+        {
+            var confirm = System.Windows.MessageBox.Show(
+                this,
+                "该记录已置顶，确定删除吗？\n删除后将同时从当前房间内其他在线设备移除。",
+                "确认删除置顶记录",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes)
+                return;
+        }
+
+        HistoryDeleteRequested?.Invoke(item);
+    }
+
     private void OnHistoryItemClick(object sender, MouseButtonEventArgs e)
     {
         if (e.OriginalSource is DependencyObject dep && FindAncestorOrSelf<System.Windows.Controls.Button>(dep) is not null)
@@ -1955,7 +2002,6 @@ public partial class MainWindow : Window
         updated.RelayEnabled = relayEnabled;
         updated.RelayUrl = relayUrl;
         updated.RelayToken = RelayTokenBox.Text.Trim();
-        updated.RelayBypassSystemProxy = RelayBypassSystemProxyCheck.IsChecked == true;
         updated.LanWsPort = wsPort;
         updated.LanUdpPort = udpPort;
         updated.FileDownloadDir = downloadDir;

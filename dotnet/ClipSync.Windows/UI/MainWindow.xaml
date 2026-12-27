@@ -529,6 +529,36 @@
                                                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                                                                FontSize="12"/>
                                                 </Button>
+                                                <Button x:Name="DeleteBtn"
+                                                        Width="24"
+                                                        Height="24"
+                                                        Margin="0,0,6,0"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Foreground="#94A3B8"
+                                                        Cursor="Hand"
+                                                        Focusable="False"
+                                                        Visibility="Collapsed"
+                                                        ToolTip="删除记录（同房在线设备同步移除）"
+                                                        Tag="{Binding}"
+                                                        Click="OnDeleteHistoryItemClick">
+                                                    <Button.Template>
+                                                        <ControlTemplate TargetType="Button">
+                                                            <Border x:Name="DelBg" Background="{TemplateBinding Background}" CornerRadius="6">
+                                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                            </Border>
+                                                            <ControlTemplate.Triggers>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="DelBg" Property="Background" Value="#FEF2F2"/>
+                                                                    <Setter Property="Foreground" Value="#DC2626"/>
+                                                                </Trigger>
+                                                            </ControlTemplate.Triggers>
+                                                        </ControlTemplate>
+                                                    </Button.Template>
+                                                    <TextBlock Text="&#xE74D;"
+                                                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                               FontSize="12"/>
+                                                </Button>
                                                 <Border x:Name="TransportPill"
                                                         Background="#F1F5FB"
                                                         CornerRadius="6"
@@ -619,6 +649,7 @@
                                         <Setter TargetName="ItemCard" Property="Background" Value="#FCFDFE"/>
                                         <Setter TargetName="ItemCard" Property="BorderBrush" Value="#B8D8CE"/>
                                         <Setter TargetName="CopyHint" Property="Visibility" Value="Visible"/>
+                                        <Setter TargetName="DeleteBtn" Property="Visibility" Value="Visible"/>
                                     </Trigger>
                                 </DataTemplate.Triggers>
                             </DataTemplate>
@@ -1958,21 +1989,6 @@
                                         <TextBox x:Name="RelayTokenBox"
                                                  Style="{StaticResource ModernTextBox}"
                                                  Tag="仅私有中转站设置了服务器门禁时填写"/>
-
-                                        <Border Background="#F8FAFC"
-                                                BorderBrush="#E8EDF5"
-                                                BorderThickness="1"
-                                                CornerRadius="11"
-                                                Padding="12,10"
-                                                Margin="0,12,0,0">
-                                            <CheckBox x:Name="RelayBypassSystemProxyCheck"
-                                                      Style="{StaticResource ToggleSwitch}">
-                                                <StackPanel>
-                                                    <TextBlock Text="忽略系统代理" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
-                                                    <TextBlock Text="直连中转站，避免被系统代理绕行导致连不上或延迟变高" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
-                                                </StackPanel>
-                                            </CheckBox>
-                                        </Border>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>

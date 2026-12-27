@@ -5,7 +5,10 @@ import android.app.ActivityManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -30,6 +33,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.clipsync.app.ClipSyncApplication
@@ -261,32 +265,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupLists() {
         historyAdapter = HistoryAdapter(
-            onClick = { item ->
-                lifecycleScope.launch {
-                    val body = withContext(Dispatchers.IO) { app.historyStore.getBody(item.eventId) }
-                    app.clipboardController.copyFromHistoryLocally(
-                        item.kind,
-                        item.mime,
-                        body?.fullText ?: item.fullText ?: item.previewText,
-                        body?.htmlContent ?: item.htmlContent,
-                        item.imageFilePath
-                    )
-                    if (!item.isPinned) {
-                        withContext(Dispatchers.IO) { app.historyStore.touchToTop(item.eventId) }
-                    }
-                    Toast.makeText(this@MainActivity, "已复制到本机剪贴板", Toast.LENGTH_SHORT).show()
-                }
-            },
-            onPinClick = { item ->
-                lifecycleScope.launch {
-                    val pinned = withContext(Dispatchers.IO) { app.historyStore.togglePin(item.eventId) }
-                    Toast.makeText(this@MainActivity, if (pinned) "已置顶（不受过期与清空影响）" else "已取消置顶", Toast.LENGTH_SHORT).show()
-                }
-            }
+            onClick = { item -> copyHistoryItemLocally(item) },
+            onPinClick = { item -> togglePinHistoryItem(item) },
+            onLongClick = { item -> showHistoryItemActionMenu(item) }
         )
         val historyLm = LinearLayoutManager(this)
         binding.rvHistory.layoutManager = historyLm
         binding.rvHistory.adapter = historyAdapter
+        attachHistorySwipeToDelete()
         binding.rvHistory.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                 if (dy <= 0 || !historyHasMore || historyLoadingMore) return
@@ -315,6 +301,163 @@ class MainActivity : AppCompatActivity() {
         lobbyRoomAdapter = LobbyRoomAdapter { room -> onLobbyRoomActionClicked(room) }
         binding.rvLobbyRooms.layoutManager = LinearLayoutManager(this)
         binding.rvLobbyRooms.adapter = lobbyRoomAdapter
+    }
+
+    private fun copyHistoryItemLocally(item: SyncHistoryItem) {
+        lifecycleScope.launch {
+            val body = withContext(Dispatchers.IO) { app.historyStore.getBody(item.eventId) }
+            app.clipboardController.copyFromHistoryLocally(
+                item.kind,
+                item.mime,
+                body?.fullText ?: item.fullText ?: item.previewText,
+                body?.htmlContent ?: item.htmlContent,
+                item.imageFilePath
+            )
+            if (!item.isPinned) {
+                withContext(Dispatchers.IO) { app.historyStore.touchToTop(item.eventId) }
+            }
+            Toast.makeText(this@MainActivity, "已复制到本机剪贴板", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun togglePinHistoryItem(item: SyncHistoryItem) {
+        lifecycleScope.launch {
+            val pinned = withContext(Dispatchers.IO) { app.historyStore.togglePin(item.eventId) }
+            Toast.makeText(
+                this@MainActivity,
+                if (pinned) "已置顶（不受过期与清空影响）" else "已取消置顶",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun showHistoryItemActionMenu(item: SyncHistoryItem) {
+        val rawTitle = if (item.kind == ProtocolConstants.KIND_IMAGE) "图片记录" else item.previewText.trim()
+        val title = if (rawTitle.length > 26) rawTitle.substring(0, 26) + "…" else rawTitle.ifBlank { "剪贴板记录" }
+        val pinLabel = if (item.isPinned) "取消置顶" else "置顶记录"
+        val items = arrayOf("复制内容", pinLabel, "删除记录（同房在线设备同步移除）")
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> copyHistoryItemLocally(item)
+                    1 -> togglePinHistoryItem(item)
+                    2 -> requestDeleteHistoryItem(item)
+                }
+            }
+            .show()
+    }
+
+    private fun requestDeleteHistoryItem(item: SyncHistoryItem) {
+        if (item.isPinned) {
+            confirmAndDeleteHistoryItem(item)
+        } else {
+            performDeleteHistoryItem(item)
+        }
+    }
+
+    private fun confirmAndDeleteHistoryItem(item: SyncHistoryItem) {
+        AlertDialog.Builder(this)
+            .setTitle("确认删除置顶记录")
+            .setMessage("该记录已置顶，确定删除吗？\n删除后将同时从当前房间内其他在线设备移除。")
+            .setPositiveButton("删除") { _, _ -> performDeleteHistoryItem(item) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun performDeleteHistoryItem(item: SyncHistoryItem) {
+        lifecycleScope.launch {
+            val (_, broadcasted) = withContext(Dispatchers.IO) {
+                app.syncEngine.deleteHistoryItemAndBroadcastSuspend(item.eventId)
+            }
+            Toast.makeText(
+                this@MainActivity,
+                if (broadcasted) "已删除记录并同步至当前房间在线设备" else "已删除记录",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun attachHistorySwipeToDelete() {
+        val dp = resources.displayMetrics.density
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EF4444") }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 12.5f * dp
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.RIGHT
+        }
+        val deleteIcon = ContextCompat.getDrawable(this, R.drawable.ic_delete)
+        val cornerRadius = 15f * dp
+        val iconSize = (20 * dp).toInt()
+        val endPadding = (18 * dp).toInt()
+        val iconTextGap = (6 * dp).toInt()
+
+        val callback = object : ItemTouchHelper.SimpleCallback(0, ItemTouchHelper.LEFT) {
+            override fun onMove(
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder,
+                target: RecyclerView.ViewHolder
+            ): Boolean = false
+
+            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
+                val pos = viewHolder.bindingAdapterPosition
+                val item = historyAdapter.getItemAt(pos)
+                if (item == null) {
+                    if (pos != RecyclerView.NO_POSITION) historyAdapter.notifyItemChanged(pos)
+                    return
+                }
+                if (item.isPinned) {
+                    historyAdapter.notifyItemChanged(pos)
+                    confirmAndDeleteHistoryItem(item)
+                } else {
+                    performDeleteHistoryItem(item)
+                }
+            }
+
+            override fun onChildDraw(
+                c: Canvas,
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder,
+                dX: Float,
+                dY: Float,
+                actionState: Int,
+                isCurrentlyActive: Boolean
+            ) {
+                val itemView = viewHolder.itemView
+                if (actionState == ItemTouchHelper.ACTION_STATE_SWIPE && dX < -4f) {
+                    val left = (itemView.right + dX).coerceAtLeast(itemView.left.toFloat())
+                    val rect = RectF(left, itemView.top.toFloat(), itemView.right.toFloat(), itemView.bottom.toFloat())
+                    c.save()
+                    c.clipRect(rect)
+                    c.drawRoundRect(
+                        RectF(itemView.left.toFloat(), itemView.top.toFloat(), itemView.right.toFloat(), itemView.bottom.toFloat()),
+                        cornerRadius,
+                        cornerRadius,
+                        bgPaint
+                    )
+
+                    val centerY = (itemView.top + itemView.bottom) / 2f
+                    val textX = itemView.right - endPadding.toFloat()
+                    val fm = textPaint.fontMetrics
+                    val textBaseline = centerY - (fm.ascent + fm.descent) / 2f
+                    c.drawText("删除", textX, textBaseline, textPaint)
+
+                    val textWidth = textPaint.measureText("删除")
+                    if (deleteIcon != null) {
+                        val iconRight = (textX - textWidth - iconTextGap).toInt()
+                        val iconLeft = iconRight - iconSize
+                        val iconTop = (centerY - iconSize / 2f).toInt()
+                        deleteIcon.setBounds(iconLeft, iconTop, iconRight, iconTop + iconSize)
+                        deleteIcon.draw(c)
+                    }
+                    c.restore()
+                }
+                super.onChildDraw(c, recyclerView, viewHolder, dX, dY, actionState, isCurrentlyActive)
+            }
+        }
+
+        ItemTouchHelper(callback).attachToRecyclerView(binding.rvHistory)
     }
 
     private fun setupButtons() {
@@ -1743,7 +1886,6 @@ class MainActivity : AppCompatActivity() {
         binding.etRelayUrl.setText(config.relayUrl)
         updateRelayUrlPreview(config.relayUrl)
         binding.etRelayToken.setText(config.relayToken)
-        binding.switchRelayBypassSystemProxy.isChecked = config.relayBypassSystemProxy
         binding.etLanHint.setText(config.lanHint)
     }
 
@@ -1778,7 +1920,6 @@ class MainActivity : AppCompatActivity() {
             relayEnabled = relayEnabled,
             relayUrl = relayUrl,
             relayToken = binding.etRelayToken.text.toString().trim(),
-            relayBypassSystemProxy = binding.switchRelayBypassSystemProxy.isChecked,
             lanHint = binding.etLanHint.text.toString().trim(),
             lanUdpPort = ProtocolConstants.DEFAULT_LAN_UDP_PORT,
             autoStartOnBoot = true,

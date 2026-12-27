@@ -13,6 +13,7 @@ import com.clipsync.app.protocol.CheckRoomNameMessage
 import com.clipsync.app.protocol.CheckRoomNameResultMessage
 import com.clipsync.app.protocol.ChunkReassembler
 import com.clipsync.app.protocol.DecodedFileChunkFrame
+import com.clipsync.app.protocol.DeleteItemMessage
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
 import com.clipsync.app.protocol.FileAckMessage
 import com.clipsync.app.protocol.FileCancelMessage
@@ -47,7 +48,6 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
-import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -83,7 +83,7 @@ class ManagedWsClient(
     private val onFileCancelReceived: (FileCancelMessage) -> Unit = {},
     private val getRoomMeta: (() -> Pair<String, Boolean>)? = null,
     private val onRoomMetaSynced: (String, Boolean) -> Unit = { _, _ -> },
-    private val bypassSystemProxy: Boolean = false
+    private val onDeleteItemReceived: (DeleteItemMessage) -> Unit = {}
 ) {
     private val backoffSec = intArrayOf(1, 2, 4, 8, 15, 30)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -109,7 +109,6 @@ class ManagedWsClient(
         .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(if (isLanDirect) 10L else 25L, TimeUnit.SECONDS)
-        .apply { if (!isLanDirect && bypassSystemProxy) proxy(Proxy.NO_PROXY) }
         .build()
 
     @Volatile
@@ -434,6 +433,15 @@ class ManagedWsClient(
                             runCatching {
                                 val ack = ProtocolJson.decode<AckMessage>(text)
                                 onAckReceived(ack)
+                            }
+                        }
+
+                        "delete_item" -> {
+                            runCatching {
+                                val del = ProtocolJson.decode<DeleteItemMessage>(text)
+                                if (del.eventId.isNotBlank()) {
+                                    onDeleteItemReceived(del)
+                                }
                             }
                         }
 

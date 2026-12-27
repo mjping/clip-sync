@@ -211,6 +211,18 @@ public sealed class RelayConnectionHandler
                 await _rooms.HandlePullLatestAsync(room, session, pull.EventId, ct).ConfigureAwait(false);
                 break;
             }
+            case "delete_item":
+            {
+                var del = ControlMessageParser.Deserialize<DeleteItemMessage>(json);
+                if (!string.Equals(del.SenderId, session.DeviceId, StringComparison.Ordinal))
+                {
+                    _logger.LogWarning("Rejected spoofed delete_item senderId {Claimed} from {Actual}", del.SenderId, session.DeviceId);
+                    break;
+                }
+                if (!string.IsNullOrWhiteSpace(del.EventId))
+                    await _rooms.HandleDeleteItemAsync(room, session, del, ct).ConfigureAwait(false);
+                break;
+            }
             case "list_rooms":
             {
                 var rooms = _options.EnableRoomLobby ? _rooms.ListPublicRooms() : [];

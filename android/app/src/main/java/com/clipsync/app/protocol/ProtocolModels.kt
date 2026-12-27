@@ -200,6 +200,17 @@ data class PullLatestMessage(
     val eventId: String
 )
 
+/**
+ * 同步删除指定 eventId 的单条剪贴板历史记录（同房间在线设备同步移除并清理中转最新缓存）。
+ */
+@Serializable
+data class DeleteItemMessage(
+    val t: String = "delete_item",
+    val eventId: String,
+    val senderId: String,
+    val ts: Long
+)
+
 @Serializable
 data class PairRequestMessage(
     val t: String = "pair_req",

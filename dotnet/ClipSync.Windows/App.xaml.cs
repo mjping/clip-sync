@@ -121,6 +121,7 @@ public partial class App : System.Windows.Application
         _mainWindow.AutoStartChanged += OnAutoStartChanged;
         _mainWindow.QuickPopupConfigChanged += OnQuickPopupConfigChanged;
         _mainWindow.HistoryRecopyRequested += OnHistoryRecopyRequested;
+        _mainWindow.HistoryDeleteRequested += item => _ = DeleteHistoryItemAsync(item);
         _mainWindow.FilesSendRequested += (paths, target) => _ = SendFilesAsync(paths, target);
         _mainWindow.FileTargetSelected += deviceId =>
         {
@@ -137,6 +138,7 @@ public partial class App : System.Windows.Application
         _quickPopup = new QuickClipboardWindow(_historyDb, _settings.QuickPopupLeft, _settings.QuickPopupTop);
         _quickPopup.PasteRequested += (item, targetHwnd) => _ = PasteFromQuickPopupAsync(item, targetHwnd);
         _quickPopup.TogglePinRequested += item => _mainWindow.TogglePinItem(item);
+        _quickPopup.DeleteRequested += item => _ = DeleteHistoryItemAsync(item);
         _quickPopup.PositionChanged += (left, top) =>
         {
             _settings.QuickPopupLeft = left;
@@ -219,6 +221,13 @@ public partial class App : System.Windows.Application
         engine.HistoryAdded += (item, replacedIds) => _mainWindow?.AddHistoryItem(item, replacedIds);
         engine.HistoryStatusUpdated += (id, transport, status, isError, isPending) =>
             _mainWindow?.ApplyHistoryStatusUpdate(id, transport, status, isError, isPending);
+        engine.HistoryDeleted += (eventId, isRemote) =>
+        {
+            _mainWindow?.RemoveHistoryItemFromUi(eventId);
+            _quickPopup?.RemoveItemByEventId(eventId);
+            if (isRemote)
+                _mainWindow?.ShowNotice("已同步移除 1 条被其他设备删除的记录");
+        };
         engine.FileTransferAdded += item => _mainWindow?.AddFileTransferItem(item);
         engine.RemoteFileReceived += item =>
             _mainWindow?.ShowNotice($"已通过{item.TransportLabel}接收文件 {item.FileName} ({item.SizeLabel})");
@@ -463,7 +472,7 @@ public partial class App : System.Windows.Application
 
         await RunExclusiveRoomSwitchAsync("正在应用设置并重新连接...", async () =>
         {
-            AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, relayBypassProxy={updated.RelayBypassSystemProxy}, takeOverWinV={updated.TakeOverSystemWinV}, altShortcut={updated.AlternatePopupShortcut}");
+            AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, takeOverWinV={updated.TakeOverSystemWinV}, altShortcut={updated.AlternatePopupShortcut}");
             _settings = updated;
             AutoStartHelper.SetEnabled(_settings.AutoStart);
             AppSettingsStore.Save(_settings);
@@ -687,6 +696,29 @@ public partial class App : System.Windows.Application
                 _mainWindow?.PromoteHistoryItemToTop(item.EventId, now.LocalDateTime);
         }
         _mainWindow?.ShowNotice("已复制到本机剪贴板");
+    }
+
+    private async Task DeleteHistoryItemAsync(SyncHistoryItem item)
+    {
+        if (string.IsNullOrWhiteSpace(item.EventId)) return;
+
+        bool broadcasted = false;
+        if (_syncEngine is not null)
+        {
+            (_, broadcasted) = await _syncEngine.DeleteHistoryItemAndBroadcastAsync(item.EventId).ConfigureAwait(true);
+        }
+        else
+        {
+            var res = await Task.Run(() => _historyDb.DeleteByEventId(item.EventId)).ConfigureAwait(true);
+            if (res.Deleted && !res.ImageStillReferenced && !string.IsNullOrWhiteSpace(res.ImageFilePath))
+            {
+                try { if (System.IO.File.Exists(res.ImageFilePath)) System.IO.File.Delete(res.ImageFilePath); } catch { }
+            }
+        }
+
+        _mainWindow?.RemoveHistoryItemFromUi(item.EventId);
+        _quickPopup?.RemoveItemByEventId(item.EventId);
+        _mainWindow?.ShowNotice(broadcasted ? "已删除记录并同步至当前房间在线设备" : "已删除记录");
     }
 
     private void ShowMainWindow()
