@@ -1107,7 +1107,9 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             app.syncEngine.isScanningLan.collect { scanning ->
-                binding.btnScanLanDevices.isEnabled = !scanning && !app.syncEngine.isSwitchingRoom
+                val enabled = !scanning && !app.syncEngine.isSwitchingRoom
+                binding.btnScanLanDevices.isEnabled = enabled
+                binding.btnScanLanDevices.alpha = if (enabled) 1f else 0.45f
                 binding.btnScanLanDevices.text = if (scanning) "刷新中..." else "刷新"
             }
         }
@@ -1838,15 +1840,24 @@ class MainActivity : AppCompatActivity() {
         binding.btnCopySyncKey.isEnabled = !switching
         binding.btnCopySyncKey.alpha = interactiveAlpha
         binding.switchRoomClipboardSync.isEnabled = !switching
+        binding.switchRoomClipboardSync.alpha = interactiveAlpha
         binding.switchSyncEnabled.isEnabled = !switching
+        binding.switchSyncEnabled.alpha = interactiveAlpha
         binding.btnResumeClipboardSync.isEnabled = !switching
+        binding.btnResumeClipboardSync.alpha = interactiveAlpha
         binding.btnScanQr.isEnabled = !switching
         binding.btnScanQr.alpha = interactiveAlpha
-        binding.btnScanLanDevices.isEnabled = !switching && !app.syncEngine.isScanningLan.value
+        val scanEnabled = !switching && !app.syncEngine.isScanningLan.value
+        binding.btnScanLanDevices.isEnabled = scanEnabled
+        binding.btnScanLanDevices.alpha = if (scanEnabled) 1f else 0.45f
         binding.btnReconnect.isEnabled = !switching
+        binding.btnReconnect.alpha = interactiveAlpha
         binding.btnPushNow.isEnabled = !switching
+        binding.btnPushNow.alpha = interactiveAlpha
         binding.btnPickFiles.isEnabled = !switching
+        binding.btnPickFiles.alpha = interactiveAlpha
         binding.btnSaveSettings.isEnabled = !switching
+        binding.btnSaveSettings.alpha = interactiveAlpha
         lobbyRoomAdapter.actionsEnabled = !switching
 
         for (i in 0 until binding.layoutSavedRoomsChips.childCount) {

@@ -124,7 +124,9 @@
                             <Setter TargetName="Bg" Property="Effect" Value="{x:Null}"/>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
-                            <Setter TargetName="Bg" Property="Opacity" Value="0.5"/>
+                            <Setter TargetName="Bg" Property="Opacity" Value="0.45"/>
+                            <Setter TargetName="Bg" Property="Effect" Value="{x:Null}"/>
+                            <Setter Property="Cursor" Value="Arrow"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -163,6 +165,11 @@
                             <Setter TargetName="Bg" Property="Background" Value="#E8EEF7"/>
                             <Setter TargetName="Bg" Property="BorderBrush" Value="#B5C4DA"/>
                         </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Bg" Property="Opacity" Value="0.45"/>
+                            <Setter TargetName="Bg" Property="Background" Value="#F8FAFC"/>
+                            <Setter Property="Cursor" Value="Arrow"/>
+                        </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
@@ -196,6 +203,10 @@
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="Bg" Property="Background" Value="#D7E2F2"/>
                         </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Bg" Property="Opacity" Value="0.45"/>
+                            <Setter Property="Cursor" Value="Arrow"/>
+                        </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
@@ -227,6 +238,10 @@
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="Bg" Property="Background" Value="#FECACA"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Bg" Property="Opacity" Value="0.45"/>
+                            <Setter Property="Cursor" Value="Arrow"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -476,6 +491,9 @@
                             <Setter TargetName="BoxBorder" Property="BorderBrush" Value="#00B386"/>
                             <Setter TargetName="BoxBorder" Property="BorderThickness" Value="1.5"/>
                         </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="BoxBorder" Property="Opacity" Value="0.55"/>
+                        </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
@@ -491,7 +509,7 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
-                    <DockPanel LastChildFill="True" Background="Transparent">
+                    <DockPanel x:Name="RootPanel" LastChildFill="True" Background="Transparent">
                         <Border x:Name="SwitchTrack"
                                 DockPanel.Dock="Right"
                                 Width="42"
@@ -557,6 +575,10 @@
                             </MultiTrigger.Conditions>
                             <Setter TargetName="SwitchTrack" Property="Background" Value="#B6C3D4"/>
                         </MultiTrigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="RootPanel" Property="Opacity" Value="0.45"/>
+                            <Setter Property="Cursor" Value="Arrow"/>
+                        </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
