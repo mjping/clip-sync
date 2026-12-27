@@ -596,6 +596,47 @@ public static class SyncCrypto
         return combined;
     }
 
+    public const string UpdateAuthHeader = "X-ClipSync-Update-Auth";
+    public const string UpdateTsHeader = "X-ClipSync-Update-Ts";
+    public const long UpdateAuthMaxSkewSeconds = 300;
+
+    /// <summary>
+    /// 计算中转站 /updates/{fileName} 代理接口的 HMAC-SHA256 鉴权签名，避免明文传递门禁口令。
+    /// </summary>
+    public static string ComputeUpdateProxySignature(string relayAccessToken, long unixSeconds, string fileName)
+    {
+        var key = Encoding.UTF8.GetBytes(relayAccessToken.Trim());
+        var msg = $"v1|updates|{unixSeconds}|{fileName}";
+        return ComputeHmacHex(key, msg);
+    }
+
+    /// <summary>
+    /// 常量时间校验中转站 /updates/{fileName} 代理请求的时间戳与 HMAC 签名。
+    /// </summary>
+    public static bool VerifyUpdateProxySignature(
+        string relayAccessToken,
+        long unixSeconds,
+        string fileName,
+        string? providedHex,
+        long? nowUnixSeconds = null)
+    {
+        if (string.IsNullOrWhiteSpace(relayAccessToken) || string.IsNullOrWhiteSpace(providedHex) || string.IsNullOrWhiteSpace(fileName))
+            return false;
+
+        var now = nowUnixSeconds ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (Math.Abs(now - unixSeconds) > UpdateAuthMaxSkewSeconds)
+            return false;
+
+        var expected = ComputeUpdateProxySignature(relayAccessToken, unixSeconds, fileName);
+        var actual = providedHex.Trim().ToLowerInvariant();
+        if (expected.Length != actual.Length)
+            return false;
+
+        return CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(expected),
+            Encoding.UTF8.GetBytes(actual));
+    }
+
     private static string ComputeHmacHex(byte[] key, string message)
     {
         var hash = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(message));

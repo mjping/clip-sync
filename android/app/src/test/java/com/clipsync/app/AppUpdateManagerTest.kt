@@ -76,4 +76,21 @@ class AppUpdateManagerTest {
             AppUpdateManager.formatFriendlyException(java.io.IOException("connection refused"))
         )
     }
+
+    @Test
+    fun updateProxySignature_isDeterministicAndMatchesProtocolFormat() {
+        val sig1 = com.clipsync.app.crypto.SyncCrypto.computeUpdateProxySignature(
+            "relay-secret-token",
+            1_700_000_000L,
+            "latest.json"
+        )
+        val sig2 = com.clipsync.app.crypto.SyncCrypto.computeUpdateProxySignature(
+            "  relay-secret-token  ",
+            1_700_000_000L,
+            "latest.json"
+        )
+        assertEquals(sig1, sig2)
+        assertEquals(64, sig1.length)
+        assertTrue(sig1.all { it in '0'..'9' || it in 'a'..'f' })
+    }
 }

@@ -2052,7 +2052,7 @@
                                 android:backgroundTint="@color/slate_soft"
                                 android:paddingHorizontal="9dp"
                                 android:paddingVertical="3dp"
-                                android:text="v2.1.0"
+                                android:text="v2.1.1"
                                 android:textColor="@color/slate_text"
                                 android:textSize="11sp"
                                 android:textStyle="bold" />
@@ -2067,6 +2067,24 @@
                             android:text="支持应用内检查与安全校验升级（优先经中转站加速）"
                             android:textColor="@color/text_muted"
                             android:textSize="12sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:background="@drawable/bg_soft_container"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="14dp"
+                            android:paddingVertical="4dp">
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switchAutoCheckUpdates"
+                                style="@style/Widget.ClipSync.Switch"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:checked="true"
+                                android:text="每次启动自动检查更新" />
+                        </LinearLayout>
 
                         <com.google.android.material.progressindicator.LinearProgressIndicator
                             android:id="@+id/progressAppUpdate"

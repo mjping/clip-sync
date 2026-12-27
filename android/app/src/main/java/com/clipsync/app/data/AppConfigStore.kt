@@ -46,7 +46,8 @@ data class AppConfig(
     val autoStartOnBoot: Boolean,
     val syncEnabled: Boolean,
     val historyRetentionHours: Int = DEFAULT_HISTORY_RETENTION_HOURS,
-    val excludeFromRecents: Boolean = false
+    val excludeFromRecents: Boolean = false,
+    val autoCheckUpdatesOnStartup: Boolean = true
 ) {
     val effectiveRelayUrl: String get() = if (relayEnabled) RelayUrlNormalizer.normalizeOrEmpty(relayUrl) else ""
     val effectiveRelayToken: String get() = if (relayEnabled) relayToken.trim() else ""
@@ -209,6 +210,7 @@ class AppConfigStore(context: Context) {
             prefs.getInt("history_retention_hours", AppConfig.DEFAULT_HISTORY_RETENTION_HOURS)
         )
         val excludeFromRecents = prefs.getBoolean("exclude_from_recents", false)
+        val autoCheckUpdatesOnStartup = prefs.getBoolean("auto_check_updates_on_startup", true)
 
         val base = AppConfig(
             deviceId = deviceId,
@@ -225,7 +227,8 @@ class AppConfigStore(context: Context) {
             autoStartOnBoot = autoStart,
             syncEnabled = syncEnabled,
             historyRetentionHours = retentionHours,
-            excludeFromRecents = excludeFromRecents
+            excludeFromRecents = excludeFromRecents,
+            autoCheckUpdatesOnStartup = autoCheckUpdatesOnStartup
         )
         val migrated = if (base.syncKey.isNotBlank() &&
             base.savedRooms.none { it.syncKey.trim() == base.syncKey.trim() }
@@ -261,6 +264,7 @@ class AppConfigStore(context: Context) {
             .putBoolean("sync_enabled", normalized.syncEnabled)
             .putInt("history_retention_hours", normalized.historyRetentionHours)
             .putBoolean("exclude_from_recents", normalized.excludeFromRecents)
+            .putBoolean("auto_check_updates_on_startup", normalized.autoCheckUpdatesOnStartup)
             .apply()
         _config.value = normalized
     }

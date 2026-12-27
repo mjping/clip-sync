@@ -51,6 +51,7 @@ public sealed class AppSettings
     public int LanUdpPort { get; set; } = ProtocolConstants.DefaultLanUdpPort;
     public string FileDownloadDir { get; set; } = string.Empty;
     public bool AutoStart { get; set; }
+    public bool AutoCheckUpdatesOnStartup { get; set; } = true;
     public bool SyncEnabled { get; set; } = true;
     public int HistoryRetentionHours { get; set; } = DefaultHistoryRetentionHours;
     public bool TakeOverSystemWinV { get; set; }

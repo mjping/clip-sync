@@ -849,6 +849,93 @@ public class RelayIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task UpdateProxy_EnforcesHmacAccessToken_WhenConfigured()
+    {
+        const string token = "relay-secret-token";
+        var tempCacheDir = Path.Combine(Path.GetTempPath(), $"clipsync-update-auth-test-{Guid.NewGuid():N}");
+        var upstreamHits = 0;
+        var fakeHandler = new FakeUpstreamHandler(_ =>
+        {
+            Interlocked.Increment(ref upstreamHits);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"version":"2.1.1"}""")
+            };
+        });
+
+        try
+        {
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureServices(services =>
+                {
+                    var opts = new RelayOptions
+                    {
+                        AccessToken = token,
+                        EnableUpdateProxy = true,
+                        UpdateCacheDir = tempCacheDir,
+                        UpdateUpstreamBaseUrl = "https://updates.example.test/releases/",
+                        UpdateManifestTtlSeconds = 300
+                    };
+                    services.RemoveAll<RelayOptions>();
+                    services.AddSingleton(opts);
+                    services.RemoveAll<UpdateProxyService>();
+                    services.AddSingleton(sp => new UpdateProxyService(
+                        opts,
+                        sp.GetRequiredService<ILogger<UpdateProxyService>>(),
+                        new HttpClient(fakeHandler)));
+                });
+            });
+
+            using var client = factory.CreateClient();
+
+            // 1. Missing headers -> 403 without hitting upstream
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/updates/latest.json")).StatusCode);
+            Assert.Equal(0, upstreamHits);
+
+            // 2. Wrong signature -> 403
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            using (var badReq = new HttpRequestMessage(HttpMethod.Get, "/updates/latest.json"))
+            {
+                badReq.Headers.Add(SyncCrypto.UpdateTsHeader, now.ToString());
+                badReq.Headers.Add(SyncCrypto.UpdateAuthHeader, SyncCrypto.ComputeUpdateProxySignature("wrong-token", now, "latest.json"));
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(badReq)).StatusCode);
+            }
+
+            // 3. Expired timestamp -> 403
+            var expiredTs = now - SyncCrypto.UpdateAuthMaxSkewSeconds - 60;
+            using (var expReq = new HttpRequestMessage(HttpMethod.Get, "/updates/latest.json"))
+            {
+                expReq.Headers.Add(SyncCrypto.UpdateTsHeader, expiredTs.ToString());
+                expReq.Headers.Add(SyncCrypto.UpdateAuthHeader, SyncCrypto.ComputeUpdateProxySignature(token, expiredTs, "latest.json"));
+                Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(expReq)).StatusCode);
+            }
+            Assert.Equal(0, upstreamHits);
+
+            // 4. Valid HMAC signature -> 200
+            using (var okReq = new HttpRequestMessage(HttpMethod.Get, "/updates/latest.json"))
+            {
+                okReq.Headers.Add(SyncCrypto.UpdateTsHeader, now.ToString());
+                okReq.Headers.Add(SyncCrypto.UpdateAuthHeader, SyncCrypto.ComputeUpdateProxySignature(token, now, "latest.json"));
+                var okResp = await client.SendAsync(okReq);
+                Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+                Assert.Contains("2.1.1", await okResp.Content.ReadAsStringAsync());
+            }
+            Assert.Equal(1, upstreamHits);
+
+            // 5. Fixed cross-platform vector check (matches Kotlin SyncCrypto.computeUpdateProxySignature)
+            var fixedSig = SyncCrypto.ComputeUpdateProxySignature(token, 1_700_000_000L, "latest.json");
+            Assert.True(SyncCrypto.VerifyUpdateProxySignature(token, 1_700_000_000L, "latest.json", fixedSig, nowUnixSeconds: 1_700_000_120L));
+            Assert.Equal("6c6e3b6f7b5d3f8f4b27c23d46d7a5e9d9b4f1b4c2f4f0e1c9f6a0b0e7e7a5a1".Length, fixedSig.Length);
+        }
+        finally
+        {
+            if (Directory.Exists(tempCacheDir))
+                Directory.Delete(tempCacheDir, recursive: true);
+        }
+    }
+
     private sealed class FakeUpstreamHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

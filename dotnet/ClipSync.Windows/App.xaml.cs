@@ -24,6 +24,8 @@ public partial class App : System.Windows.Application
     private CancellationTokenSource? _outboundPairCts;
     private readonly AppUpdateService _updateService = new();
     private AppUpdateCheckResult? _pendingUpdate;
+    private UpdateAvailableWindow? _updateDialog;
+    private string? _startupPromptedVersion;
     private bool _updateDownloaded;
     private bool _updateBusy;
     private bool _isSwitchingRoom;
@@ -139,6 +141,7 @@ public partial class App : System.Windows.Application
         _mainWindow.DisconnectLanDeviceRequested += deviceId => _ = DisconnectLanDeviceAsync(deviceId);
         _mainWindow.CancelOutboundPairRequested += () => _outboundPairCts?.Cancel();
         _mainWindow.UpdateActionClicked += () => _ = HandleUpdateActionAsync();
+        _mainWindow.AutoCheckUpdatesChanged += OnAutoCheckUpdatesChanged;
         RefreshIdleUpdateUi();
 
         _quickPopup = new QuickClipboardWindow(_historyDb, _settings.QuickPopupLeft, _settings.QuickPopupTop);
@@ -737,6 +740,14 @@ public partial class App : System.Windows.Application
         _mainWindow.Activate();
     }
 
+    private void OnAutoCheckUpdatesChanged(bool enabled)
+    {
+        if (_settings.AutoCheckUpdatesOnStartup == enabled) return;
+        _settings.AutoCheckUpdatesOnStartup = enabled;
+        AppSettingsStore.Save(_settings);
+        _mainWindow?.ShowNotice(enabled ? "已开启启动自动检查更新" : "已关闭启动自动检查更新");
+    }
+
     private void RefreshIdleUpdateUi()
     {
         var installed = _updateService.IsInstalledMode;
@@ -754,8 +765,13 @@ public partial class App : System.Windows.Application
     {
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-            var res = await _updateService.CheckForUpdatesAsync(_settings.EffectiveRelayUrl).ConfigureAwait(false);
+            if (!_settings.AutoCheckUpdatesOnStartup) return;
+            await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+            if (!_settings.AutoCheckUpdatesOnStartup) return;
+
+            var res = await _updateService.CheckForUpdatesAsync(
+                _settings.EffectiveRelayUrl,
+                _settings.EffectiveRelayToken).ConfigureAwait(false);
             if (!res.Success || !res.HasUpdate) return;
 
             await Dispatcher.InvokeAsync(() =>
@@ -773,12 +789,157 @@ public partial class App : System.Windows.Application
                     res.IsInstalledMode ? "下载更新" : "下载安装版",
                     buttonEnabled: true,
                     usePrimaryAccent: true);
-                _mainWindow?.ShowNotice($"发现新版本 v{res.TargetVersion}，可在「系统设置 → 软件更新」中升级");
+                _mainWindow?.ShowNotice($"发现新版本 v{res.TargetVersion}，可在弹窗或「系统设置 → 软件更新」中升级");
+
+                if (!string.IsNullOrWhiteSpace(res.TargetVersion) &&
+                    !string.Equals(_startupPromptedVersion, res.TargetVersion, StringComparison.OrdinalIgnoreCase))
+                {
+                    _startupPromptedVersion = res.TargetVersion;
+                    ShowUpdateAvailableDialog(res);
+                }
             });
         }
         catch
         {
             // Silent check ignores transient offline errors.
+        }
+    }
+
+    private void ShowUpdateAvailableDialog(AppUpdateCheckResult check)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (_updateDialog is not null)
+            {
+                _updateDialog.ApplyCheckResult(check, _updateDownloaded);
+                if (!_updateDialog.IsVisible) _updateDialog.Show();
+                if (_updateDialog.WindowState == WindowState.Minimized)
+                    _updateDialog.WindowState = WindowState.Normal;
+                _updateDialog.Activate();
+                return;
+            }
+
+            var dlg = new UpdateAvailableWindow(check, _updateDownloaded);
+            if (_mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized })
+            {
+                dlg.Owner = _mainWindow;
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            }
+            else
+            {
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                dlg.Topmost = true;
+            }
+
+            dlg.PrimaryActionRequested += () => _ = HandleUpdateDialogPrimaryActionAsync();
+            dlg.Closed += (_, _) =>
+            {
+                if (ReferenceEquals(_updateDialog, dlg))
+                    _updateDialog = null;
+            };
+            _updateDialog = dlg;
+            dlg.Show();
+            dlg.Activate();
+        });
+    }
+
+    private async Task HandleUpdateDialogPrimaryActionAsync()
+    {
+        if (_updateBusy) return;
+        if (_pendingUpdate is null || !_pendingUpdate.HasUpdate) return;
+
+        if (_updateDownloaded && _pendingUpdate.IsInstalledMode)
+        {
+            await ApplyDownloadedUpdateAndRestartAsync(_pendingUpdate).ConfigureAwait(true);
+            return;
+        }
+
+        if (!_pendingUpdate.IsInstalledMode)
+        {
+            OpenPortableUpdateDownload(_pendingUpdate);
+            _updateDialog?.Close();
+            return;
+        }
+
+        await DownloadPendingUpdateAsync(_pendingUpdate).ConfigureAwait(true);
+    }
+
+    private void OpenPortableUpdateDownload(AppUpdateCheckResult pending)
+    {
+        var url = string.IsNullOrWhiteSpace(pending.DownloadUrl)
+            ? AppUpdateService.ReleasesPageUrl
+            : pending.DownloadUrl;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+            _mainWindow?.ShowNotice($"已在浏览器打开 v{pending.TargetVersion} 下载链接");
+        }
+        catch (Exception ex)
+        {
+            _mainWindow?.ShowNotice($"无法打开下载链接：{ex.Message}");
+        }
+    }
+
+    private async Task DownloadPendingUpdateAsync(AppUpdateCheckResult readyToDownload)
+    {
+        if (_updateBusy) return;
+        _updateBusy = true;
+        try
+        {
+            var deltaHint = readyToDownload.IsDeltaAvailable ? "差量" : "完整";
+            var initStatus = $"正在通过{readyToDownload.SourceLabel}下载 v{readyToDownload.TargetVersion}（{deltaHint}包）...";
+            _mainWindow?.UpdateAppUpdateUi(
+                readyToDownload.CurrentVersion,
+                true,
+                initStatus,
+                "下载中...",
+                buttonEnabled: false,
+                progressPercent: 0);
+            _updateDialog?.SetDownloading(initStatus, 0);
+
+            await _updateService.DownloadVelopackUpdateAsync(
+                readyToDownload,
+                p =>
+                {
+                    var progressText = $"正在下载 v{readyToDownload.TargetVersion}（{deltaHint}包）...";
+                    _mainWindow?.UpdateAppUpdateUi(
+                        readyToDownload.CurrentVersion,
+                        true,
+                        $"正在下载 v{readyToDownload.TargetVersion}（{p}%）...",
+                        "下载中...",
+                        buttonEnabled: false,
+                        progressPercent: p);
+                    _updateDialog?.SetDownloading(progressText, p);
+                }).ConfigureAwait(true);
+
+            _updateDownloaded = true;
+            _mainWindow?.UpdateAppUpdateUi(
+                readyToDownload.CurrentVersion,
+                true,
+                $"v{readyToDownload.TargetVersion} 已下载并校验完成，点击右侧立即重启生效",
+                "重启并更新",
+                buttonEnabled: true,
+                usePrimaryAccent: true);
+            _updateDialog?.SetReadyToRestart(readyToDownload.TargetVersion ?? string.Empty);
+            _mainWindow?.ShowNotice($"新版本 v{readyToDownload.TargetVersion} 已就绪，点击「重启并更新」即可升级");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Update", $"Velopack download failed: {ex.Message}");
+            var friendly = AppUpdateService.FormatFriendlyError(ex);
+            _mainWindow?.UpdateAppUpdateUi(
+                readyToDownload.CurrentVersion,
+                true,
+                $"下载失败：{friendly}",
+                "重试下载",
+                buttonEnabled: true,
+                usePrimaryAccent: true);
+            _updateDialog?.SetError($"下载失败：{friendly}", isInstalledMode: true);
+            _mainWindow?.ShowNotice($"更新下载失败：{friendly}");
+        }
+        finally
+        {
+            _updateBusy = false;
         }
     }
 
@@ -796,73 +957,14 @@ public partial class App : System.Windows.Application
         // 2. Portable mode with known new version -> open Setup installer download URL
         if (_pendingUpdate is { HasUpdate: true, IsInstalledMode: false })
         {
-            var url = string.IsNullOrWhiteSpace(_pendingUpdate.DownloadUrl)
-                ? AppUpdateService.ReleasesPageUrl
-                : _pendingUpdate.DownloadUrl;
-            try
-            {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
-                _mainWindow?.ShowNotice($"已在浏览器打开 v{_pendingUpdate.TargetVersion} 下载链接");
-            }
-            catch (Exception ex)
-            {
-                _mainWindow?.ShowNotice($"无法打开下载链接：{ex.Message}");
-            }
+            OpenPortableUpdateDownload(_pendingUpdate);
             return;
         }
 
         // 3. Installed mode with known new version -> download via Velopack
         if (_pendingUpdate is { HasUpdate: true, IsInstalledMode: true } readyToDownload)
         {
-            _updateBusy = true;
-            try
-            {
-                var deltaHint = readyToDownload.IsDeltaAvailable ? "差量" : "完整";
-                _mainWindow?.UpdateAppUpdateUi(
-                    readyToDownload.CurrentVersion,
-                    true,
-                    $"正在通过{readyToDownload.SourceLabel}下载 v{readyToDownload.TargetVersion}（{deltaHint}包）...",
-                    "下载中...",
-                    buttonEnabled: false,
-                    progressPercent: 0);
-
-                await _updateService.DownloadVelopackUpdateAsync(
-                    readyToDownload,
-                    p => _mainWindow?.UpdateAppUpdateUi(
-                        readyToDownload.CurrentVersion,
-                        true,
-                        $"正在下载 v{readyToDownload.TargetVersion}（{p}%）...",
-                        "下载中...",
-                        buttonEnabled: false,
-                        progressPercent: p)).ConfigureAwait(true);
-
-                _updateDownloaded = true;
-                _mainWindow?.UpdateAppUpdateUi(
-                    readyToDownload.CurrentVersion,
-                    true,
-                    $"v{readyToDownload.TargetVersion} 已下载并校验完成，点击右侧立即重启生效",
-                    "重启并更新",
-                    buttonEnabled: true,
-                    usePrimaryAccent: true);
-                _mainWindow?.ShowNotice($"新版本 v{readyToDownload.TargetVersion} 已就绪，点击「重启并更新」即可升级");
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Warn("Update", $"Velopack download failed: {ex.Message}");
-                var friendly = AppUpdateService.FormatFriendlyError(ex);
-                _mainWindow?.UpdateAppUpdateUi(
-                    readyToDownload.CurrentVersion,
-                    true,
-                    $"下载失败：{friendly}",
-                    "重试下载",
-                    buttonEnabled: true,
-                    usePrimaryAccent: true);
-                _mainWindow?.ShowNotice($"更新下载失败：{friendly}");
-            }
-            finally
-            {
-                _updateBusy = false;
-            }
+            await DownloadPendingUpdateAsync(readyToDownload).ConfigureAwait(true);
             return;
         }
 
@@ -878,7 +980,9 @@ public partial class App : System.Windows.Application
 
         try
         {
-            var res = await _updateService.CheckForUpdatesAsync(_settings.EffectiveRelayUrl).ConfigureAwait(true);
+            var res = await _updateService.CheckForUpdatesAsync(
+                _settings.EffectiveRelayUrl,
+                _settings.EffectiveRelayToken).ConfigureAwait(true);
             if (!res.Success)
             {
                 _pendingUpdate = null;
@@ -918,6 +1022,7 @@ public partial class App : System.Windows.Application
                 buttonEnabled: true,
                 usePrimaryAccent: true);
             _mainWindow?.ShowNotice($"发现新版本 v{res.TargetVersion}");
+            ShowUpdateAvailableDialog(res);
         }
         finally
         {
@@ -934,11 +1039,13 @@ public partial class App : System.Windows.Application
             $"正在重启并应用 v{update.TargetVersion}...",
             "更新中...",
             buttonEnabled: false);
+        _updateDialog?.SetApplyingRestart();
 
         try
         {
             _shortcutHost?.Dispose();
             _quickPopup?.ForceCloseForShutdown();
+            _updateDialog?.Close();
             _clipboardMonitor?.Dispose();
             if (_syncEngine is not null)
                 await _syncEngine.DisposeAsync().ConfigureAwait(true);
@@ -963,6 +1070,7 @@ public partial class App : System.Windows.Application
     {
         _shortcutHost?.Dispose();
         _quickPopup?.ForceCloseForShutdown();
+        _updateDialog?.Close();
         _clipboardMonitor?.Dispose();
         if (_syncEngine is not null)
             await _syncEngine.DisposeAsync().ConfigureAwait(true);

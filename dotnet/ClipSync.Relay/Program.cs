@@ -1,4 +1,5 @@
 using System.Reflection;
+using ClipSync.Protocol.Crypto;
 using ClipSync.Relay;
 using ClipSync.Relay.Hub;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -85,8 +86,19 @@ app.MapGet("/healthz", (GroupRoomManager rooms, RelayOptions opts) =>
     });
 });
 
-app.MapMethods("/updates/{fileName}", ["GET", "HEAD"], async (string fileName, UpdateProxyService proxy, CancellationToken ct) =>
+app.MapMethods("/updates/{fileName}", ["GET", "HEAD"], async (HttpContext http, string fileName, RelayOptions opts, UpdateProxyService proxy, CancellationToken ct) =>
 {
+    if (!string.IsNullOrWhiteSpace(opts.AccessToken))
+    {
+        var tsRaw = http.Request.Headers[SyncCrypto.UpdateTsHeader].ToString();
+        var authRaw = http.Request.Headers[SyncCrypto.UpdateAuthHeader].ToString();
+        if (!long.TryParse(tsRaw, out var ts) ||
+            !SyncCrypto.VerifyUpdateProxySignature(opts.AccessToken, ts, fileName, authRaw))
+        {
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+    }
+
     var (filePath, statusCode) = await proxy.GetOrFetchAsync(fileName, ct).ConfigureAwait(false);
     if (filePath is null)
         return Results.StatusCode(statusCode);

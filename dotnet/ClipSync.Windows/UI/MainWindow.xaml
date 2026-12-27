@@ -2020,7 +2020,7 @@
                                                         Margin="8,0,0,0"
                                                         VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionText"
-                                                               Text="v2.1.0"
+                                                               Text="v2.1.1"
                                                                FontSize="11"
                                                                FontWeight="SemiBold"
                                                                Foreground="#475569"/>
@@ -2065,6 +2065,24 @@
                                                  Foreground="#10B981"
                                                  Background="#E2E8F0"
                                                  BorderThickness="0"/>
+
+                                    <Border Background="#F8FAFC"
+                                            BorderBrush="#E8EDF5"
+                                            BorderThickness="1"
+                                            CornerRadius="10"
+                                            Padding="12,10"
+                                            Margin="0,12,0,0">
+                                        <CheckBox x:Name="AutoCheckUpdatesCheck"
+                                                  Style="{StaticResource ToggleSwitch}"
+                                                  IsChecked="True"
+                                                  Checked="OnAutoCheckUpdatesChanged"
+                                                  Unchecked="OnAutoCheckUpdatesChanged">
+                                            <StackPanel>
+                                                <TextBlock Text="每次启动自动检查更新" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
+                                                <TextBlock Text="启动后自动检测新版本并弹窗提醒" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                        </CheckBox>
+                                    </Border>
                                 </StackPanel>
                             </Border>
 

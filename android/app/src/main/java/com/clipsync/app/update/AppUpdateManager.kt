@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.clipsync.app.BuildConfig
+import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -139,8 +140,12 @@ class AppUpdateManager(
      * 检查远端是否有可用的新版本。
      *
      * @param effectiveRelayUrl 当前生效的规范化中转 WebSocket 地址（为空时直接访问 GitHub）
+     * @param effectiveRelayToken 当前中转站门禁口令（非空时自动附带 HMAC-SHA256 签名请求头）
      */
-    suspend fun checkForUpdate(effectiveRelayUrl: String?): UpdateCheckResult = withContext(Dispatchers.IO) {
+    suspend fun checkForUpdate(
+        effectiveRelayUrl: String?,
+        effectiveRelayToken: String? = null
+    ): UpdateCheckResult = withContext(Dispatchers.IO) {
         val candidates = buildCandidateSources(effectiveRelayUrl, githubDownloadBase)
         var lastError: String? = null
 
@@ -150,6 +155,7 @@ class AppUpdateManager(
                 .url(manifestUrl)
                 .header("Cache-Control", "no-cache")
                 .header("User-Agent", "ClipSync-Android/$currentVersion")
+                .applyRelayUpdateAuth(candidate.viaRelay, effectiveRelayToken, "latest.json")
                 .get()
                 .build()
             try {
@@ -215,6 +221,7 @@ class AppUpdateManager(
         context: Context,
         check: UpdateCheckResult,
         effectiveRelayUrl: String?,
+        effectiveRelayToken: String? = null,
         onProgress: (percent: Int, downloadedBytes: Long, totalBytes: Long) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val fileName = sanitizeApkFileName(check.apkFileName)
@@ -233,6 +240,7 @@ class AppUpdateManager(
             val req = Request.Builder()
                 .url(downloadUrl)
                 .header("User-Agent", "ClipSync-Android/$currentVersion")
+                .applyRelayUpdateAuth(candidate.viaRelay, effectiveRelayToken, fileName)
                 .get()
                 .build()
             try {
@@ -327,6 +335,19 @@ class AppUpdateManager(
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+    }
+
+    private fun Request.Builder.applyRelayUpdateAuth(
+        viaRelay: Boolean,
+        relayToken: String?,
+        fileName: String
+    ): Request.Builder {
+        val trimmed = relayToken?.trim().orEmpty()
+        if (!viaRelay || trimmed.isBlank()) return this
+        val ts = System.currentTimeMillis() / 1000L
+        val sig = SyncCrypto.computeUpdateProxySignature(trimmed, ts, fileName)
+        return header(SyncCrypto.UPDATE_TS_HEADER, ts.toString())
+            .header(SyncCrypto.UPDATE_AUTH_HEADER, sig)
     }
 
     private fun cleanupOldUpdates(updatesDir: File) {

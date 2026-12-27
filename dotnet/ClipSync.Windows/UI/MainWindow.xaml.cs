@@ -85,6 +85,7 @@ public partial class MainWindow : Window
     public event Action<string>? DisconnectLanDeviceRequested;
     public event Action? CancelOutboundPairRequested;
     public event Action? UpdateActionClicked;
+    public event Action<bool>? AutoCheckUpdatesChanged;
 
     public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
     public Func<LobbyRoomDisplayItem, SavedRoom?>? FindMatchingSavedRoomHandler { get; set; }
@@ -775,6 +776,7 @@ public partial class MainWindow : Window
                 LanUdpPortBox.Text = settings.LanUdpPort.ToString();
                 FileDownloadDirBox.Text = settings.FileDownloadDir;
                 AutoStartCheck.IsChecked = settings.AutoStart;
+                AutoCheckUpdatesCheck.IsChecked = settings.AutoCheckUpdatesOnStartup;
                 ApplyRetentionSelection(settings.HistoryRetentionHours);
                 ApplyQuickPopupSelection(settings.TakeOverSystemWinV, settings.AlternatePopupShortcut);
 
@@ -835,6 +837,14 @@ public partial class MainWindow : Window
     }
 
     private void OnUpdateActionClick(object sender, RoutedEventArgs e) => UpdateActionClicked?.Invoke();
+
+    private void OnAutoCheckUpdatesChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettingsForm) return;
+        var enabled = AutoCheckUpdatesCheck.IsChecked == true;
+        _settings.AutoCheckUpdatesOnStartup = enabled;
+        AutoCheckUpdatesChanged?.Invoke(enabled);
+    }
 
     public void SetQuickPopupControlsEnabled(bool enabled)
     {
@@ -2053,6 +2063,7 @@ public partial class MainWindow : Window
         updated.LanUdpPort = udpPort;
         updated.FileDownloadDir = downloadDir;
         updated.AutoStart = AutoStartCheck.IsChecked == true;
+        updated.AutoCheckUpdatesOnStartup = AutoCheckUpdatesCheck.IsChecked == true;
         updated.HistoryRetentionHours = ReadSelectedRetentionHours();
         updated.TakeOverSystemWinV = TakeOverWinVCheck.IsChecked == true;
         updated.AlternatePopupShortcut = ReadSelectedAlternateShortcut();

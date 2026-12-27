@@ -228,31 +228,40 @@ jobs:
           ANDROID_SHA="$(sha256sum ClipSync-Android.apk | awk '{print $1}')"
           ANDROID_SIZE="$(stat -c%s ClipSync-Android.apk)"
           RELAY_SHA="$(sha256sum ClipSync-Relay-linux-x64.tar.gz | awk '{print $1}')"
+          TAG_NOTES="$(git -C .. tag -l --format='%(contents)' "$TAG" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+          if [ -z "$TAG_NOTES" ]; then
+            TAG_NOTES="ClipSync ${TAG} 正式发布"
+          fi
 
-          cat <<EOF > latest.json
-          {
-            "version": "${VER}",
-            "tag": "${TAG}",
-            "publishedAt": "${PUB_AT}",
-            "notes": "ClipSync ${TAG} 正式发布",
-            "android": {
-              "versionCode": ${ANDROID_VER_CODE},
-              "fileName": "ClipSync-Android.apk",
-              "sha256": "${ANDROID_SHA}",
-              "sizeBytes": ${ANDROID_SIZE}
-            },
-            "windows": {
-              "packId": "ClipSyncApp",
-              "setupFileName": "ClipSyncApp-win-Setup.exe",
-              "portableFileName": "ClipSyncApp-win-Portable.zip",
-              "releasesFeed": "releases.win.json"
-            },
-            "relay": {
-              "fileName": "ClipSync-Relay-linux-x64.tar.gz",
-              "sha256": "${RELAY_SHA}"
-            }
+          export VER TAG PUB_AT TAG_NOTES ANDROID_VER_CODE ANDROID_SHA ANDROID_SIZE RELAY_SHA
+          python3 - <<'PY'
+          import json, os
+          manifest = {
+              "version": os.environ["VER"],
+              "tag": os.environ["TAG"],
+              "publishedAt": os.environ["PUB_AT"],
+              "notes": os.environ["TAG_NOTES"],
+              "android": {
+                  "versionCode": int(os.environ["ANDROID_VER_CODE"]),
+                  "fileName": "ClipSync-Android.apk",
+                  "sha256": os.environ["ANDROID_SHA"],
+                  "sizeBytes": int(os.environ["ANDROID_SIZE"]),
+              },
+              "windows": {
+                  "packId": "ClipSyncApp",
+                  "setupFileName": "ClipSyncApp-win-Setup.exe",
+                  "portableFileName": "ClipSyncApp-win-Portable.zip",
+                  "releasesFeed": "releases.win.json",
+              },
+              "relay": {
+                  "fileName": "ClipSync-Relay-linux-x64.tar.gz",
+                  "sha256": os.environ["RELAY_SHA"],
+              },
           }
-          EOF
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
 
           sha256sum ClipSyncApp-win-Setup.exe ClipSyncApp-win-Portable.zip ClipSync-Android.apk ClipSync-Relay-linux-x64.tar.gz latest.json > SHA256SUMS.txt
           cat latest.json

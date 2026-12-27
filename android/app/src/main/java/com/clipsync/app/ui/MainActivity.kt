@@ -47,6 +47,7 @@ import com.clipsync.app.data.SavedRoom
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.databinding.BottomSheetHistoryActionsBinding
+import com.clipsync.app.databinding.BottomSheetUpdateAvailableBinding
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
@@ -114,6 +115,9 @@ class MainActivity : AppCompatActivity() {
     private var updateInProgress: Boolean = false
     private var pendingInstallAfterPermission: Boolean = false
     private var updateJob: Job? = null
+    private var activeUpdateSheet: BottomSheetDialog? = null
+    private var activeUpdateSheetBinding: BottomSheetUpdateAvailableBinding? = null
+    private var startupPromptedUpdateVersion: String? = null
 
     private val installPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -180,8 +184,11 @@ class MainActivity : AppCompatActivity() {
         renderIdleUpdateUi()
         observeState()
         lifecycleScope.launch {
-            delay(8_000L)
-            checkAppUpdate(manual = false)
+            if (!app.configStore.current.autoCheckUpdatesOnStartup) return@launch
+            delay(3_500L)
+            if (app.configStore.current.autoCheckUpdatesOnStartup) {
+                checkAppUpdate(manual = false)
+            }
         }
     }
 
@@ -697,6 +704,18 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnAppUpdateAction.setOnClickListener {
             handleAppUpdateActionClick()
+        }
+        binding.switchAutoCheckUpdates.setOnCheckedChangeListener { _, isChecked ->
+            if (loadingSettingsUi) return@setOnCheckedChangeListener
+            val cur = app.configStore.current
+            if (cur.autoCheckUpdatesOnStartup != isChecked) {
+                app.configStore.save(cur.copy(autoCheckUpdatesOnStartup = isChecked))
+            }
+            Toast.makeText(
+                this,
+                if (isChecked) "已开启启动自动检查更新" else "已关闭启动自动检查更新",
+                Toast.LENGTH_SHORT
+            ).show()
         }
         binding.btnGuideAutoStartConfirm.setOnClickListener {
             app.configStore.setAutoStartConfirmed(true)
@@ -1981,6 +2000,7 @@ class MainActivity : AppCompatActivity() {
             binding.etDeviceName.setText(config.deviceName)
             loadConnectionFields(config)
             binding.switchExcludeFromRecents.isChecked = config.excludeFromRecents
+            binding.switchAutoCheckUpdates.isChecked = config.autoCheckUpdatesOnStartup
             selectRetentionHours(config.historyRetentionHours)
         } finally {
             loadingSettingsUi = false
@@ -2011,7 +2031,8 @@ class MainActivity : AppCompatActivity() {
             autoStartOnBoot = true,
             syncEnabled = binding.switchSyncEnabled.isChecked,
             historyRetentionHours = selectedRetentionHours,
-            excludeFromRecents = binding.switchExcludeFromRecents.isChecked
+            excludeFromRecents = binding.switchExcludeFromRecents.isChecked,
+            autoCheckUpdatesOnStartup = binding.switchAutoCheckUpdates.isChecked
         )
         lifecycleScope.launch {
             val ran = app.syncEngine.runRoomSwitchExclusive("正在保存设置并重新连接...") {
@@ -2151,6 +2172,12 @@ class MainActivity : AppCompatActivity() {
         return RelayUrlNormalizer.normalize(cfg.relayUrl).getOrNull()
     }
 
+    private fun resolveEffectiveRelayTokenForUpdate(): String? {
+        val cfg = app.configStore.current
+        if (!cfg.relayEnabled) return null
+        return cfg.relayToken.trim().takeIf { it.isNotBlank() }
+    }
+
     private fun renderIdleUpdateUi() {
         binding.tvAppVersionBadge.text = "v${appUpdateManager.currentVersion}"
         binding.tvUpdateStatus.text = "支持应用内检查与安全校验升级（优先经中转站加速）"
@@ -2180,10 +2207,77 @@ class MainActivity : AppCompatActivity() {
         }
         val available = latestUpdateCheck?.takeIf { it.isAvailable }
         if (available != null) {
-            startDownloadUpdate(available)
+            showUpdateAvailableBottomSheet(available)
             return
         }
         checkAppUpdate(manual = true)
+    }
+
+    private fun showUpdateAvailableBottomSheet(check: UpdateCheckResult) {
+        if (isFinishing || isDestroyed) return
+        val targetVer = check.latestVersion?.takeIf { it.isNotBlank() } ?: return
+        activeUpdateSheet?.dismiss()
+
+        val dialog = BottomSheetDialog(this)
+        val sheetBinding = BottomSheetUpdateAvailableBinding.inflate(layoutInflater)
+        dialog.setContentView(sheetBinding.root)
+        dialog.setOnShowListener {
+            dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+                ?.setBackgroundColor(Color.TRANSPARENT)
+        }
+        dialog.setOnDismissListener {
+            if (activeUpdateSheet === dialog) {
+                activeUpdateSheet = null
+                activeUpdateSheetBinding = null
+            }
+        }
+
+        val sourceLabel = if (check.viaRelay) "中转站加速" else "GitHub 发布源"
+        sheetBinding.tvUpdateSheetSubtitle.text = "已通过${sourceLabel}检测到新版本"
+        sheetBinding.tvUpdateSheetCurrentVer.text = "v${check.currentVersion}"
+        sheetBinding.tvUpdateSheetTargetVer.text = "v$targetVer"
+        val sizePart = if (check.sizeBytes > 0L) formatCompactBytes(check.sizeBytes) else ""
+        sheetBinding.tvUpdateSheetSizeBadge.text = when {
+            sizePart.isNotBlank() && check.viaRelay -> "中转加速 · $sizePart"
+            sizePart.isNotBlank() -> sizePart
+            check.viaRelay -> "中转加速"
+            else -> "GitHub"
+        }
+        sheetBinding.tvUpdateSheetNotes.text = check.releaseNotes?.takeIf { it.isNotBlank() }
+            ?: "ClipSync v$targetVer 包含功能增强与体验优化，推荐更新。"
+
+        val readyApk = downloadedUpdateApk?.takeIf { it.exists() }
+        if (readyApk != null) {
+            sheetBinding.layoutUpdateSheetProgress.visibility = View.VISIBLE
+            sheetBinding.tvUpdateSheetProgressLabel.text = "v$targetVer 已下载并通过 SHA-256 校验"
+            sheetBinding.tvUpdateSheetProgressPct.text = "100%"
+            sheetBinding.progressUpdateSheet.progress = 100
+            sheetBinding.btnUpdateSheetLater.text = "稍后安装"
+            sheetBinding.btnUpdateSheetAction.text = "立即安装"
+        } else {
+            sheetBinding.layoutUpdateSheetProgress.visibility = View.GONE
+            sheetBinding.btnUpdateSheetLater.text = "稍后再说"
+            sheetBinding.btnUpdateSheetAction.text = "立即更新"
+        }
+        sheetBinding.tvUpdateSheetError.visibility = View.GONE
+
+        sheetBinding.btnUpdateSheetLater.setOnClickListener {
+            dialog.dismiss()
+        }
+        sheetBinding.btnUpdateSheetAction.setOnClickListener {
+            if (updateInProgress) return@setOnClickListener
+            val apk = downloadedUpdateApk?.takeIf { it.exists() }
+            if (apk != null) {
+                dialog.dismiss()
+                triggerApkInstall(apk)
+            } else {
+                startDownloadUpdate(check)
+            }
+        }
+
+        activeUpdateSheet = dialog
+        activeUpdateSheetBinding = sheetBinding
+        dialog.show()
     }
 
     private fun checkAppUpdate(manual: Boolean) {
@@ -2197,10 +2291,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         val relayUrl = resolveEffectiveRelayUrlForUpdate()
+        val relayToken = resolveEffectiveRelayTokenForUpdate()
         updateJob?.cancel()
         updateJob = lifecycleScope.launch {
             try {
-                val res = appUpdateManager.checkForUpdate(relayUrl)
+                val res = appUpdateManager.checkForUpdate(relayUrl, relayToken)
                 if (res.errorMessage != null) {
                     latestUpdateCheck = null
                     if (manual) {
@@ -2220,7 +2315,10 @@ class MainActivity : AppCompatActivity() {
                     binding.progressAppUpdate.visibility = View.GONE
                     applyUpdateButtonStyle(text = "下载 v${res.latestVersion}", enabled = true, emphasized = true)
                     if (manual) {
-                        Toast.makeText(this@MainActivity, "发现新版本 v${res.latestVersion}", Toast.LENGTH_SHORT).show()
+                        showUpdateAvailableBottomSheet(res)
+                    } else if (!res.latestVersion.equals(startupPromptedUpdateVersion, ignoreCase = true)) {
+                        startupPromptedUpdateVersion = res.latestVersion
+                        showUpdateAvailableBottomSheet(res)
                     }
                 } else {
                     latestUpdateCheck = null
@@ -2248,14 +2346,27 @@ class MainActivity : AppCompatActivity() {
         binding.progressAppUpdate.progress = 0
         applyUpdateButtonStyle(text = "下载中 0%", enabled = false, emphasized = true)
 
+        activeUpdateSheetBinding?.let { sb ->
+            sb.tvUpdateSheetError.visibility = View.GONE
+            sb.layoutUpdateSheetProgress.visibility = View.VISIBLE
+            sb.tvUpdateSheetProgressLabel.text = "正在下载 v$ver 安装包..."
+            sb.tvUpdateSheetProgressPct.text = "0%"
+            sb.progressUpdateSheet.progress = 0
+            sb.btnUpdateSheetAction.isEnabled = false
+            sb.btnUpdateSheetAction.text = "下载中 0%"
+            sb.btnUpdateSheetLater.text = "后台下载"
+        }
+
         val relayUrl = resolveEffectiveRelayUrlForUpdate()
+        val relayToken = resolveEffectiveRelayTokenForUpdate()
         updateJob?.cancel()
         updateJob = lifecycleScope.launch {
             try {
                 val res = appUpdateManager.downloadAndVerifyApk(
                     context = this@MainActivity,
                     check = check,
-                    effectiveRelayUrl = relayUrl
+                    effectiveRelayUrl = relayUrl,
+                    effectiveRelayToken = relayToken
                 ) { pct, downloaded, total ->
                     runOnUiThread {
                         binding.progressAppUpdate.progress = pct
@@ -2266,6 +2377,13 @@ class MainActivity : AppCompatActivity() {
                         }
                         binding.tvUpdateStatus.text = "正在下载 v$ver（$sizePart）..."
                         applyUpdateButtonStyle(text = "下载中 $pct%", enabled = false, emphasized = true)
+                        activeUpdateSheetBinding?.let { sb ->
+                            sb.layoutUpdateSheetProgress.visibility = View.VISIBLE
+                            sb.tvUpdateSheetProgressLabel.text = "正在下载 v$ver（$sizePart）..."
+                            sb.tvUpdateSheetProgressPct.text = "$pct%"
+                            sb.progressUpdateSheet.progress = pct
+                            sb.btnUpdateSheetAction.text = "下载中 $pct%"
+                        }
                     }
                 }
 
@@ -2274,6 +2392,16 @@ class MainActivity : AppCompatActivity() {
                     binding.progressAppUpdate.visibility = View.GONE
                     binding.tvUpdateStatus.text = "v$ver 已下载并通过 SHA-256 校验，点击下方按钮立即安装"
                     applyUpdateButtonStyle(text = "立即安装 v$ver", enabled = true, emphasized = true)
+                    activeUpdateSheetBinding?.let { sb ->
+                        sb.layoutUpdateSheetProgress.visibility = View.VISIBLE
+                        sb.tvUpdateSheetProgressLabel.text = "v$ver 已下载并通过 SHA-256 校验"
+                        sb.tvUpdateSheetProgressPct.text = "100%"
+                        sb.progressUpdateSheet.progress = 100
+                        sb.btnUpdateSheetAction.isEnabled = true
+                        sb.btnUpdateSheetAction.text = "立即安装"
+                        sb.btnUpdateSheetLater.text = "稍后安装"
+                    }
+                    activeUpdateSheet?.dismiss()
                     triggerApkInstall(apkFile)
                 }.onFailure { err ->
                     downloadedUpdateApk = null
@@ -2281,6 +2409,14 @@ class MainActivity : AppCompatActivity() {
                     val msg = err.message ?: "下载失败"
                     binding.tvUpdateStatus.text = "下载更新失败：$msg"
                     applyUpdateButtonStyle(text = "重新下载 v$ver", enabled = true, emphasized = true)
+                    activeUpdateSheetBinding?.let { sb ->
+                        sb.layoutUpdateSheetProgress.visibility = View.GONE
+                        sb.tvUpdateSheetError.visibility = View.VISIBLE
+                        sb.tvUpdateSheetError.text = "下载更新失败：$msg"
+                        sb.btnUpdateSheetAction.isEnabled = true
+                        sb.btnUpdateSheetAction.text = "重试下载"
+                        sb.btnUpdateSheetLater.text = "稍后再说"
+                    }
                     Toast.makeText(this@MainActivity, "下载更新失败：$msg", Toast.LENGTH_LONG).show()
                 }
             } finally {

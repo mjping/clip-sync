@@ -1,8 +1,10 @@
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text.Json;
+using ClipSync.Protocol.Crypto;
 using ClipSync.Windows.Storage;
 using Velopack;
 using Velopack.Sources;
@@ -53,13 +55,60 @@ public sealed class AppUpdateService
         return client;
     }
 
-    private sealed class DirectRelayFileDownloader : HttpClientFileDownloader
+    private sealed class DirectRelayFileDownloader(string? relayAccessToken) : HttpClientFileDownloader
     {
+        private readonly string? _relayAccessToken = string.IsNullOrWhiteSpace(relayAccessToken)
+            ? null
+            : relayAccessToken.Trim();
+
         protected override HttpClientHandler CreateHttpClientHandler() => new()
         {
             AllowAutoRedirect = true,
             UseProxy = false
         };
+
+        private IDictionary<string, string>? WithSignedHeaders(string url, IDictionary<string, string>? headers)
+        {
+            if (string.IsNullOrWhiteSpace(_relayAccessToken)) return headers;
+            var fileName = ExtractFileNameFromUrl(url);
+            if (string.IsNullOrWhiteSpace(fileName)) return headers;
+
+            var merged = headers is null
+                ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
+            var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            merged[SyncCrypto.UpdateTsHeader] = ts.ToString();
+            merged[SyncCrypto.UpdateAuthHeader] = SyncCrypto.ComputeUpdateProxySignature(_relayAccessToken, ts, fileName);
+            return merged;
+        }
+
+        public override Task DownloadFile(
+            string url,
+            string targetFile,
+            Action<int> progress,
+            IDictionary<string, string>? headers = null,
+            double timeout = 30,
+            CancellationToken cancelToken = default) =>
+            base.DownloadFile(url, targetFile, progress, WithSignedHeaders(url, headers), timeout, cancelToken);
+
+        public override Task<byte[]> DownloadBytes(
+            string url,
+            IDictionary<string, string>? headers = null,
+            double timeout = 30) =>
+            base.DownloadBytes(url, WithSignedHeaders(url, headers), timeout);
+
+        public override Task<string> DownloadString(
+            string url,
+            IDictionary<string, string>? headers = null,
+            double timeout = 30) =>
+            base.DownloadString(url, WithSignedHeaders(url, headers), timeout);
+    }
+
+    private static string ExtractFileNameFromUrl(string url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return Path.GetFileName(uri.AbsolutePath);
+        return Path.GetFileName(url.Split('?', '#')[0]);
     }
 
     public static string CurrentVersion
@@ -140,7 +189,10 @@ public sealed class AppUpdateService
         return parts;
     }
 
-    public async Task<AppUpdateCheckResult> CheckForUpdatesAsync(string? effectiveRelayUrl, CancellationToken ct = default)
+    public async Task<AppUpdateCheckResult> CheckForUpdatesAsync(
+        string? effectiveRelayUrl,
+        string? effectiveRelayToken = null,
+        CancellationToken ct = default)
     {
         var sources = new List<(string BaseUrl, string Label, bool ViaRelay)>();
         var relayBase = TryDeriveRelayUpdateBase(effectiveRelayUrl);
@@ -150,13 +202,14 @@ public sealed class AppUpdateService
 
         var installed = IsInstalledMode;
         if (installed)
-            return await CheckViaVelopackAsync(sources, ct).ConfigureAwait(false);
+            return await CheckViaVelopackAsync(sources, effectiveRelayToken, ct).ConfigureAwait(false);
 
-        return await CheckViaLatestManifestAsync(sources, ct).ConfigureAwait(false);
+        return await CheckViaLatestManifestAsync(sources, effectiveRelayToken, ct).ConfigureAwait(false);
     }
 
     private async Task<AppUpdateCheckResult> CheckViaVelopackAsync(
         List<(string BaseUrl, string Label, bool ViaRelay)> sources,
+        string? relayToken,
         CancellationToken ct)
     {
         string? lastError = null;
@@ -166,7 +219,7 @@ public sealed class AppUpdateService
             try
             {
                 var webSource = viaRelay
-                    ? new SimpleWebSource(baseUrl, new DirectRelayFileDownloader())
+                    ? new SimpleWebSource(baseUrl, new DirectRelayFileDownloader(relayToken))
                     : new SimpleWebSource(baseUrl);
                 var mgr = new UpdateManager(webSource);
                 var update = await mgr.CheckForUpdatesAsync().ConfigureAwait(false);
@@ -186,7 +239,7 @@ public sealed class AppUpdateService
                 string? notes = null;
                 try
                 {
-                    var manifest = await FetchLatestManifestAsync(baseUrl, viaRelay, ct).ConfigureAwait(false);
+                    var manifest = await FetchLatestManifestAsync(baseUrl, viaRelay, relayToken, ct).ConfigureAwait(false);
                     if (manifest is not null && !string.IsNullOrWhiteSpace(manifest.Notes))
                         notes = manifest.Notes;
                 }
@@ -229,6 +282,7 @@ public sealed class AppUpdateService
 
     private async Task<AppUpdateCheckResult> CheckViaLatestManifestAsync(
         List<(string BaseUrl, string Label, bool ViaRelay)> sources,
+        string? relayToken,
         CancellationToken ct)
     {
         string? lastError = null;
@@ -237,7 +291,7 @@ public sealed class AppUpdateService
             ct.ThrowIfCancellationRequested();
             try
             {
-                var manifest = await FetchLatestManifestAsync(baseUrl, viaRelay, ct).ConfigureAwait(false);
+                var manifest = await FetchLatestManifestAsync(baseUrl, viaRelay, relayToken, ct).ConfigureAwait(false);
                 if (manifest is null || string.IsNullOrWhiteSpace(manifest.Version))
                 {
                     lastError = "线上更新清单格式无效";
@@ -249,6 +303,11 @@ public sealed class AppUpdateService
                     ? "ClipSyncApp-win-Setup.exe"
                     : manifest.Windows.SetupFileName;
 
+                // 便携版通过系统浏览器下载时无法附带自定义鉴权头，若中转配置了门禁口令则跳转 GitHub 下载链接
+                var browserDownloadBase = viaRelay && !string.IsNullOrWhiteSpace(relayToken)
+                    ? DefaultGitHubDownloadBase
+                    : baseUrl;
+
                 return new AppUpdateCheckResult
                 {
                     Success = true,
@@ -258,7 +317,7 @@ public sealed class AppUpdateService
                     TargetVersion = manifest.Version.TrimStart('v', 'V'),
                     ReleaseNotes = manifest.Notes,
                     SourceLabel = label,
-                    DownloadUrl = baseUrl.TrimEnd('/') + "/" + setupFile
+                    DownloadUrl = browserDownloadBase.TrimEnd('/') + "/" + setupFile
                 };
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -344,11 +403,24 @@ public sealed class AppUpdateService
         result.VelopackManager.ApplyUpdatesAndRestart(result.VelopackUpdate.TargetFullRelease);
     }
 
-    private static async Task<LatestManifestDto?> FetchLatestManifestAsync(string baseUrl, bool viaRelay, CancellationToken ct)
+    private static async Task<LatestManifestDto?> FetchLatestManifestAsync(
+        string baseUrl,
+        bool viaRelay,
+        string? relayToken,
+        CancellationToken ct)
     {
         var url = baseUrl.TrimEnd('/') + "/latest.json";
         var http = viaRelay ? DirectRelayHttp : SharedHttp;
-        using var resp = await http.GetAsync(url, ct).ConfigureAwait(false);
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        if (viaRelay && !string.IsNullOrWhiteSpace(relayToken))
+        {
+            var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            req.Headers.TryAddWithoutValidation(SyncCrypto.UpdateTsHeader, ts.ToString());
+            req.Headers.TryAddWithoutValidation(
+                SyncCrypto.UpdateAuthHeader,
+                SyncCrypto.ComputeUpdateProxySignature(relayToken, ts, "latest.json"));
+        }
+        using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         return JsonSerializer.Deserialize<LatestManifestDto>(json, new JsonSerializerOptions

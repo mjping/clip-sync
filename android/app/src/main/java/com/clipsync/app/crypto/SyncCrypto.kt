@@ -686,6 +686,22 @@ object SyncCrypto {
         return okm
     }
 
+    const val UPDATE_AUTH_HEADER = "X-ClipSync-Update-Auth"
+    const val UPDATE_TS_HEADER = "X-ClipSync-Update-Ts"
+
+    /**
+     * 计算中转站 /updates/{fileName} 代理接口的 HMAC-SHA256 鉴权签名，避免在明文 HTTP 中暴露原门禁口令。
+     */
+    fun computeUpdateProxySignature(
+        relayAccessToken: String,
+        unixSeconds: Long,
+        fileName: String
+    ): String {
+        val key = relayAccessToken.trim().toByteArray(StandardCharsets.UTF_8)
+        val message = "v1|updates|$unixSeconds|$fileName"
+        return computeHmacHex(key, message)
+    }
+
     private fun computeHmacHex(key: ByteArray, message: String): String =
         toHexLower(hmacSha256(key, message.toByteArray(StandardCharsets.UTF_8)))
 
