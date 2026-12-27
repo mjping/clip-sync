@@ -36,13 +36,28 @@ public sealed class AppUpdateService
     public const string DefaultGitHubDownloadBase = "https://github.com/mjping/clip-sync/releases/latest/download/";
     public const string ReleasesPageUrl = "https://github.com/mjping/clip-sync/releases/latest";
 
-    private static readonly HttpClient SharedHttp = CreateHttpClient();
+    private static readonly HttpClient SharedHttp = CreateHttpClient(bypassSystemProxy: false);
+    private static readonly HttpClient DirectRelayHttp = CreateHttpClient(bypassSystemProxy: true);
 
-    private static HttpClient CreateHttpClient()
+    private static HttpClient CreateHttpClient(bool bypassSystemProxy)
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        var handler = new HttpClientHandler
+        {
+            AllowAutoRedirect = true,
+            UseProxy = !bypassSystemProxy
+        };
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd($"ClipSync-Windows/{CurrentVersion}");
         return client;
+    }
+
+    private sealed class DirectRelayFileDownloader : HttpClientFileDownloader
+    {
+        protected override HttpClientHandler CreateHttpClientHandler() => new()
+        {
+            AllowAutoRedirect = true,
+            UseProxy = false
+        };
     }
 
     public static string CurrentVersion
@@ -88,7 +103,13 @@ public sealed class AppUpdateService
         };
         if (httpScheme is null) return null;
 
-        var builder = new UriBuilder(httpScheme, uri.Host, uri.IsDefaultPort ? -1 : uri.Port, "/updates/");
+        var rawPath = (uri.AbsolutePath ?? string.Empty).TrimEnd('/');
+        var prefixPath = rawPath.Equals("/ws", StringComparison.OrdinalIgnoreCase)
+            ? string.Empty
+            : rawPath.EndsWith("/ws", StringComparison.OrdinalIgnoreCase)
+                ? rawPath[..^3]
+                : rawPath;
+        var builder = new UriBuilder(httpScheme, uri.Host, uri.IsDefaultPort ? -1 : uri.Port, $"{prefixPath}/updates/");
         return builder.Uri.ToString();
     }
 
@@ -119,11 +140,11 @@ public sealed class AppUpdateService
 
     public async Task<AppUpdateCheckResult> CheckForUpdatesAsync(string? effectiveRelayUrl, CancellationToken ct = default)
     {
-        var sources = new List<(string BaseUrl, string Label)>();
+        var sources = new List<(string BaseUrl, string Label, bool ViaRelay)>();
         var relayBase = TryDeriveRelayUpdateBase(effectiveRelayUrl);
         if (!string.IsNullOrWhiteSpace(relayBase))
-            sources.Add((relayBase, "中转站加速"));
-        sources.Add((DefaultGitHubDownloadBase, "GitHub"));
+            sources.Add((relayBase, "中转站加速", true));
+        sources.Add((DefaultGitHubDownloadBase, "GitHub", false));
 
         var installed = IsInstalledMode;
         if (installed)
@@ -133,16 +154,19 @@ public sealed class AppUpdateService
     }
 
     private async Task<AppUpdateCheckResult> CheckViaVelopackAsync(
-        List<(string BaseUrl, string Label)> sources,
+        List<(string BaseUrl, string Label, bool ViaRelay)> sources,
         CancellationToken ct)
     {
         string? lastError = null;
-        foreach (var (baseUrl, label) in sources)
+        foreach (var (baseUrl, label, viaRelay) in sources)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                var mgr = new UpdateManager(new SimpleWebSource(baseUrl));
+                var webSource = viaRelay
+                    ? new SimpleWebSource(baseUrl, new DirectRelayFileDownloader())
+                    : new SimpleWebSource(baseUrl);
+                var mgr = new UpdateManager(webSource);
                 var update = await mgr.CheckForUpdatesAsync().ConfigureAwait(false);
                 if (update is null)
                 {
@@ -160,7 +184,7 @@ public sealed class AppUpdateService
                 string? notes = null;
                 try
                 {
-                    var manifest = await FetchLatestManifestAsync(baseUrl, ct).ConfigureAwait(false);
+                    var manifest = await FetchLatestManifestAsync(baseUrl, viaRelay, ct).ConfigureAwait(false);
                     if (manifest is not null && !string.IsNullOrWhiteSpace(manifest.Notes))
                         notes = manifest.Notes;
                 }
@@ -202,16 +226,16 @@ public sealed class AppUpdateService
     }
 
     private async Task<AppUpdateCheckResult> CheckViaLatestManifestAsync(
-        List<(string BaseUrl, string Label)> sources,
+        List<(string BaseUrl, string Label, bool ViaRelay)> sources,
         CancellationToken ct)
     {
         string? lastError = null;
-        foreach (var (baseUrl, label) in sources)
+        foreach (var (baseUrl, label, viaRelay) in sources)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                var manifest = await FetchLatestManifestAsync(baseUrl, ct).ConfigureAwait(false);
+                var manifest = await FetchLatestManifestAsync(baseUrl, viaRelay, ct).ConfigureAwait(false);
                 if (manifest is null || string.IsNullOrWhiteSpace(manifest.Version))
                 {
                     lastError = "更新清单格式无效";
@@ -274,10 +298,11 @@ public sealed class AppUpdateService
         result.VelopackManager.ApplyUpdatesAndRestart(result.VelopackUpdate.TargetFullRelease);
     }
 
-    private static async Task<LatestManifestDto?> FetchLatestManifestAsync(string baseUrl, CancellationToken ct)
+    private static async Task<LatestManifestDto?> FetchLatestManifestAsync(string baseUrl, bool viaRelay, CancellationToken ct)
     {
         var url = baseUrl.TrimEnd('/') + "/latest.json";
-        using var resp = await SharedHttp.GetAsync(url, ct).ConfigureAwait(false);
+        var http = viaRelay ? DirectRelayHttp : SharedHttp;
+        using var resp = await http.GetAsync(url, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         return JsonSerializer.Deserialize<LatestManifestDto>(json, new JsonSerializerOptions

@@ -15,6 +15,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.net.Proxy
 import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -112,10 +113,18 @@ class AppUpdateManager(
         .followRedirects(true)
         .build()
 
+    private val relayManifestClient: OkHttpClient = manifestClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .build()
+
     private val downloadClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
+        .build()
+
+    private val relayDownloadClient: OkHttpClient = downloadClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
         .build()
 
     val currentVersion: String
@@ -142,7 +151,8 @@ class AppUpdateManager(
                 .get()
                 .build()
             try {
-                manifestClient.newCall(req).execute().use { resp ->
+                val client = if (candidate.viaRelay) relayManifestClient else manifestClient
+                client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         lastError = "HTTP ${resp.code}"
                         return@use
@@ -223,7 +233,8 @@ class AppUpdateManager(
                 .get()
                 .build()
             try {
-                downloadClient.newCall(req).execute().use { resp ->
+                val client = if (candidate.viaRelay) relayDownloadClient else downloadClient
+                client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         lastErr = "HTTP ${resp.code}"
                         return@use
