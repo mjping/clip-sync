@@ -48,14 +48,16 @@ jobs:
 
       - name: Download Previous Release Velopack History (Best-Effort for Delta)
         shell: pwsh
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force -Path publish/velopack | Out-Null
-          try {
-            gh release download --pattern "releases.win.json" --pattern "RELEASES" --pattern "ClipSyncApp-*-full.nupkg" --dir publish/velopack --clobber
-          } catch {
+          $ErrorActionPreference = 'Continue'
+          gh release download --pattern "releases.win.json" --pattern "RELEASES" --pattern "ClipSyncApp-*-full.nupkg" --dir publish/velopack --clobber 2>&1 | Write-Host
+          if ($LASTEXITCODE -ne 0) {
             Write-Host "No previous Velopack release assets found (first Velopack release); building full package."
+            $global:LASTEXITCODE = 0
           }
 
       - name: Publish Windows App & Pack Velopack Installer + Portable
@@ -78,9 +80,11 @@ jobs:
             --packVersion $ver `
             --packDir publish/windows-raw `
             --mainExe ClipSync.exe `
+            --channel win `
             --icon dotnet/ClipSync.Windows/Assets/app.ico `
             --outputDir publish/velopack
 
+          Get-ChildItem publish/velopack | Format-Table Name, Length
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item publish/velopack/releases.win.json dist-win/ -Force
           if (Test-Path publish/velopack/RELEASES) { Copy-Item publish/velopack/RELEASES dist-win/ -Force }
