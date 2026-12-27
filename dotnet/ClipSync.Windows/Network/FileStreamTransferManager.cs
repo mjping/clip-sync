@@ -53,7 +53,10 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         _dedup = dedup;
     }
 
-    public async Task<string?> SendFileAsync(string localFilePath)
+    public async Task<string?> SendFileAsync(
+        string localFilePath,
+        string? targetDeviceId = null,
+        string? targetDeviceName = null)
     {
         if (_disposed) return "同步服务已停止";
         if (string.IsNullOrWhiteSpace(localFilePath) || !File.Exists(localFilePath))
@@ -71,6 +74,12 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
         if (info.Length <= 0)
             return $"无法发送空文件：{info.Name}";
+
+        var normalizedTargetId = string.IsNullOrWhiteSpace(targetDeviceId) ? null : targetDeviceId.Trim();
+        var targetDisplayName = normalizedTargetId is null
+            ? null
+            : string.IsNullOrWhiteSpace(targetDeviceName) ? normalizedTargetId : targetDeviceName.Trim();
+        var peerDisplayLabel = targetDisplayName is not null ? $"发给 {targetDisplayName}" : _localDeviceName;
 
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var transferId = EventIdGenerator.Next();
@@ -104,11 +113,11 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             isIncoming: false,
             safeName,
             mime,
-            _localDeviceName,
+            peerDisplayLabel,
             localFilePath,
             totalBytes,
             "准备中",
-            "等待对端响应...",
+            targetDisplayName is not null ? $"等待 {targetDisplayName} 响应..." : "等待对端响应...",
             isError: false,
             isInProgress: true);
         FileTransferAdded?.Invoke(transferItem);
@@ -118,13 +127,25 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         var lanPeerIds = lanChannels.SelectMany(c => c.PeerIds).ToHashSet(StringComparer.Ordinal);
         var relayPeerIds = relayChannel?.PeerIds.ToHashSet(StringComparer.Ordinal) ?? [];
 
-        if (lanPeerIds.Count == 0 && relayPeerIds.Count == 0)
+        StreamTransportChannel? targetedLanChannel = null;
+        var relayHasTarget = false;
+        if (normalizedTargetId is not null)
+        {
+            targetedLanChannel = lanChannels.FirstOrDefault(c => c.PeerIds.Contains(normalizedTargetId, StringComparer.Ordinal));
+            relayHasTarget = relayChannel is not null && relayPeerIds.Contains(normalizedTargetId);
+            if (targetedLanChannel is null && !relayHasTarget)
+            {
+                transferItem.MarkFailed("离线", $"目标设备 {targetDisplayName} 未在线");
+                return $"目标设备 {targetDisplayName} 未在线，未能发送：{safeName}";
+            }
+        }
+        else if (lanPeerIds.Count == 0 && relayPeerIds.Count == 0)
         {
             transferItem.MarkFailed("离线", "无在线设备，发送失败");
             return $"未找到在线设备，未能发送：{safeName}";
         }
 
-        var session = new OutgoingSession(transferId, totalChunks, transferItem);
+        var session = new OutgoingSession(transferId, totalChunks, transferItem, normalizedTargetId);
         _outgoing[transferId] = session;
 
         var activeChannels = new List<StreamTransportChannel>();
@@ -135,62 +156,104 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         {
             var ct = session.Cts.Token;
 
-            // Phase 1: Offer negotiation (LAN preferred, Relay for non-LAN or failover)
-            var offeredChannels = new Dictionary<string, StreamTransportChannel>(StringComparer.Ordinal);
-            foreach (var ch in lanChannels)
+            // Phase 1: Offer negotiation (point-to-point when targetDeviceId is specified; LAN first with Relay failover)
+            if (normalizedTargetId is not null)
             {
-                offeredChannels[ch.ChannelId] = ch;
-                session.RegisterOfferedChannel(ch);
-                var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                    transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                    baseNonceB64, encryptedMetaB64, excludeDeviceIds: null));
-                _ = await ch.SendTextAsync(offerJson, ct).ConfigureAwait(false);
-            }
-
-            var offeredPeerCount = lanPeerIds.Count;
-            var hasNonLanRelayPeers = relayChannel is not null && relayPeerIds.Any(id => !lanPeerIds.Contains(id));
-            if (relayChannel is not null && (lanChannels.Count == 0 || hasNonLanRelayPeers))
-            {
-                offeredChannels[relayChannel.ChannelId] = relayChannel;
-                session.RegisterOfferedChannel(relayChannel);
-                var excludes = lanPeerIds.Count > 0 ? lanPeerIds.ToList() : null;
-                var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                    transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                    baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
-                _ = await relayChannel.SendTextAsync(offerJson, ct).ConfigureAwait(false);
-                offeredPeerCount = lanPeerIds.Union(relayPeerIds).Count();
-            }
-
-            var initialOfferTimeout = lanChannels.Count > 0
-                ? ProtocolConstants.FileOfferLanTimeoutMs
-                : ProtocolConstants.FileOfferRelayTimeoutMs;
-
-            await session.WaitForOfferResponsesAsync(
-                expectedPeerCount: offeredPeerCount,
-                timeoutMs: initialOfferTimeout,
-                ct: ct).ConfigureAwait(false);
-
-            // Failover unresponded LAN peers to Relay if Relay has them online
-            if (lanChannels.Count > 0 && relayChannel is not null)
-            {
-                var respondedPeers = session.GetRespondedPeerIds();
-                var missingLanPeers = lanPeerIds.Where(id => !respondedPeers.Contains(id) && relayPeerIds.Contains(id)).ToList();
-                if (missingLanPeers.Count > 0)
+                var targetIds = new List<string> { normalizedTargetId };
+                if (targetedLanChannel is not null)
                 {
-                    if (!offeredChannels.ContainsKey(relayChannel.ChannelId))
-                    {
-                        offeredChannels[relayChannel.ChannelId] = relayChannel;
-                        session.RegisterOfferedChannel(relayChannel);
-                    }
+                    session.RegisterOfferedChannel(targetedLanChannel);
+                    var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                        transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                        baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                    _ = await targetedLanChannel.SendTextAsync(offerJson, ct).ConfigureAwait(false);
 
-                    var excludes = respondedPeers.Count > 0 ? respondedPeers.ToList() : null;
-                    var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                    await session.WaitForOfferResponsesAsync(
+                        expectedPeerCount: 1,
+                        timeoutMs: ProtocolConstants.FileOfferLanTimeoutMs,
+                        ct: ct).ConfigureAwait(false);
+
+                    if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected && relayHasTarget && relayChannel is not null)
+                    {
+                        session.RegisterOfferedChannel(relayChannel);
+                        var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                        _ = await relayChannel.SendTextAsync(fallbackOfferJson, ct).ConfigureAwait(false);
+                        await session.WaitForAnyAcceptAsync(ProtocolConstants.FileOfferRelayTimeoutMs, ct).ConfigureAwait(false);
+                    }
+                }
+                else if (relayHasTarget && relayChannel is not null)
+                {
+                    session.RegisterOfferedChannel(relayChannel);
+                    var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                        transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                        baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                    _ = await relayChannel.SendTextAsync(offerJson, ct).ConfigureAwait(false);
+                    await session.WaitForOfferResponsesAsync(
+                        expectedPeerCount: 1,
+                        timeoutMs: ProtocolConstants.FileOfferRelayTimeoutMs,
+                        ct: ct).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                var offeredChannels = new Dictionary<string, StreamTransportChannel>(StringComparer.Ordinal);
+                foreach (var ch in lanChannels)
+                {
+                    offeredChannels[ch.ChannelId] = ch;
+                    session.RegisterOfferedChannel(ch);
+                    var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                        transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                        baseNonceB64, encryptedMetaB64, excludeDeviceIds: null));
+                    _ = await ch.SendTextAsync(offerJson, ct).ConfigureAwait(false);
+                }
+
+                var offeredPeerCount = lanPeerIds.Count;
+                var hasNonLanRelayPeers = relayChannel is not null && relayPeerIds.Any(id => !lanPeerIds.Contains(id));
+                if (relayChannel is not null && (lanChannels.Count == 0 || hasNonLanRelayPeers))
+                {
+                    offeredChannels[relayChannel.ChannelId] = relayChannel;
+                    session.RegisterOfferedChannel(relayChannel);
+                    var excludes = lanPeerIds.Count > 0 ? lanPeerIds.ToList() : null;
+                    var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
                         transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
                         baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
-                    _ = await relayChannel.SendTextAsync(fallbackOfferJson, ct).ConfigureAwait(false);
+                    _ = await relayChannel.SendTextAsync(offerJson, ct).ConfigureAwait(false);
+                    offeredPeerCount = lanPeerIds.Union(relayPeerIds).Count();
+                }
 
-                    var failoverWait = session.AcceptedReceiverCount > 0 ? 2_500 : ProtocolConstants.FileOfferRelayTimeoutMs;
-                    await session.WaitForAnyAcceptAsync(failoverWait, ct).ConfigureAwait(false);
+                var initialOfferTimeout = lanChannels.Count > 0
+                    ? ProtocolConstants.FileOfferLanTimeoutMs
+                    : ProtocolConstants.FileOfferRelayTimeoutMs;
+
+                await session.WaitForOfferResponsesAsync(
+                    expectedPeerCount: offeredPeerCount,
+                    timeoutMs: initialOfferTimeout,
+                    ct: ct).ConfigureAwait(false);
+
+                // Failover unresponded LAN peers to Relay if Relay has them online
+                if (lanChannels.Count > 0 && relayChannel is not null)
+                {
+                    var respondedPeers = session.GetRespondedPeerIds();
+                    var missingLanPeers = lanPeerIds.Where(id => !respondedPeers.Contains(id) && relayPeerIds.Contains(id)).ToList();
+                    if (missingLanPeers.Count > 0)
+                    {
+                        if (!offeredChannels.ContainsKey(relayChannel.ChannelId))
+                        {
+                            offeredChannels[relayChannel.ChannelId] = relayChannel;
+                            session.RegisterOfferedChannel(relayChannel);
+                        }
+
+                        var excludes = respondedPeers.Count > 0 ? respondedPeers.ToList() : null;
+                        var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
+                        _ = await relayChannel.SendTextAsync(fallbackOfferJson, ct).ConfigureAwait(false);
+
+                        var failoverWait = session.AcceptedReceiverCount > 0 ? 2_500 : ProtocolConstants.FileOfferRelayTimeoutMs;
+                        await session.WaitForAnyAcceptAsync(failoverWait, ct).ConfigureAwait(false);
+                    }
                 }
             }
 
@@ -333,7 +396,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         {
             sentCancelToRemote = true;
             AppLogger.Info("FileStream", $"Send cancelled locally: id={transferId}, name={safeName}");
-            await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, "发送方已取消").ConfigureAwait(false);
+            await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, normalizedTargetId, "发送方已取消").ConfigureAwait(false);
             transferItem.MarkCancelled("已取消", finalTransportLabel == "离线" ? "取消" : finalTransportLabel);
             return null;
         }
@@ -347,7 +410,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             }
 
             if (!sentCancelToRemote)
-                await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, ex.Message).ConfigureAwait(false);
+                await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, normalizedTargetId, ex.Message).ConfigureAwait(false);
             transferItem.MarkFailed(finalTransportLabel, ex.Message);
             return $"{safeName}：{ex.Message}";
         }
@@ -355,7 +418,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         {
             AppLogger.Error("FileStream", $"Send failed: id={transferId}, name={safeName}", ex);
             if (!sentCancelToRemote)
-                await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, ex.Message).ConfigureAwait(false);
+                await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, normalizedTargetId, ex.Message).ConfigureAwait(false);
             transferItem.MarkFailed(finalTransportLabel, $"发送失败: {ex.Message}");
             return $"发送失败（{safeName}）：{ex.Message}";
         }
@@ -383,6 +446,11 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
     {
         if (_disposed) return;
         if (string.Equals(offer.SenderId, _localDeviceId, StringComparison.Ordinal)) return;
+        if (offer.TargetDeviceIds is { Count: > 0 } &&
+            !offer.TargetDeviceIds.Contains(_localDeviceId, StringComparer.Ordinal))
+        {
+            return;
+        }
         if (!_dedup.TryMarkSeen(offer.TransferId)) return;
 
         FileStreamMeta meta;
@@ -751,11 +819,12 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         IReadOnlyList<StreamTransportChannel> channels,
         string transferId,
         string senderId,
+        string? targetDeviceId,
         string reason)
     {
         if (channels.Count == 0) return;
         var cancelJson = ControlMessageParser.Serialize(FileCancelMessage.Create(
-            transferId, senderId, senderId, targetDeviceId: null, reason: reason));
+            transferId, senderId, senderId, targetDeviceId: targetDeviceId, reason: reason));
         foreach (var ch in channels)
         {
             try { await ch.SendTextAsync(cancelJson, CancellationToken.None).ConfigureAwait(false); } catch { }
@@ -864,12 +933,17 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         public bool Completed { get; set; }
     }
 
-    private sealed class OutgoingSession(string transferId, long totalChunks, FileTransferItem item) : IDisposable
+    private sealed class OutgoingSession(
+        string transferId,
+        long totalChunks,
+        FileTransferItem item,
+        string? expectedTargetDeviceId = null) : IDisposable
     {
         private readonly Lock _gate = new();
         private readonly Dictionary<string, StreamTransportChannel> _channels = new(StringComparer.Ordinal);
         private readonly Dictionary<string, ReceiverState> _receivers = new(StringComparer.Ordinal);
         private readonly HashSet<string> _respondedPeers = new(StringComparer.Ordinal);
+        private readonly string? _expectedTargetDeviceId = expectedTargetDeviceId;
         private TaskCompletionSource<bool> _signal = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public string TransferId { get; } = transferId;
@@ -877,6 +951,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         public FileTransferItem Item { get; } = item;
         public CancellationTokenSource Cts { get; } = new();
         public string? LastRejectReason { get; private set; }
+        public bool WasExplicitlyRejected { get; private set; }
         public string? AbortReason { get; private set; }
         public bool WasRemoteCancelled { get; private set; }
 
@@ -899,12 +974,19 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
         public void OnAckReceived(FileAckMessage ack, string channelId)
         {
+            if (_expectedTargetDeviceId is not null &&
+                !string.Equals(ack.ReceiverId, _expectedTargetDeviceId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             lock (_gate)
             {
                 _respondedPeers.Add(ack.ReceiverId);
                 if (!ack.Accepted)
                 {
                     LastRejectReason = ack.Reason ?? "对端拒绝接收";
+                    WasExplicitlyRejected = true;
                     _receivers.Remove(ack.ReceiverId);
                     NotifyLocked();
                     return;
@@ -929,6 +1011,12 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
         public void OnRemoteCancel(string actorId, string reason)
         {
+            if (_expectedTargetDeviceId is not null &&
+                !string.Equals(actorId, _expectedTargetDeviceId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             lock (_gate)
             {
                 _respondedPeers.Add(actorId);

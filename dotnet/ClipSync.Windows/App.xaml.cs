@@ -81,7 +81,13 @@ public partial class App : System.Windows.Application
         _mainWindow.AutoStartChanged += OnAutoStartChanged;
         _mainWindow.QuickPopupConfigChanged += OnQuickPopupConfigChanged;
         _mainWindow.HistoryRecopyRequested += OnHistoryRecopyRequested;
-        _mainWindow.FilesSendRequested += paths => _ = SendFilesAsync(paths);
+        _mainWindow.FilesSendRequested += (paths, target) => _ = SendFilesAsync(paths, target);
+        _mainWindow.FileTargetSelected += deviceId =>
+        {
+            if (string.Equals(_settings.LastFileTargetDeviceId, deviceId, StringComparison.Ordinal)) return;
+            _settings.LastFileTargetDeviceId = deviceId;
+            AppSettingsStore.Save(_settings);
+        };
         _mainWindow.FileCancelRequested += transferId => _syncEngine?.CancelFileTransfer(transferId);
         _mainWindow.ScanLanDevicesRequested += () => _ = ScanLanDevicesAsync();
         _mainWindow.ConnectLanDeviceRequested += device => _ = ConnectOrPairLanDeviceAsync(device);
@@ -434,13 +440,13 @@ public partial class App : System.Windows.Application
         _syncEngine?.SetSyncEnabled(_settings.SyncEnabled);
     }
 
-    private async Task SendFilesAsync(IReadOnlyList<string> paths)
+    private async Task SendFilesAsync(IReadOnlyList<string> paths, FileTargetDevice? target)
     {
         if (_syncEngine is null || paths.Count == 0) return;
 
         foreach (var path in paths)
         {
-            var err = await _syncEngine.SendFileAsync(path).ConfigureAwait(true);
+            var err = await _syncEngine.SendFileAsync(path, target?.DeviceId, target?.DeviceName).ConfigureAwait(true);
             if (err is not null)
                 _mainWindow?.ShowNotice(err);
         }

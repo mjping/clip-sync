@@ -153,6 +153,14 @@ class AppConfigStore(context: Context) {
 
     fun getLastLanEndpoint(): String? =
         prefs.getString("last_lan_endpoint", null)?.takeIf { it.isNotBlank() }
+
+    fun saveLastFileTargetDeviceId(deviceId: String) {
+        if (deviceId.isBlank()) return
+        prefs.edit().putString("last_file_target_device_id", deviceId.trim()).apply()
+    }
+
+    fun getLastFileTargetDeviceId(): String? =
+        prefs.getString("last_file_target_device_id", null)?.takeIf { it.isNotBlank() }
 }
 
 @Serializable

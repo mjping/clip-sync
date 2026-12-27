@@ -206,7 +206,8 @@ public sealed record FileOfferMessage(
     long TotalChunks,
     string BaseNonce,
     string EncryptedMeta,
-    List<string>? ExcludeDeviceIds = null)
+    List<string>? ExcludeDeviceIds = null,
+    List<string>? TargetDeviceIds = null)
 {
     public static FileOfferMessage Create(
         string transferId,
@@ -217,8 +218,9 @@ public sealed record FileOfferMessage(
         long totalChunks,
         string baseNonce,
         string encryptedMeta,
-        List<string>? excludeDeviceIds = null) =>
-        new("file_offer", transferId, senderId, ts, totalBytes, chunkSize, totalChunks, baseNonce, encryptedMeta, excludeDeviceIds);
+        List<string>? excludeDeviceIds = null,
+        List<string>? targetDeviceIds = null) =>
+        new("file_offer", transferId, senderId, ts, totalBytes, chunkSize, totalChunks, baseNonce, encryptedMeta, excludeDeviceIds, targetDeviceIds);
 }
 
 public sealed record FileAckMessage(

@@ -42,6 +42,7 @@ import com.clipsync.app.protocol.RelayUrlNormalizer
 import com.clipsync.app.service.AutoStartState
 import com.clipsync.app.service.KeepAliveNavigator
 import com.clipsync.app.service.SyncForegroundService
+import com.clipsync.app.transport.FileTargetDevice
 import com.clipsync.app.transport.RelayStatusLevel
 import com.clipsync.app.transport.ScannedLanDevice
 import com.clipsync.app.transport.StatusLevel
@@ -86,6 +87,8 @@ class MainActivity : AppCompatActivity() {
     private var activeQueryText: String = ""
     private var activeQueryKind: String = "all"
     private var activeRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
+    private var onlineFileTargets: List<FileTargetDevice> = emptyList()
+    private var selectedFileTargetId: String = ""
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -117,6 +120,7 @@ class MainActivity : AppCompatActivity() {
         )
         super.onCreate(savedInstanceState)
         app = application as ClipSyncApplication
+        selectedFileTargetId = app.configStore.getLastFileTargetDeviceId().orEmpty()
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -494,10 +498,85 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveSelectedFileTarget(): FileTargetDevice? {
+        if (onlineFileTargets.isEmpty()) return null
+        if (onlineFileTargets.size == 1) return onlineFileTargets[0]
+        return onlineFileTargets.firstOrNull { it.deviceId == selectedFileTargetId } ?: onlineFileTargets[0]
+    }
+
+    private fun updateOnlineFileTargets(targets: List<FileTargetDevice>) {
+        onlineFileTargets = targets
+        if (targets.isNotEmpty() && targets.none { it.deviceId == selectedFileTargetId }) {
+            selectedFileTargetId = targets[0].deviceId
+        }
+        rebuildFileTargetSelector()
+    }
+
+    private fun rebuildFileTargetSelector() {
+        if (onlineFileTargets.size == 1) {
+            val only = onlineFileTargets[0]
+            binding.layoutFileTargetSelector.visibility = View.GONE
+            binding.tvFilesHeroSubtitle.text = if (only.hasLan) {
+                "将优先经局域网直连发给 ${only.deviceName} · 存至 Download/ClipSync"
+            } else {
+                "将经跨网中转发给 ${only.deviceName} · 存至 Download/ClipSync"
+            }
+            return
+        }
+
+        if (onlineFileTargets.isEmpty()) {
+            binding.layoutFileTargetSelector.visibility = View.GONE
+            binding.tvFilesHeroSubtitle.text = "支持多选 · 逐块加密流式传输（无大小上限）· 存至 Download/ClipSync"
+            return
+        }
+
+        binding.layoutFileTargetSelector.visibility = View.VISIBLE
+        binding.tvFilesHeroSubtitle.text = "仅发给下方选定设备，不广播打扰其他在线设备"
+        binding.layoutFileTargetChips.removeAllViews()
+
+        val dp = resources.displayMetrics.density
+        for (device in onlineFileTargets) {
+            val isSelected = device.deviceId == selectedFileTargetId
+            val chip = TextView(this).apply {
+                text = "${device.deviceName} · ${device.channelBadgeText}"
+                setBackgroundResource(R.drawable.bg_pill_badge)
+                backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (isSelected) R.color.accent_emerald_soft else R.color.surface_card
+                    )
+                )
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (isSelected) R.color.accent_emerald_text else R.color.text_secondary
+                    )
+                )
+                textSize = 11.5f
+                setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                layoutParams = android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = (6 * dp).toInt() }
+                setOnClickListener {
+                    selectedFileTargetId = device.deviceId
+                    app.configStore.saveLastFileTargetDeviceId(device.deviceId)
+                    rebuildFileTargetSelector()
+                }
+            }
+            binding.layoutFileTargetChips.addView(chip)
+        }
+    }
+
     private fun sendSelectedUris(uris: List<Uri>) {
+        val target = resolveSelectedFileTarget()
+        val targetHint = target?.let { "给 ${it.deviceName} " }.orEmpty()
         Toast.makeText(
             this,
-            if (uris.size == 1) "开始流式加密发送文件..." else "开始依次流式发送 ${uris.size} 个文件...",
+            if (uris.size == 1) "开始流式加密发送${targetHint}文件..." else "开始依次发送${targetHint}${uris.size} 个文件...",
             Toast.LENGTH_SHORT
         ).show()
 
@@ -513,7 +592,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             if (sources.isNotEmpty()) {
-                app.syncEngine.sendLocalFiles(sources) { err ->
+                app.syncEngine.sendLocalFiles(
+                    sources = sources,
+                    targetDeviceId = target?.deviceId,
+                    targetDeviceName = target?.deviceName
+                ) { err ->
                     runOnUiThread { Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show() }
                 }
             }
@@ -711,6 +794,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+                updateOnlineFileTargets(snap.onlineFileTargets)
                 val pillLp = binding.statusPill.layoutParams as? android.view.ViewGroup.MarginLayoutParams
                 if (pillLp != null) {
                     val endMarginPx = if (showReconnect) (8 * resources.displayMetrics.density).toInt() else 0

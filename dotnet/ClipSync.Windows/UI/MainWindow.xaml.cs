@@ -37,6 +37,8 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<FileTransferItem> _files = [];
     private readonly ObservableCollection<DiscoveredLanDevice> _lanDevices = [];
     private readonly ObservableCollection<RelayPeerDisplayItem> _relayPeers = [];
+    private List<FileTargetDevice> _onlineFileTargets = [];
+    private string _selectedFileTargetId = string.Empty;
     private readonly DispatcherTimer _historySearchDebounceTimer;
     private readonly DispatcherTimer _historyPruneTimer;
     private CancellationTokenSource? _historyQueryCts;
@@ -60,7 +62,8 @@ public partial class MainWindow : Window
     public event Action<bool>? AutoStartChanged;
     public event Action<bool, string>? QuickPopupConfigChanged;
     public event Action<SyncHistoryItem>? HistoryRecopyRequested;
-    public event Action<IReadOnlyList<string>>? FilesSendRequested;
+    public event Action<IReadOnlyList<string>, FileTargetDevice?>? FilesSendRequested;
+    public event Action<string>? FileTargetSelected;
     public event Action<string>? FileCancelRequested;
     public event Action? ScanLanDevicesRequested;
     public event Action<DiscoveredLanDevice>? ConnectLanDeviceRequested;
@@ -149,6 +152,7 @@ public partial class MainWindow : Window
             StatusHalo.Fill = new SolidColorBrush(haloColor);
 
             UpdateRelayStatusIndicators(snapshot);
+            UpdateOnlineFileTargets(snapshot.OnlineFileTargets ?? []);
 
             _currentGroupId = snapshot.GroupId;
             GroupIdText.Text = string.IsNullOrWhiteSpace(snapshot.GroupId) ? "-" : snapshot.GroupId;
@@ -524,6 +528,8 @@ public partial class MainWindow : Window
         Dispatcher.Invoke(() =>
         {
             LoadPairingSettings(settings);
+            _selectedFileTargetId = settings.LastFileTargetDeviceId ?? string.Empty;
+            RebuildFileTargetSelector();
             _loadingSettingsForm = true;
             try
             {
@@ -740,13 +746,13 @@ public partial class MainWindow : Window
     {
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
-            Title = "选择要发送到手机的文件",
+            Title = "选择要发送的文件",
             Multiselect = true,
             CheckFileExists = true
         };
         if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
         {
-            DispatchFilesToSend(dlg.FileNames);
+            DispatchFilesToSend(dlg.FileNames, promptWhenMultipleTargets: false);
         }
     }
 
@@ -770,7 +776,7 @@ public partial class MainWindow : Window
         if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is not string[] dropped || dropped.Length == 0) return;
 
         NavFiles.IsChecked = true;
-        DispatchFilesToSend(dropped);
+        DispatchFilesToSend(dropped, promptWhenMultipleTargets: true);
         e.Handled = true;
     }
 
@@ -791,7 +797,7 @@ public partial class MainWindow : Window
         ResetFileDropVisual();
         if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is string[] dropped && dropped.Length > 0)
         {
-            DispatchFilesToSend(dropped);
+            DispatchFilesToSend(dropped, promptWhenMultipleTargets: true);
         }
         e.Handled = true;
     }
@@ -802,7 +808,144 @@ public partial class MainWindow : Window
         FileDropDash.Stroke = new SolidColorBrush(MediaColor.FromRgb(203, 213, 225));
     }
 
-    private void DispatchFilesToSend(string[] rawPaths)
+    private void UpdateOnlineFileTargets(IReadOnlyList<FileTargetDevice> targets)
+    {
+        _onlineFileTargets = targets.ToList();
+        if (_onlineFileTargets.Count > 0 &&
+            !_onlineFileTargets.Any(t => string.Equals(t.DeviceId, _selectedFileTargetId, StringComparison.Ordinal)))
+        {
+            _selectedFileTargetId = _onlineFileTargets[0].DeviceId;
+        }
+        RebuildFileTargetSelector();
+    }
+
+    private void RebuildFileTargetSelector()
+    {
+        if (_onlineFileTargets.Count == 1)
+        {
+            var only = _onlineFileTargets[0];
+            FileTargetSelectorCard.Visibility = Visibility.Collapsed;
+            FileDropSubtitleText.Text = only.HasLan
+                ? $"将优先经局域网直连发给 {only.DeviceName}（跨网自动中转 · 无文件大小上限）"
+                : $"将经跨网中转发给 {only.DeviceName} · 端到端加密流式传输 · 无文件大小上限";
+            return;
+        }
+
+        if (_onlineFileTargets.Count == 0)
+        {
+            FileTargetSelectorCard.Visibility = Visibility.Collapsed;
+            FileDropSubtitleText.Text = "端到端逐块加密流式传输 · 优先局域网直连，跨网自动中转 · 无文件大小上限";
+            return;
+        }
+
+        FileTargetSelectorCard.Visibility = Visibility.Visible;
+        FileDropSubtitleText.Text = "端到端逐块加密流式传输 · 仅发给下方选定设备，不广播打扰其他在线设备";
+        FileTargetChipsPanel.Children.Clear();
+
+        foreach (var device in _onlineFileTargets)
+        {
+            var isSelected = string.Equals(device.DeviceId, _selectedFileTargetId, StringComparison.Ordinal);
+            var chip = BuildFileTargetChip(device, isSelected);
+            FileTargetChipsPanel.Children.Add(chip);
+        }
+    }
+
+    private System.Windows.Controls.Button BuildFileTargetChip(FileTargetDevice device, bool isSelected)
+    {
+        var contentPanel = new StackPanel
+        {
+            Orientation = System.Windows.Controls.Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        contentPanel.Children.Add(new TextBlock
+        {
+            Text = device.PlatformGlyph,
+            FontFamily = new System.Windows.Media.FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+            FontSize = 11.5,
+            Foreground = new SolidColorBrush(isSelected
+                ? MediaColor.FromRgb(4, 120, 87)
+                : MediaColor.FromRgb(100, 116, 139)),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 5, 0)
+        });
+        contentPanel.Children.Add(new TextBlock
+        {
+            Text = device.DeviceName,
+            FontSize = 12,
+            FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Medium,
+            Foreground = new SolidColorBrush(isSelected
+                ? MediaColor.FromRgb(4, 120, 87)
+                : MediaColor.FromRgb(30, 41, 59)),
+            VerticalAlignment = VerticalAlignment.Center,
+            MaxWidth = 140,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        contentPanel.Children.Add(new Border
+        {
+            Background = new SolidColorBrush(device.HasLan
+                ? MediaColor.FromRgb(220, 244, 236)
+                : MediaColor.FromRgb(235, 245, 255)),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(5, 1, 5, 1),
+            Margin = new Thickness(6, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = device.ChannelBadgeText,
+                FontSize = 10,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(device.HasLan
+                    ? MediaColor.FromRgb(4, 120, 87)
+                    : MediaColor.FromRgb(29, 78, 216))
+            }
+        });
+
+        var border = new Border
+        {
+            Background = new SolidColorBrush(isSelected
+                ? MediaColor.FromRgb(236, 250, 245)
+                : MediaColor.FromRgb(248, 250, 252)),
+            BorderBrush = new SolidColorBrush(isSelected
+                ? MediaColor.FromRgb(0, 179, 134)
+                : MediaColor.FromRgb(226, 232, 240)),
+            BorderThickness = new Thickness(isSelected ? 1.3 : 1),
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(9, 4, 8, 4),
+            Child = contentPanel
+        };
+
+        var btn = new System.Windows.Controls.Button
+        {
+            Content = border,
+            Margin = new Thickness(0, 2, 6, 2),
+            Padding = new Thickness(0),
+            Background = System.Windows.Media.Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Cursor = System.Windows.Input.Cursors.Hand,
+            FocusVisualStyle = null,
+            ToolTip = device.SubtitleText
+        };
+        var tpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+        tpl.VisualTree = new FrameworkElementFactory(typeof(ContentPresenter));
+        btn.Template = tpl;
+        btn.Click += (_, _) =>
+        {
+            _selectedFileTargetId = device.DeviceId;
+            RebuildFileTargetSelector();
+            FileTargetSelected?.Invoke(device.DeviceId);
+        };
+        return btn;
+    }
+
+    private FileTargetDevice? ResolveSelectedFileTarget()
+    {
+        if (_onlineFileTargets.Count == 0) return null;
+        if (_onlineFileTargets.Count == 1) return _onlineFileTargets[0];
+        return _onlineFileTargets.FirstOrDefault(t => string.Equals(t.DeviceId, _selectedFileTargetId, StringComparison.Ordinal))
+               ?? _onlineFileTargets[0];
+    }
+
+    private void DispatchFilesToSend(string[] rawPaths, bool promptWhenMultipleTargets)
     {
         var filesOnly = rawPaths.Where(File.Exists).ToList();
         if (filesOnly.Count == 0)
@@ -811,10 +954,34 @@ public partial class MainWindow : Window
             return;
         }
 
+        FileTargetDevice? target;
+        if (promptWhenMultipleTargets && _onlineFileTargets.Count >= 2)
+        {
+            var summary = filesOnly.Count == 1
+                ? $"将加密发送 {Path.GetFileName(filesOnly[0])}"
+                : $"将加密发送 {filesOnly.Count} 个文件";
+            var picker = new FileTargetPickerWindow(_onlineFileTargets, _selectedFileTargetId, summary)
+            {
+                Owner = this
+            };
+            if (picker.ShowDialog() != true || picker.SelectedDevice is null)
+                return;
+
+            target = picker.SelectedDevice;
+            _selectedFileTargetId = target.DeviceId;
+            RebuildFileTargetSelector();
+            FileTargetSelected?.Invoke(target.DeviceId);
+        }
+        else
+        {
+            target = ResolveSelectedFileTarget();
+        }
+
+        var targetHint = target is not null ? $"给 {target.DeviceName} " : string.Empty;
         ShowNotice(filesOnly.Count == 1
-            ? $"正在加密发送 {Path.GetFileName(filesOnly[0])}..."
-            : $"正在加密发送 {filesOnly.Count} 个文件...");
-        FilesSendRequested?.Invoke(filesOnly);
+            ? $"正在加密发送{targetHint}{Path.GetFileName(filesOnly[0])}..."
+            : $"正在加密发送{targetHint}{filesOnly.Count} 个文件...");
+        FilesSendRequested?.Invoke(filesOnly, target);
     }
 
     private void OnClearFilesClick(object sender, RoutedEventArgs e)
@@ -1356,7 +1523,10 @@ public partial class MainWindow : Window
             TakeOverSystemWinV = TakeOverWinVCheck.IsChecked == true,
             AlternatePopupShortcut = ReadSelectedAlternateShortcut(),
             QuickPopupLeft = _settings.QuickPopupLeft,
-            QuickPopupTop = _settings.QuickPopupTop
+            QuickPopupTop = _settings.QuickPopupTop,
+            LastFileTargetDeviceId = string.IsNullOrWhiteSpace(_selectedFileTargetId)
+                ? _settings.LastFileTargetDeviceId
+                : _selectedFileTargetId
         };
 
         SettingsSaved?.Invoke(updated);

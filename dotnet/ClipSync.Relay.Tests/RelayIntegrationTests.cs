@@ -303,6 +303,103 @@ public class RelayIntegrationTests
         Assert.Equal("android-1", cancelReceived.ActorId);
     }
 
+    [Fact]
+    public async Task StreamingFileTransfer_TargetedPointToPoint_ForwardsOnlyToTargetDevice()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        var keys = SyncCrypto.DeriveKeys("p2p-file-target-integration-key-01");
+
+        await using var sender = await ConnectAndAuthAsync(factory, keys, "win-1", "WorkPC", ProtocolConstants.PlatformWindows);
+        await using var target = await ConnectAndAuthAsync(factory, keys, "android-target", "TargetPhone", ProtocolConstants.PlatformAndroid);
+        await using var bystander = await ConnectAndAuthAsync(factory, keys, "android-other", "OtherPhone", ProtocolConstants.PlatformAndroid);
+
+        await Task.Delay(50);
+
+        var rawFile = RandomNumberGenerator.GetBytes(300 * 1024); // 2 chunks
+        var chunkSize = ProtocolConstants.FileStreamChunkSizeBytes;
+        var totalChunks = (rawFile.Length + chunkSize - 1) / chunkSize;
+        var transferId = EventIdGenerator.Next();
+        var baseNonce = SyncCrypto.GenerateStreamBaseNonce();
+
+        var meta = new FileStreamMeta(
+            transferId, "win-1", "WorkPC", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            "direct-only.bin", "application/octet-stream", rawFile.Length, chunkSize, totalChunks);
+        var offer = FileOfferMessage.Create(
+            transferId, "win-1", meta.Ts, rawFile.Length, chunkSize, totalChunks,
+            Convert.ToBase64String(baseNonce),
+            Convert.ToBase64String(SyncCrypto.EncryptFileMeta(keys, baseNonce, meta)),
+            excludeDeviceIds: null,
+            targetDeviceIds: ["android-target"]);
+
+        await sender.Conn.SendControlAsync(offer, CancellationToken.None);
+
+        // Target receives offer
+        var receivedOffer = await ExpectControlAsync<FileOfferMessage>(target.Conn, "file_offer");
+        Assert.Equal(transferId, receivedOffer.TransferId);
+        Assert.Equal(["android-target"], receivedOffer.TargetDeviceIds);
+
+        // Stream chunks & done
+        using var sendHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        for (long i = 0; i < totalChunks; i++)
+        {
+            var offset = (int)(i * chunkSize);
+            var len = Math.Min(chunkSize, rawFile.Length - offset);
+            var isFinal = i == totalChunks - 1;
+            sendHash.AppendData(rawFile, offset, len);
+
+            var cipher = SyncCrypto.EncryptFileChunk(keys, baseNonce, transferId, "win-1", i, isFinal, rawFile.AsSpan(offset, len));
+            var frame = FileStreamCodec.EncodeChunkFrame(new FileChunkHeader(transferId, "win-1", i, isFinal), cipher);
+            await sender.Conn.SendBinaryAsync(frame, CancellationToken.None);
+
+            var bin = await ReceiveFirstBinaryAsync(target.Conn, 5000);
+            Assert.NotNull(bin);
+            Assert.Equal(i, FileStreamCodec.DecodeChunkFrame(bin!).Header.ChunkIndex);
+        }
+
+        var sha = Convert.ToHexString(sendHash.GetHashAndReset()).ToLowerInvariant();
+        var doneMsg = FileDoneMessage.Create(
+            transferId, "win-1", rawFile.Length, totalChunks,
+            Convert.ToBase64String(SyncCrypto.EncryptFileFinal(keys, baseNonce, "win-1", new FileStreamFinal(transferId, rawFile.Length, totalChunks, sha))));
+        await sender.Conn.SendControlAsync(doneMsg, CancellationToken.None);
+        var receivedDone = await ExpectControlAsync<FileDoneMessage>(target.Conn, "file_done");
+        Assert.Equal(transferId, receivedDone.TransferId);
+
+        // Also test targeted cancel (without explicit cancel.TargetDeviceId) respects cached target route
+        var cancelTransferId = EventIdGenerator.Next();
+        var cancelOffer = FileOfferMessage.Create(
+            cancelTransferId, "win-1", meta.Ts, rawFile.Length, chunkSize, totalChunks,
+            Convert.ToBase64String(baseNonce),
+            Convert.ToBase64String(SyncCrypto.EncryptFileMeta(keys, baseNonce, meta with { TransferId = cancelTransferId })),
+            targetDeviceIds: ["android-target"]);
+        await sender.Conn.SendControlAsync(cancelOffer, CancellationToken.None);
+        _ = await ExpectControlAsync<FileOfferMessage>(target.Conn, "file_offer");
+
+        await sender.Conn.SendControlAsync(
+            FileCancelMessage.Create(cancelTransferId, "win-1", "win-1", targetDeviceId: null, reason: "取消"),
+            CancellationToken.None);
+        var receivedCancel = await ExpectControlAsync<FileCancelMessage>(target.Conn, "file_cancel");
+        Assert.Equal(cancelTransferId, receivedCancel.TransferId);
+
+        // Bystander must receive ZERO file frames/control messages (immediately receives pong to its ping)
+        await bystander.Conn.SendControlAsync(PingMessage.Create(88, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), CancellationToken.None);
+        while (true)
+        {
+            var msg = await bystander.Conn.ReceiveMessageAsync(3000, CancellationToken.None);
+            Assert.NotNull(msg);
+            Assert.NotEqual(WebSocketMessageType.Binary, msg!.Value.MessageType);
+            var type = ControlMessageParser.PeekType(msg.Value.AsUtf8Text());
+            Assert.NotEqual("file_offer", type);
+            Assert.NotEqual("file_done", type);
+            Assert.NotEqual("file_cancel", type);
+            if (type == "pong")
+            {
+                var pong = ControlMessageParser.Deserialize<PongMessage>(msg.Value.AsUtf8Text());
+                Assert.Equal(88, pong.Seq);
+                break;
+            }
+        }
+    }
+
     private sealed record ConnectedPeer(WebSocketConnection Conn, AuthOkMessage AuthOk) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Conn.DisposeAsync();

@@ -4,6 +4,13 @@ using ClipSync.Protocol.Wire;
 
 namespace ClipSync.Relay.Hub;
 
+/// <summary>
+/// 单次文件流式传输的定向路由缓存（允许的目标集合与排除集合）。
+/// </summary>
+public sealed record FileTransferRoute(
+    HashSet<string>? Targets,
+    HashSet<string>? Excludes);
+
 public sealed class RelayPeerSession : IAsyncDisposable
 {
     public string SessionId { get; } = Guid.NewGuid().ToString("N")[..12];
@@ -14,6 +21,7 @@ public sealed class RelayPeerSession : IAsyncDisposable
     public WebSocketConnection Connection { get; }
     public ChunkReassembler Reassembler { get; } = new();
     public ConcurrentDictionary<string, HashSet<string>> EventExcludes { get; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, FileTransferRoute> FileRoutes { get; } = new(StringComparer.Ordinal);
 
     public RelayPeerSession(string groupId, string deviceId, string deviceName, string platform, WebSocketConnection connection)
     {
@@ -141,6 +149,7 @@ public sealed class GroupRoomManager
         if (removed)
         {
             session.EventExcludes.Clear();
+            session.FileRoutes.Clear();
             await BroadcastPeersAsync(room, excludeDeviceId: null, CancellationToken.None).ConfigureAwait(false);
         }
     }
@@ -152,13 +161,20 @@ public sealed class GroupRoomManager
         FileOfferMessage offer,
         CancellationToken ct)
     {
-        if (offer.ExcludeDeviceIds is { Count: > 0 })
-            sender.EventExcludes[offer.TransferId] = new HashSet<string>(offer.ExcludeDeviceIds, StringComparer.Ordinal);
-        else
-            sender.EventExcludes.TryRemove(offer.TransferId, out _);
+        var targetSet = offer.TargetDeviceIds is { Count: > 0 }
+            ? new HashSet<string>(offer.TargetDeviceIds, StringComparer.Ordinal)
+            : null;
+        var excludeSet = offer.ExcludeDeviceIds is { Count: > 0 }
+            ? new HashSet<string>(offer.ExcludeDeviceIds, StringComparer.Ordinal)
+            : null;
 
-        sender.EventExcludes.TryGetValue(offer.TransferId, out var excludes);
-        var targets = GetForwardTargets(room, sender.DeviceId, excludes);
+        if (targetSet is not null || excludeSet is not null)
+            sender.FileRoutes[offer.TransferId] = new FileTransferRoute(targetSet, excludeSet);
+        else
+            sender.FileRoutes.TryRemove(offer.TransferId, out _);
+
+        sender.FileRoutes.TryGetValue(offer.TransferId, out var route);
+        var targets = GetFileForwardTargets(room, sender.DeviceId, route);
 
         foreach (var target in targets)
         {
@@ -181,8 +197,8 @@ public sealed class GroupRoomManager
         FileChunkHeader header,
         CancellationToken ct)
     {
-        sender.EventExcludes.TryGetValue(header.TransferId, out var excludes);
-        var targets = GetForwardTargets(room, sender.DeviceId, excludes);
+        sender.FileRoutes.TryGetValue(header.TransferId, out var route);
+        var targets = GetFileForwardTargets(room, sender.DeviceId, route);
 
         foreach (var target in targets)
         {
@@ -206,8 +222,8 @@ public sealed class GroupRoomManager
         FileDoneMessage done,
         CancellationToken ct)
     {
-        sender.EventExcludes.TryRemove(done.TransferId, out var excludes);
-        var targets = GetForwardTargets(room, sender.DeviceId, excludes);
+        sender.FileRoutes.TryRemove(done.TransferId, out var route);
+        var targets = GetFileForwardTargets(room, sender.DeviceId, route);
 
         foreach (var target in targets)
         {
@@ -258,7 +274,7 @@ public sealed class GroupRoomManager
         FileCancelMessage cancel,
         CancellationToken ct)
     {
-        from.EventExcludes.TryRemove(cancel.TransferId, out var excludes);
+        from.FileRoutes.TryRemove(cancel.TransferId, out var route);
 
         List<RelayPeerSession> targets;
         if (!string.IsNullOrWhiteSpace(cancel.TargetDeviceId))
@@ -276,7 +292,7 @@ public sealed class GroupRoomManager
         }
         else
         {
-            targets = GetForwardTargets(room, from.DeviceId, excludes);
+            targets = GetFileForwardTargets(room, from.DeviceId, route);
         }
 
         foreach (var target in targets)
@@ -293,17 +309,18 @@ public sealed class GroupRoomManager
         }
     }
 
-    private static List<RelayPeerSession> GetForwardTargets(
+    private static List<RelayPeerSession> GetFileForwardTargets(
         GroupRoom room,
         string senderDeviceId,
-        HashSet<string>? excludes)
+        FileTransferRoute? route)
     {
         lock (room.Gate)
         {
             room.LastActivityUtc = DateTimeOffset.UtcNow;
             return room.Peers.Values
                 .Where(p => !string.Equals(p.DeviceId, senderDeviceId, StringComparison.Ordinal) &&
-                            (excludes is null || !excludes.Contains(p.DeviceId)))
+                            (route?.Targets is not { Count: > 0 } || route.Targets.Contains(p.DeviceId)) &&
+                            (route?.Excludes is not { Count: > 0 } || !route.Excludes.Contains(p.DeviceId)))
                 .ToList();
         }
     }

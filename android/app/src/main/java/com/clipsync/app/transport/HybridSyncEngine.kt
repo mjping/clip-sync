@@ -64,6 +64,20 @@ enum class RelayStatusLevel {
     Error
 }
 
+/**
+ * 文件定向发送的可选在线目标设备（已合并局域网直连与中转在线通道并按设备去重）。
+ */
+data class FileTargetDevice(
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String,
+    val hasLan: Boolean,
+    val hasRelay: Boolean
+) {
+    val channelBadgeText: String
+        get() = if (hasLan) "局域网" else "中转"
+}
+
 data class SyncStatusSnapshot(
     val level: StatusLevel,
     val summaryText: String,
@@ -72,7 +86,8 @@ data class SyncStatusSnapshot(
     val relayLevel: RelayStatusLevel = RelayStatusLevel.Disabled,
     val relayBadgeText: String = "未开启",
     val relayDetailText: String = "未开启跨网中转（仅局域网直连）",
-    val relayPeers: List<PeerInfo> = emptyList()
+    val relayPeers: List<PeerInfo> = emptyList(),
+    val onlineFileTargets: List<FileTargetDevice> = emptyList()
 )
 
 class HybridSyncEngine(
@@ -336,25 +351,101 @@ class HybridSyncEngine(
         scope.launch { publishLocalCaptureSuspend(captured) }
     }
 
-    fun sendLocalFile(source: LocalFileSource, onResult: ((String?) -> Unit)? = null) {
+    fun getOnlineFileTargets(): List<FileTargetDevice> = buildOnlineFileTargets()
+
+    fun sendLocalFile(
+        source: LocalFileSource,
+        targetDeviceId: String? = null,
+        targetDeviceName: String? = null,
+        onResult: ((String?) -> Unit)? = null
+    ) {
         scope.launch {
-            val err = fileStreamManager.sendFile(source)
+            val err = fileStreamManager.sendFile(source, targetDeviceId, targetDeviceName)
             onResult?.invoke(err)
         }
     }
 
-    fun sendLocalFiles(sources: List<LocalFileSource>, onError: ((String) -> Unit)? = null) {
+    fun sendLocalFiles(
+        sources: List<LocalFileSource>,
+        targetDeviceId: String? = null,
+        targetDeviceName: String? = null,
+        onError: ((String) -> Unit)? = null
+    ) {
         if (sources.isEmpty()) return
         scope.launch {
             for (source in sources) {
-                val err = fileStreamManager.sendFile(source)
+                val err = fileStreamManager.sendFile(source, targetDeviceId, targetDeviceName)
                 if (err != null) onError?.invoke(err)
             }
         }
     }
 
-    suspend fun sendLocalFileSuspend(source: LocalFileSource): String? =
-        fileStreamManager.sendFile(source)
+    suspend fun sendLocalFileSuspend(
+        source: LocalFileSource,
+        targetDeviceId: String? = null,
+        targetDeviceName: String? = null
+    ): String? =
+        fileStreamManager.sendFile(source, targetDeviceId, targetDeviceName)
+
+    private fun buildOnlineFileTargets(): List<FileTargetDevice> {
+        val localDeviceId = configStore.current.deviceId
+        val merged = LinkedHashMap<String, FileTargetDevice>()
+
+        for ((ep, client) in lanClients) {
+            if (!client.isReady) continue
+            for (p in client.peers) {
+                if (p.deviceId == localDeviceId) continue
+                merged[p.deviceId] = FileTargetDevice(
+                    deviceId = p.deviceId,
+                    deviceName = p.deviceName.ifBlank { p.deviceId },
+                    platform = p.platform.ifBlank { ProtocolConstants.PLATFORM_WINDOWS },
+                    hasLan = true,
+                    hasRelay = false
+                )
+            }
+            if (client.peers.isEmpty()) {
+                val matched = rawScannedDevices.values.firstOrNull { it.endpoint == ep && it.deviceId != localDeviceId }
+                if (matched != null) {
+                    merged[matched.deviceId] = FileTargetDevice(
+                        deviceId = matched.deviceId,
+                        deviceName = matched.deviceName.ifBlank { matched.deviceId },
+                        platform = matched.platform.ifBlank { ProtocolConstants.PLATFORM_WINDOWS },
+                        hasLan = true,
+                        hasRelay = false
+                    )
+                }
+            }
+        }
+
+        val relay = relayClient
+        if (relay != null && relay.isReady) {
+            for (p in relay.peers) {
+                if (p.deviceId == localDeviceId) continue
+                val name = p.deviceName.ifBlank { p.deviceId }
+                val platform = p.platform.ifBlank { ProtocolConstants.PLATFORM_WINDOWS }
+                val existing = merged[p.deviceId]
+                if (existing != null) {
+                    merged[p.deviceId] = existing.copy(
+                        deviceName = if (existing.deviceName == existing.deviceId) name else existing.deviceName,
+                        hasRelay = true
+                    )
+                } else {
+                    merged[p.deviceId] = FileTargetDevice(
+                        deviceId = p.deviceId,
+                        deviceName = name,
+                        platform = platform,
+                        hasLan = false,
+                        hasRelay = true
+                    )
+                }
+            }
+        }
+
+        return merged.values.sortedWith(
+            compareByDescending<FileTargetDevice> { it.hasLan }
+                .thenBy { it.deviceName.lowercase() }
+        )
+    }
 
     fun cancelFileTransfer(transferId: String) {
         fileStreamManager.cancelTransfer(transferId)
@@ -910,12 +1001,13 @@ class HybridSyncEngine(
         val readyLan = lanClients.values.filter { it.isReady }
         val relay = relayClient
         val relayPeers = relay?.peers ?: emptyList()
+        val onlineTargets = buildOnlineFileTargets()
         val (relayLevel, relayBadge, relayDetail) = computeRelayStatus(relay, config.effectiveRelayUrl)
 
         if (!config.syncEnabled) {
             _status.value = SyncStatusSnapshot(
                 StatusLevel.Paused, "同步已暂停", "点击恢复即可继续同步", derived.groupId,
-                relayLevel, relayBadge, relayDetail, relayPeers
+                relayLevel, relayBadge, relayDetail, relayPeers, onlineTargets
             )
             return
         }
@@ -923,7 +1015,7 @@ class HybridSyncEngine(
         if (relay?.state == WsClientState.AuthFailed) {
             _status.value = SyncStatusSnapshot(
                 StatusLevel.Error, "中转认证失败", relay.lastError, derived.groupId,
-                relayLevel, relayBadge, relayDetail, relayPeers
+                relayLevel, relayBadge, relayDetail, relayPeers, onlineTargets
             )
             return
         }
@@ -944,7 +1036,8 @@ class HybridSyncEngine(
                 relayLevel,
                 relayBadge,
                 relayDetail,
-                relayPeers
+                relayPeers,
+                onlineTargets
             )
             return
         }
@@ -961,7 +1054,8 @@ class HybridSyncEngine(
                     relayLevel,
                     relayBadge,
                     relayDetail,
-                    relayPeers
+                    relayPeers,
+                    onlineTargets
                 )
             } else {
                 _status.value = SyncStatusSnapshot(
@@ -972,7 +1066,8 @@ class HybridSyncEngine(
                     relayLevel,
                     relayBadge,
                     relayDetail,
-                    relayPeers
+                    relayPeers,
+                    onlineTargets
                 )
             }
             return

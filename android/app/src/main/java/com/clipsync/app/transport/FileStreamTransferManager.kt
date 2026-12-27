@@ -64,7 +64,11 @@ class FileStreamTransferManager(
     private val outgoing = ConcurrentHashMap<String, OutgoingSession>()
     private val incoming = ConcurrentHashMap<String, IncomingSession>()
 
-    suspend fun sendFile(source: LocalFileSource): String? {
+    suspend fun sendFile(
+        source: LocalFileSource,
+        targetDeviceId: String? = null,
+        targetDeviceName: String? = null
+    ): String? {
         val derived = getKeys() ?: run {
             source.closeQuietly()
             return "尚未配对，请先扫码连接电脑"
@@ -75,6 +79,14 @@ class FileStreamTransferManager(
             source.closeQuietly()
             return "无法发送空文件：${source.fileName}"
         }
+
+        val normalizedTargetId = targetDeviceId?.trim()?.takeIf { it.isNotBlank() }
+        val targetDisplayName = if (normalizedTargetId == null) {
+            null
+        } else {
+            targetDeviceName?.trim()?.takeIf { it.isNotBlank() } ?: normalizedTargetId
+        }
+        val peerDisplayLabel = if (targetDisplayName != null) "发给 $targetDisplayName" else localDeviceName
 
         val nowMs = System.currentTimeMillis()
         val transferId = EventIdGenerator.next(nowMs)
@@ -107,11 +119,11 @@ class FileStreamTransferManager(
                 isIncoming = false,
                 fileName = source.fileName,
                 mime = source.mime,
-                senderName = localDeviceName,
+                senderName = peerDisplayLabel,
                 localUri = source.localUri,
                 byteSize = totalBytes,
                 transportLabel = "准备中",
-                statusLabel = "等待对端响应...",
+                statusLabel = if (targetDisplayName != null) "等待 $targetDisplayName 响应..." else "等待对端响应...",
                 isError = false,
                 isInProgress = true
             )
@@ -122,14 +134,24 @@ class FileStreamTransferManager(
         val lanPeerIds = lanChannels.flatMap { it.peerIds }.toSet()
         val relayPeerIds = relayChannel?.peerIds?.toSet() ?: emptySet()
 
-        if (lanPeerIds.isEmpty() && relayPeerIds.isEmpty()) {
+        var targetedLanChannel: StreamTransportChannel? = null
+        var relayHasTarget = false
+        if (normalizedTargetId != null) {
+            targetedLanChannel = lanChannels.firstOrNull { normalizedTargetId in it.peerIds }
+            relayHasTarget = relayChannel != null && normalizedTargetId in relayPeerIds
+            if (targetedLanChannel == null && !relayHasTarget) {
+                source.closeQuietly()
+                fileTransferStore.markFailed(transferId, "离线", "目标设备 $targetDisplayName 未在线")
+                return "目标设备 $targetDisplayName 未在线，未能发送 ${source.fileName}"
+            }
+        } else if (lanPeerIds.isEmpty() && relayPeerIds.isEmpty()) {
             source.closeQuietly()
             fileTransferStore.markFailed(transferId, "离线", "无在线设备，发送失败")
-            return "当前无在线电脑，未能发送 ${source.fileName}"
+            return "当前无在线设备，未能发送 ${source.fileName}"
         }
 
         val transferJob = Job(currentCoroutineContext()[Job])
-        val session = OutgoingSession(transferId, totalChunks, transferJob)
+        val session = OutgoingSession(transferId, totalChunks, transferJob, normalizedTargetId)
         outgoing[transferId] = session
 
         var activeChannels: List<StreamTransportChannel> = emptyList()
@@ -138,66 +160,94 @@ class FileStreamTransferManager(
 
         try {
             return withContext(Dispatchers.IO + transferJob) {
-                // Phase 1: Offer negotiation (LAN first, Relay for non-LAN or failover)
-                val offeredChannelIds = linkedSetOf<String>()
-                for (ch in lanChannels) {
-                    offeredChannelIds.add(ch.channelId)
-                    session.registerOfferedChannel(ch)
-                    val offerJson = ProtocolJson.encode(
-                        FileOfferMessage(
-                            transferId = transferId,
-                            senderId = localDeviceId,
-                            ts = nowMs,
-                            totalBytes = totalBytes,
-                            chunkSize = chunkSize,
-                            totalChunks = totalChunks,
-                            baseNonce = baseNonceB64,
-                            encryptedMeta = encryptedMetaB64,
-                            excludeDeviceIds = null
+                // Phase 1: Offer negotiation (point-to-point when targetDeviceId is specified; LAN first with Relay failover)
+                if (normalizedTargetId != null) {
+                    val targetIds = listOf(normalizedTargetId)
+                    if (targetedLanChannel != null) {
+                        session.registerOfferedChannel(targetedLanChannel)
+                        val offerJson = ProtocolJson.encode(
+                            FileOfferMessage(
+                                transferId = transferId,
+                                senderId = localDeviceId,
+                                ts = nowMs,
+                                totalBytes = totalBytes,
+                                chunkSize = chunkSize,
+                                totalChunks = totalChunks,
+                                baseNonce = baseNonceB64,
+                                encryptedMeta = encryptedMetaB64,
+                                excludeDeviceIds = null,
+                                targetDeviceIds = targetIds
+                            )
                         )
-                    )
-                    ch.sendText(offerJson)
-                }
+                        targetedLanChannel.sendText(offerJson)
+                        session.waitForOfferResponses(1, ProtocolConstants.FILE_OFFER_LAN_TIMEOUT_MS)
 
-                var offeredPeerCount = lanPeerIds.size
-                val hasNonLanRelayPeers = relayChannel != null && relayPeerIds.any { it !in lanPeerIds }
-                if (relayChannel != null && (lanChannels.isEmpty() || hasNonLanRelayPeers)) {
-                    offeredChannelIds.add(relayChannel.channelId)
-                    session.registerOfferedChannel(relayChannel)
-                    val excludes = lanPeerIds.toList().takeIf { it.isNotEmpty() }
-                    val offerJson = ProtocolJson.encode(
-                        FileOfferMessage(
-                            transferId = transferId,
-                            senderId = localDeviceId,
-                            ts = nowMs,
-                            totalBytes = totalBytes,
-                            chunkSize = chunkSize,
-                            totalChunks = totalChunks,
-                            baseNonce = baseNonceB64,
-                            encryptedMeta = encryptedMetaB64,
-                            excludeDeviceIds = excludes
-                        )
-                    )
-                    relayChannel.sendText(offerJson)
-                    offeredPeerCount = (lanPeerIds + relayPeerIds).size
-                }
-
-                val initialOfferTimeout = if (lanChannels.isNotEmpty()) {
-                    ProtocolConstants.FILE_OFFER_LAN_TIMEOUT_MS
-                } else {
-                    ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS
-                }
-                session.waitForOfferResponses(offeredPeerCount, initialOfferTimeout)
-
-                if (lanChannels.isNotEmpty() && relayChannel != null) {
-                    val responded = session.getRespondedPeerIds()
-                    val missingLanPeers = lanPeerIds.filter { it !in responded && it in relayPeerIds }
-                    if (missingLanPeers.isNotEmpty()) {
-                        if (offeredChannelIds.add(relayChannel.channelId)) {
+                        if (session.acceptedReceiverCount == 0 && !session.wasExplicitlyRejected && relayHasTarget && relayChannel != null) {
                             session.registerOfferedChannel(relayChannel)
+                            val fallbackOfferJson = ProtocolJson.encode(
+                                FileOfferMessage(
+                                    transferId = transferId,
+                                    senderId = localDeviceId,
+                                    ts = nowMs,
+                                    totalBytes = totalBytes,
+                                    chunkSize = chunkSize,
+                                    totalChunks = totalChunks,
+                                    baseNonce = baseNonceB64,
+                                    encryptedMeta = encryptedMetaB64,
+                                    excludeDeviceIds = null,
+                                    targetDeviceIds = targetIds
+                                )
+                            )
+                            relayChannel.sendText(fallbackOfferJson)
+                            session.waitForAnyAccept(ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS)
                         }
-                        val excludes = responded.toList().takeIf { it.isNotEmpty() }
-                        val fallbackOfferJson = ProtocolJson.encode(
+                    } else if (relayHasTarget && relayChannel != null) {
+                        session.registerOfferedChannel(relayChannel)
+                        val offerJson = ProtocolJson.encode(
+                            FileOfferMessage(
+                                transferId = transferId,
+                                senderId = localDeviceId,
+                                ts = nowMs,
+                                totalBytes = totalBytes,
+                                chunkSize = chunkSize,
+                                totalChunks = totalChunks,
+                                baseNonce = baseNonceB64,
+                                encryptedMeta = encryptedMetaB64,
+                                excludeDeviceIds = null,
+                                targetDeviceIds = targetIds
+                            )
+                        )
+                        relayChannel.sendText(offerJson)
+                        session.waitForOfferResponses(1, ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS)
+                    }
+                } else {
+                    val offeredChannelIds = linkedSetOf<String>()
+                    for (ch in lanChannels) {
+                        offeredChannelIds.add(ch.channelId)
+                        session.registerOfferedChannel(ch)
+                        val offerJson = ProtocolJson.encode(
+                            FileOfferMessage(
+                                transferId = transferId,
+                                senderId = localDeviceId,
+                                ts = nowMs,
+                                totalBytes = totalBytes,
+                                chunkSize = chunkSize,
+                                totalChunks = totalChunks,
+                                baseNonce = baseNonceB64,
+                                encryptedMeta = encryptedMetaB64,
+                                excludeDeviceIds = null
+                            )
+                        )
+                        ch.sendText(offerJson)
+                    }
+
+                    var offeredPeerCount = lanPeerIds.size
+                    val hasNonLanRelayPeers = relayChannel != null && relayPeerIds.any { it !in lanPeerIds }
+                    if (relayChannel != null && (lanChannels.isEmpty() || hasNonLanRelayPeers)) {
+                        offeredChannelIds.add(relayChannel.channelId)
+                        session.registerOfferedChannel(relayChannel)
+                        val excludes = lanPeerIds.toList().takeIf { it.isNotEmpty() }
+                        val offerJson = ProtocolJson.encode(
                             FileOfferMessage(
                                 transferId = transferId,
                                 senderId = localDeviceId,
@@ -210,9 +260,42 @@ class FileStreamTransferManager(
                                 excludeDeviceIds = excludes
                             )
                         )
-                        relayChannel.sendText(fallbackOfferJson)
-                        val waitMs = if (session.acceptedReceiverCount > 0) 2_500L else ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS
-                        session.waitForAnyAccept(waitMs)
+                        relayChannel.sendText(offerJson)
+                        offeredPeerCount = (lanPeerIds + relayPeerIds).size
+                    }
+
+                    val initialOfferTimeout = if (lanChannels.isNotEmpty()) {
+                        ProtocolConstants.FILE_OFFER_LAN_TIMEOUT_MS
+                    } else {
+                        ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS
+                    }
+                    session.waitForOfferResponses(offeredPeerCount, initialOfferTimeout)
+
+                    if (lanChannels.isNotEmpty() && relayChannel != null) {
+                        val responded = session.getRespondedPeerIds()
+                        val missingLanPeers = lanPeerIds.filter { it !in responded && it in relayPeerIds }
+                        if (missingLanPeers.isNotEmpty()) {
+                            if (offeredChannelIds.add(relayChannel.channelId)) {
+                                session.registerOfferedChannel(relayChannel)
+                            }
+                            val excludes = responded.toList().takeIf { it.isNotEmpty() }
+                            val fallbackOfferJson = ProtocolJson.encode(
+                                FileOfferMessage(
+                                    transferId = transferId,
+                                    senderId = localDeviceId,
+                                    ts = nowMs,
+                                    totalBytes = totalBytes,
+                                    chunkSize = chunkSize,
+                                    totalChunks = totalChunks,
+                                    baseNonce = baseNonceB64,
+                                    encryptedMeta = encryptedMetaB64,
+                                    excludeDeviceIds = excludes
+                                )
+                            )
+                            relayChannel.sendText(fallbackOfferJson)
+                            val waitMs = if (session.acceptedReceiverCount > 0) 2_500L else ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS
+                            session.waitForAnyAccept(waitMs)
+                        }
                     }
                 }
 
@@ -357,7 +440,7 @@ class FileStreamTransferManager(
         } catch (ce: CancellationException) {
             sentCancelToRemote = true
             AppLogger.info("FileStream", "Send cancelled: id=$transferId, name=${source.fileName}")
-            broadcastCancel(activeChannels, transferId, localDeviceId, "发送方已取消")
+            broadcastCancel(activeChannels, transferId, localDeviceId, normalizedTargetId, "发送方已取消")
             fileTransferStore.markCancelled(transferId, "已取消", if (finalTransportLabel == "离线") "取消" else finalTransportLabel)
             if (session.locallyCancelled) return null
             throw ce
@@ -368,14 +451,14 @@ class FileStreamTransferManager(
                 return null
             }
             if (!sentCancelToRemote) {
-                broadcastCancel(activeChannels, transferId, localDeviceId, ex.message ?: "发送中断")
+                broadcastCancel(activeChannels, transferId, localDeviceId, normalizedTargetId, ex.message ?: "发送中断")
             }
             fileTransferStore.markFailed(transferId, finalTransportLabel, ex.message ?: "发送失败")
             return "${source.fileName}：${ex.message}"
         } catch (t: Throwable) {
             AppLogger.error("FileStream", "Send failed: id=$transferId, name=${source.fileName}", t)
             if (!sentCancelToRemote) {
-                broadcastCancel(activeChannels, transferId, localDeviceId, t.message ?: "发送失败")
+                broadcastCancel(activeChannels, transferId, localDeviceId, normalizedTargetId, t.message ?: "发送失败")
             }
             fileTransferStore.markFailed(transferId, finalTransportLabel, "发送失败: ${t.message}")
             return "发送失败（${source.fileName}）：${t.message}"
@@ -401,6 +484,7 @@ class FileStreamTransferManager(
         val derived = getKeys() ?: return
         val (localDeviceId, _) = getLocalDeviceInfo()
         if (offer.senderId == localDeviceId) return
+        if (!offer.targetDeviceIds.isNullOrEmpty() && localDeviceId !in offer.targetDeviceIds) return
         if (!dedup.tryMarkSeen(offer.transferId)) return
 
         val baseNonce: ByteArray
@@ -760,14 +844,20 @@ class FileStreamTransferManager(
         ch.sendText(json)
     }
 
-    private fun broadcastCancel(channels: List<StreamTransportChannel>, transferId: String, senderId: String, reason: String) {
+    private fun broadcastCancel(
+        channels: List<StreamTransportChannel>,
+        transferId: String,
+        senderId: String,
+        targetDeviceId: String?,
+        reason: String
+    ) {
         if (channels.isEmpty()) return
         val json = ProtocolJson.encode(
             FileCancelMessage(
                 transferId = transferId,
                 senderId = senderId,
                 actorId = senderId,
-                targetDeviceId = null,
+                targetDeviceId = targetDeviceId,
                 reason = reason
             )
         )
@@ -836,7 +926,8 @@ class FileStreamTransferManager(
     private class OutgoingSession(
         val transferId: String,
         val totalChunks: Long,
-        private val job: Job
+        private val job: Job,
+        private val expectedTargetDeviceId: String? = null
     ) {
         private val gate = Any()
         private val channels = LinkedHashMap<String, StreamTransportChannel>()
@@ -850,6 +941,10 @@ class FileStreamTransferManager(
 
         @Volatile
         var lastRejectReason: String? = null
+            private set
+
+        @Volatile
+        var wasExplicitlyRejected: Boolean = false
             private set
 
         @Volatile
@@ -879,10 +974,14 @@ class FileStreamTransferManager(
         }
 
         fun onAckReceived(ack: FileAckMessage, channelId: String) {
+            if (expectedTargetDeviceId != null && ack.receiverId != expectedTargetDeviceId) {
+                return
+            }
             synchronized(gate) {
                 respondedPeers.add(ack.receiverId)
                 if (!ack.accepted) {
                     lastRejectReason = ack.reason ?: "对端拒绝接收"
+                    wasExplicitlyRejected = true
                     receivers.remove(ack.receiverId)
                     notifyLocked()
                     return
@@ -900,6 +999,9 @@ class FileStreamTransferManager(
         }
 
         fun onRemoteCancel(actorId: String, reason: String) {
+            if (expectedTargetDeviceId != null && actorId != expectedTargetDeviceId) {
+                return
+            }
             synchronized(gate) {
                 respondedPeers.add(actorId)
                 if (receivers.remove(actorId) != null && receivers.isEmpty()) {

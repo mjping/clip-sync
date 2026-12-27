@@ -612,13 +612,14 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
                     <!-- Drag & Drop Hero Zone -->
                     <Grid x:Name="FileDropZone"
                           Grid.Row="0"
-                          Margin="0,0,4,14"
+                          Margin="0,0,4,12"
                           AllowDrop="True"
                           DragEnter="OnFileDropDragEnter"
                           DragOver="OnWindowDragOver"
@@ -656,7 +657,8 @@
                                                FontSize="14"
                                                FontWeight="SemiBold"
                                                Foreground="{StaticResource TextPrimaryBrush}"/>
-                                    <TextBlock Text="端到端逐块加密流式传输 · 优先局域网直连，跨网自动中转 · 无文件大小上限"
+                                    <TextBlock x:Name="FileDropSubtitleText"
+                                               Text="端到端逐块加密流式传输 · 优先局域网直连，跨网自动中转 · 无文件大小上限"
                                                FontSize="11.5"
                                                Foreground="{StaticResource TextMutedBrush}"
                                                Margin="0,3,0,0"
@@ -689,8 +691,37 @@
                                    IsHitTestVisible="False"/>
                     </Grid>
 
+                    <!-- Compact Target Device Selector (shown automatically when >= 2 online peers) -->
+                    <Border x:Name="FileTargetSelectorCard"
+                            Grid.Row="1"
+                            Visibility="Collapsed"
+                            Margin="0,0,4,10"
+                            Background="#FFFFFF"
+                            BorderBrush="#E5EAF2"
+                            BorderThickness="1"
+                            CornerRadius="12"
+                            Padding="12,8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="发送目标"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="#4B5563"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,10,0"/>
+                            <WrapPanel x:Name="FileTargetChipsPanel"
+                                       Grid.Column="1"
+                                       Orientation="Horizontal"
+                                       VerticalAlignment="Center"/>
+                        </Grid>
+                    </Border>
+
                     <!-- File Transfer List Subheader -->
-                    <Grid Grid.Row="1" Margin="2,0,4,10">
+                    <Grid Grid.Row="2" Margin="2,0,4,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
@@ -710,7 +741,7 @@
 
                     <!-- Empty Files State -->
                     <Border x:Name="EmptyFilesState"
-                            Grid.Row="2"
+                            Grid.Row="3"
                             Margin="0,2,4,2"
                             Background="{StaticResource SurfaceBrush}"
                             BorderBrush="{StaticResource BorderSubtleBrush}"
@@ -731,7 +762,7 @@
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}"
                                        HorizontalAlignment="Center"/>
-                            <TextBlock Text="直接把任意文档、安装包或图片拖进窗口即可加密发送到手机，手机发来的文件也会自动落盘在此。"
+                            <TextBlock Text="直接把任意文档、安装包或图片拖进窗口即可加密发送到在线设备，收到的文件也会自动落盘在此。"
                                        FontSize="12"
                                        Foreground="{StaticResource TextMutedBrush}"
                                        TextAlignment="Center"
@@ -743,7 +774,7 @@
 
                     <!-- File Transfer Cards -->
                     <ListBox x:Name="FileList"
-                             Grid.Row="2"
+                             Grid.Row="3"
                              Visibility="Collapsed"
                              BorderThickness="0"
                              Background="Transparent"
@@ -816,7 +847,7 @@
                                             <StackPanel Orientation="Horizontal" Margin="0,5,0,0" VerticalAlignment="Center">
                                                 <TextBlock Text="{Binding ProgressSummaryText}" FontSize="11.5" Foreground="#4B5563" VerticalAlignment="Center"/>
                                                 <TextBlock Text=" · " FontSize="11.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
-                                                <TextBlock Text="{Binding SenderName}" FontSize="11.5" Foreground="#64748B" VerticalAlignment="Center" MaxWidth="100" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock Text="{Binding SenderName}" FontSize="11.5" Foreground="#64748B" VerticalAlignment="Center" MaxWidth="145" TextTrimming="CharacterEllipsis"/>
                                                 <TextBlock Text=" · " FontSize="11.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
                                                 <TextBlock Text="{Binding TimeLabel}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center"/>
 

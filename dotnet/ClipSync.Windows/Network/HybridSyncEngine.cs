@@ -43,6 +43,27 @@ public sealed record RelayPeerDisplayItem(
     public string SubtitleText => AlsoOnLan ? $"{PlatformLabel} · 当前走局域网直连，中转热备" : $"{PlatformLabel} · 经跨网中转加密连接";
 }
 
+/// <summary>
+/// 文件定向发送的可选在线目标设备（已合并局域网直连与中转在线通道并按设备去重）。
+/// </summary>
+public sealed record FileTargetDevice(
+    string DeviceId,
+    string DeviceName,
+    string Platform,
+    bool HasLan,
+    bool HasRelay)
+{
+    public bool IsAndroid => string.Equals(Platform, ProtocolConstants.PlatformAndroid, StringComparison.OrdinalIgnoreCase);
+    public string PlatformLabel => IsAndroid ? "Android" : "Windows";
+    public string PlatformGlyph => IsAndroid ? "\uE8EA" : "\uE7F8";
+    public string ChannelBadgeText => HasLan ? "局域网" : "中转";
+    public string SubtitleText => HasLan && HasRelay
+        ? $"{PlatformLabel} · 优先局域网直连（中转热备）"
+        : HasLan
+            ? $"{PlatformLabel} · 局域网直连"
+            : $"{PlatformLabel} · 跨网中转";
+}
+
 public sealed record SyncStatusSnapshot(
     TrayStatusLevel Level,
     string SummaryText,
@@ -52,7 +73,8 @@ public sealed record SyncStatusSnapshot(
     RelayStatusLevel RelayLevel = RelayStatusLevel.Disabled,
     string RelayBadgeText = "未开启",
     string RelayDetailText = "未开启跨网中转（仅局域网直连）",
-    IReadOnlyList<RelayPeerDisplayItem>? RelayPeers = null);
+    IReadOnlyList<RelayPeerDisplayItem>? RelayPeers = null,
+    IReadOnlyList<FileTargetDevice>? OnlineFileTargets = null);
 
 public sealed record DiscoveredLanDevice(
     string DeviceId,
@@ -254,6 +276,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var lanPeers = GetConnectedLanPeerIds();
         var relayState = _relayClient?.State;
         var relayPeers = _relayClient?.Peers ?? [];
+        var onlineFileTargets = BuildOnlineFileTargets();
         var relayDisplayPeers = relayPeers
             .Select(p => new RelayPeerDisplayItem(
                 p.DeviceId,
@@ -266,10 +289,10 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var (relayLevel, relayBadge, relayDetail) = ComputeRelayStatus(relayState, relayPeers, _relayClient?.LastError);
 
         if (!_syncEnabled)
-            return new SyncStatusSnapshot(TrayStatusLevel.Paused, "同步已暂停", "点击恢复即可重新监听剪贴板", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers);
+            return new SyncStatusSnapshot(TrayStatusLevel.Paused, "同步已暂停", "点击恢复即可重新监听剪贴板", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
 
         if (relayState == WsClientState.AuthFailed)
-            return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", _relayClient?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers);
+            return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", _relayClient?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
 
         if (lanPeers.Count > 0)
         {
@@ -282,7 +305,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 RelayStatusLevel.Error => $"局域网直连中 · 中转连接失败",
                 _ => $"局域网直连 {lanPeers.Count} 台（零外网流量）"
             };
-            return new SyncStatusSnapshot(TrayStatusLevel.LanDirect, $"局域网直连 ({lanPeers.Count}台)", detail, _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers);
+            return new SyncStatusSnapshot(TrayStatusLevel.LanDirect, $"局域网直连 ({lanPeers.Count}台)", detail, _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
         }
 
         if (_relayClient is not null)
@@ -299,7 +322,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                     relayLevel,
                     relayBadge,
                     relayDetail,
-                    relayDisplayPeers);
+                    relayDisplayPeers,
+                    onlineFileTargets);
             }
 
             return new SyncStatusSnapshot(
@@ -311,7 +335,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 relayLevel,
                 relayBadge,
                 relayDetail,
-                relayDisplayPeers);
+                relayDisplayPeers,
+                onlineFileTargets);
         }
 
         return new SyncStatusSnapshot(
@@ -323,7 +348,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             relayLevel,
             relayBadge,
             relayDetail,
-            relayDisplayPeers);
+            relayDisplayPeers,
+            onlineFileTargets);
     }
 
     private static string FormatPeerNames(IReadOnlyList<PeerInfo> peers)
@@ -455,11 +481,78 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
     }
 
-    public Task<string?> SendFileAsync(string localFilePath)
+    public IReadOnlyList<FileTargetDevice> GetOnlineFileTargets() => BuildOnlineFileTargets();
+
+    public Task<string?> SendFileAsync(string localFilePath, string? targetDeviceId = null, string? targetDeviceName = null)
     {
         if (_disposed || _fileTransferManager is null)
             return Task.FromResult<string?>("同步服务已停止");
-        return _fileTransferManager.SendFileAsync(localFilePath);
+        return _fileTransferManager.SendFileAsync(localFilePath, targetDeviceId, targetDeviceName);
+    }
+
+    private List<FileTargetDevice> BuildOnlineFileTargets()
+    {
+        var merged = new Dictionary<string, FileTargetDevice>(StringComparer.Ordinal);
+
+        if (_lanServer is not null)
+        {
+            foreach (var peer in _lanServer.GetConnectedPeers())
+            {
+                if (string.Equals(peer.DeviceId, _settings.DeviceId, StringComparison.Ordinal)) continue;
+                merged[peer.DeviceId] = new FileTargetDevice(
+                    peer.DeviceId,
+                    string.IsNullOrWhiteSpace(peer.DeviceName) ? peer.DeviceId : peer.DeviceName,
+                    string.IsNullOrWhiteSpace(peer.Platform) ? ProtocolConstants.PlatformAndroid : peer.Platform,
+                    HasLan: true,
+                    HasRelay: false);
+            }
+        }
+
+        foreach (var (peerId, client) in _outboundLanPeers)
+        {
+            if (!client.IsReady || string.Equals(peerId, _settings.DeviceId, StringComparison.Ordinal)) continue;
+            var peerInfo = client.Peers.FirstOrDefault(p => string.Equals(p.DeviceId, peerId, StringComparison.Ordinal))
+                           ?? client.Peers.FirstOrDefault();
+            _discoveredLanDevices.TryGetValue(peerId, out var disc);
+            var name = !string.IsNullOrWhiteSpace(peerInfo?.DeviceName)
+                ? peerInfo.DeviceName
+                : !string.IsNullOrWhiteSpace(disc?.DeviceName)
+                    ? disc.DeviceName
+                    : peerId;
+            var platform = !string.IsNullOrWhiteSpace(peerInfo?.Platform)
+                ? peerInfo.Platform
+                : !string.IsNullOrWhiteSpace(disc?.Platform)
+                    ? disc.Platform
+                    : ProtocolConstants.PlatformWindows;
+            merged[peerId] = new FileTargetDevice(peerId, name, platform, HasLan: true, HasRelay: false);
+        }
+
+        if (_relayClient is { IsReady: true })
+        {
+            foreach (var peer in _relayClient.Peers)
+            {
+                if (string.Equals(peer.DeviceId, _settings.DeviceId, StringComparison.Ordinal)) continue;
+                var name = string.IsNullOrWhiteSpace(peer.DeviceName) ? peer.DeviceId : peer.DeviceName;
+                var platform = string.IsNullOrWhiteSpace(peer.Platform) ? ProtocolConstants.PlatformAndroid : peer.Platform;
+                if (merged.TryGetValue(peer.DeviceId, out var existing))
+                {
+                    merged[peer.DeviceId] = existing with
+                    {
+                        DeviceName = string.Equals(existing.DeviceName, existing.DeviceId, StringComparison.Ordinal) ? name : existing.DeviceName,
+                        HasRelay = true
+                    };
+                }
+                else
+                {
+                    merged[peer.DeviceId] = new FileTargetDevice(peer.DeviceId, name, platform, HasLan: false, HasRelay: true);
+                }
+            }
+        }
+
+        return merged.Values
+            .OrderByDescending(d => d.HasLan)
+            .ThenBy(d => d.DeviceName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     public void CancelFileTransfer(string transferId)

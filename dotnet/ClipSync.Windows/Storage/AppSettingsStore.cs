@@ -30,6 +30,7 @@ public sealed class AppSettings
     public string AlternatePopupShortcut { get; set; } = ShortcutAltV;
     public double? QuickPopupLeft { get; set; }
     public double? QuickPopupTop { get; set; }
+    public string LastFileTargetDeviceId { get; set; } = string.Empty;
 
     [JsonIgnore]
     public string EffectiveRelayUrl => RelayEnabled ? RelayUrlNormalizer.NormalizeOrEmpty(RelayUrl) : string.Empty;

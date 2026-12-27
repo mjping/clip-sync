@@ -197,7 +197,8 @@ data class FileOfferMessage(
     val totalChunks: Long,
     val baseNonce: String,
     val encryptedMeta: String,
-    val excludeDeviceIds: List<String>? = null
+    val excludeDeviceIds: List<String>? = null,
+    val targetDeviceIds: List<String>? = null
 )
 
 @Serializable
