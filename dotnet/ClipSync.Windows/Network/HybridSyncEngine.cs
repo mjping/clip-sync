@@ -85,7 +85,10 @@ public sealed record DiscoveredLanDevice(
     string GroupId,
     bool IsSameGroup,
     bool IsConnected,
-    DateTimeOffset LastSeenUtc)
+    DateTimeOffset LastSeenUtc,
+    string? RoomName = null,
+    string? PublicRoomId = null,
+    int PeerCount = 1)
 {
     public string Endpoint => WsPort > 0 ? $"{Host}:{WsPort}" : Host;
     public bool IsAndroid => string.Equals(Platform, ProtocolConstants.PlatformAndroid, StringComparison.OrdinalIgnoreCase);
@@ -95,12 +98,55 @@ public sealed record DiscoveredLanDevice(
     public string StatusBadgeText => IsConnected
         ? "已连接"
         : IsSameGroup
-            ? (WsPort > 0 ? "同组可连接" : "同组在线")
-            : "未配对";
+            ? (WsPort > 0 ? "同房可直连" : "同房在线")
+            : "需密码";
 
     public bool CanManualConnect => !IsConnected && WsPort > 0;
     public bool ShowAndroidClientHint => !IsConnected && WsPort <= 0;
-    public string ConnectButtonText => IsSameGroup ? "连接" : "配对连接";
+    public string ConnectButtonText => IsSameGroup ? "直连" : "输入密码";
+}
+
+/// <summary>
+/// 房间大厅展示项（聚合局域网公开房间与中转站公开房间，绝不暴露 GroupId）。
+/// </summary>
+public sealed record LobbyRoomDisplayItem(
+    string RoomKey,
+    string RoomName,
+    string? PublicRoomId,
+    int PeerCount,
+    bool HasLan,
+    bool HasRelay,
+    bool IsCurrentRoom,
+    string? LanHost = null,
+    int LanWsPort = 0,
+    string? LanDeviceId = null,
+    string? LanDeviceName = null,
+    bool IsLanConnected = false)
+{
+    public string SourceBadgeText => HasLan && HasRelay
+        ? "局域网 + 中转"
+        : HasLan
+            ? "局域网"
+            : "中转";
+
+    public string SubtitleText
+    {
+        get
+        {
+            var online = $"{Math.Max(1, PeerCount)} 台在线";
+            if (IsCurrentRoom)
+                return IsLanConnected ? $"{online} · 当前所在房间（局域网已直连）" : $"{online} · 当前所在房间";
+            if (HasLan && !string.IsNullOrWhiteSpace(LanDeviceName))
+                return $"{online} · 房主 {LanDeviceName}";
+            return $"{online} · 需输入房间密码进入";
+        }
+    }
+
+    public bool CanEnterWithPassword => !IsCurrentRoom && (HasRelay || (HasLan && LanWsPort > 0));
+    public bool CanDirectConnectLan => IsCurrentRoom && HasLan && !IsLanConnected && LanWsPort > 0;
+    public bool ShowCurrentBadge => IsCurrentRoom && !CanDirectConnectLan;
+    public bool CanRequestLanPair => !IsCurrentRoom && HasLan && LanWsPort > 0 && !string.IsNullOrWhiteSpace(LanHost);
+    public string ActionButtonText => CanDirectConnectLan ? "局域网直连" : "输入密码进入";
 }
 
 public sealed class HybridSyncEngine : IAsyncDisposable
@@ -112,7 +158,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingAcks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ManagedWsClient> _outboundLanPeers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DiscoveredLanDevice> _discoveredLanDevices = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _sameGroupLanDeviceIds = new(StringComparer.Ordinal);
     private readonly Lock _latestGate = new();
+    private readonly Lock _lobbyGate = new();
     private readonly Func<PairApprovalRequest, CancellationToken, Task<bool>>? _pairApprovalHandler;
 
     private LanWsServer? _lanServer;
@@ -121,11 +169,16 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private FileStreamTransferManager? _fileTransferManager;
     private EncryptedBlobEnvelope? _latestEnvelope;
     private SyncHistoryItem? _pendingBackfillItem;
+    private List<LobbyRoomInfo> _relayLobbyRooms = [];
+    private string? _relayLobbyNotice;
+    private string _roomName;
+    private bool _roomVisibleInLobby;
     private bool _syncEnabled;
     private bool _disposed;
 
     public DerivedKeys Keys => _keys;
     public bool SyncEnabled => _syncEnabled;
+    public string? RelayLobbyNotice => _relayLobbyNotice;
 
     public event Action<SyncStatusSnapshot>? StatusChanged;
     public event Action<ClipboardPayload, string>? RemoteClipboardArrived;
@@ -134,6 +187,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<FileTransferItem>? FileTransferAdded;
     public event Action<FileTransferItem>? RemoteFileReceived;
     public event Action<IReadOnlyList<DiscoveredLanDevice>>? DiscoveredDevicesChanged;
+    public event Action<IReadOnlyList<LobbyRoomDisplayItem>, string?>? LobbyRoomsChanged;
 
     public HybridSyncEngine(
         AppSettings settings,
@@ -144,6 +198,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         _historyDb = historyDb;
         _pairApprovalHandler = pairApprovalHandler;
         _keys = SyncCrypto.DeriveKeys(settings.SyncKey);
+        _roomName = RoomNameGenerator.Normalize(settings.RoomName);
+        _roomVisibleInLobby = settings.RoomVisibleInLobby;
         _syncEnabled = settings.SyncEnabled;
     }
 
@@ -166,7 +222,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _settings.DeviceName,
             _keys,
             GetLatestEnvelope,
-            () => new PairSecretsPayload(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken),
+            () => new PairSecretsPayload(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken, _roomName),
             _pairApprovalHandler);
         _lanServer.PeersChanged += () =>
         {
@@ -203,9 +259,10 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _settings.LanWsPort,
             _settings.DeviceId,
             _settings.DeviceName,
-            _keys);
-        _udpDiscovery.PeerDiscovered += OnLanPeerDiscovered;
-        _udpDiscovery.OpenPeerDiscovered += OnLanPeerDiscovered;
+            _keys,
+            () => (_roomName, _roomVisibleInLobby, 1 + GetConnectedLanPeerIds().Count));
+        _udpDiscovery.PeerDiscovered += OnSignedLanPeerDiscovered;
+        _udpDiscovery.OpenPeerDiscovered += OnOpenLanPeerDiscovered;
         _udpDiscovery.Start();
 
         if (!string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl) &&
@@ -219,7 +276,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 _settings.DeviceName,
                 isLanDirect: false,
                 _settings.EffectiveRelayToken,
-                GetLatestMetaTuple);
+                GetLatestMetaTuple,
+                () => (_roomName, _roomVisibleInLobby));
             _relayClient.StateChanged += (_, _) => EmitStatus();
             _relayClient.PeersChanged += peers =>
             {
@@ -258,6 +316,188 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         EmitStatus();
     }
 
+    public void UpdateRoomMeta(string roomName, bool visibleInLobby)
+    {
+        _roomName = RoomNameGenerator.Normalize(roomName, _roomName);
+        _roomVisibleInLobby = visibleInLobby;
+        if (_relayClient is not null)
+            _ = _relayClient.SendRoomMetaAsync(_roomName, _roomVisibleInLobby);
+        if (_udpDiscovery is not null && visibleInLobby)
+            _ = _udpDiscovery.BroadcastAnnounceNowAsync();
+        EmitLobbyRooms();
+    }
+
+    public async Task RefreshLobbyRoomsAsync(CancellationToken ct = default)
+    {
+        var lanTask = ScanLanDevicesAsync(ct);
+        var relayTask = RefreshRelayLobbyRoomsAsync(ct);
+        await Task.WhenAll(lanTask, relayTask).ConfigureAwait(false);
+        EmitLobbyRooms();
+    }
+
+    private async Task RefreshRelayLobbyRoomsAsync(CancellationToken ct)
+    {
+        var effectiveUrl = _settings.EffectiveRelayUrl;
+        if (string.IsNullOrWhiteSpace(effectiveUrl) ||
+            !Uri.TryCreate(effectiveUrl, UriKind.Absolute, out var relayUri) ||
+            relayUri.Scheme is not ("ws" or "wss"))
+        {
+            lock (_lobbyGate)
+            {
+                _relayLobbyRooms = [];
+                _relayLobbyNotice = null;
+            }
+            return;
+        }
+
+        if (_relayClient is { IsReady: true })
+        {
+            var viaConn = await _relayClient.RequestRoomsListAsync(ct).ConfigureAwait(false);
+            if (viaConn is not null)
+            {
+                lock (_lobbyGate)
+                {
+                    _relayLobbyRooms = viaConn;
+                    _relayLobbyNotice = null;
+                }
+                return;
+            }
+        }
+
+        var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct).ConfigureAwait(false);
+        lock (_lobbyGate)
+        {
+            _relayLobbyRooms = fetched.Rooms;
+            _relayLobbyNotice = fetched.ErrorMessage;
+        }
+    }
+
+    public async Task<RoomLobbyClient.PasswordVerifyResult> VerifyLobbyRoomPasswordAsync(
+        LobbyRoomDisplayItem room,
+        string candidatePassword,
+        CancellationToken ct = default)
+    {
+        if (room.HasRelay && !string.IsNullOrWhiteSpace(room.PublicRoomId) &&
+            Uri.TryCreate(_settings.EffectiveRelayUrl, UriKind.Absolute, out var relayUri))
+        {
+            return await RoomLobbyClient.VerifyRelayRoomPasswordAsync(
+                relayUri,
+                _settings.EffectiveRelayToken,
+                room.PublicRoomId,
+                candidatePassword,
+                _settings.DeviceId,
+                _settings.DeviceName,
+                ct).ConfigureAwait(false);
+        }
+
+        if (room.HasLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0)
+        {
+            return await RoomLobbyClient.VerifyLanRoomPasswordAsync(
+                room.LanHost,
+                room.LanWsPort,
+                candidatePassword,
+                _settings.DeviceId,
+                _settings.DeviceName,
+                ct).ConfigureAwait(false);
+        }
+
+        return new RoomLobbyClient.PasswordVerifyResult(false, "无法验证该房间的连接地址");
+    }
+
+    public IReadOnlyList<LobbyRoomDisplayItem> GetLobbyRoomsSnapshot()
+    {
+        PruneStaleDiscoveredDevices();
+        var connectedIds = GetConnectedLanPeerIds();
+        var currentRelayPublicId = _relayClient?.PublicRoomId;
+
+        List<LobbyRoomInfo> relayRooms;
+        lock (_lobbyGate)
+        {
+            relayRooms = _relayLobbyRooms.ToList();
+        }
+
+        var result = new List<LobbyRoomDisplayItem>();
+        var matchedRelayIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 1. Add Relay lobby rooms first (already cleanly grouped by GroupRoom)
+        foreach (var r in relayRooms)
+        {
+            var isCurrent = !string.IsNullOrWhiteSpace(currentRelayPublicId) &&
+                            string.Equals(r.PublicRoomId, currentRelayPublicId, StringComparison.OrdinalIgnoreCase);
+
+            // Try to correlate with a LAN host in the same room (only when current room, or matching room name)
+            DiscoveredLanDevice? matchedLan = null;
+            if (isCurrent)
+            {
+                matchedLan = _discoveredLanDevices.Values
+                    .Where(d => d.WsPort > 0 && (d.IsSameGroup || connectedIds.Contains(d.DeviceId)))
+                    .OrderByDescending(d => connectedIds.Contains(d.DeviceId))
+                    .FirstOrDefault();
+            }
+
+            result.Add(new LobbyRoomDisplayItem(
+                RoomKey: $"relay:{r.PublicRoomId}",
+                RoomName: string.IsNullOrWhiteSpace(r.RoomName) ? "未命名房间" : r.RoomName,
+                PublicRoomId: r.PublicRoomId,
+                PeerCount: Math.Max(1, r.PeerCount),
+                HasLan: matchedLan is not null,
+                HasRelay: true,
+                IsCurrentRoom: isCurrent,
+                LanHost: matchedLan?.Host,
+                LanWsPort: matchedLan?.WsPort ?? 0,
+                LanDeviceId: matchedLan?.DeviceId,
+                LanDeviceName: matchedLan?.DeviceName,
+                IsLanConnected: matchedLan is not null && connectedIds.Contains(matchedLan.DeviceId)));
+            matchedRelayIds.Add(r.PublicRoomId);
+        }
+
+        // 2. Add LAN-discovered Windows hosts as LAN rooms (deduplicated if already merged into current relay room)
+        var lanHosts = _discoveredLanDevices.Values
+            .Where(d => d.WsPort > 0)
+            .OrderByDescending(d => connectedIds.Contains(d.DeviceId))
+            .ThenByDescending(d => d.IsSameGroup)
+            .ThenBy(d => d.DeviceName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var existingCurrentMerged = result.Any(r => r.IsCurrentRoom && r.HasLan);
+        foreach (var host in lanHosts)
+        {
+            var isConnected = connectedIds.Contains(host.DeviceId);
+            var isSameRoom = isConnected || host.IsSameGroup || _sameGroupLanDeviceIds.ContainsKey(host.DeviceId);
+            if (isSameRoom && existingCurrentMerged)
+                continue;
+
+            var roomName = !string.IsNullOrWhiteSpace(host.RoomName)
+                ? host.RoomName!
+                : $"{host.DeviceName} 的房间";
+
+            // Avoid duplicating a Relay room that has the exact same room name when it's our own room
+            if (isSameRoom && result.Any(r => r.IsCurrentRoom))
+                continue;
+
+            result.Add(new LobbyRoomDisplayItem(
+                RoomKey: $"lan:{host.DeviceId}",
+                RoomName: roomName,
+                PublicRoomId: host.PublicRoomId,
+                PeerCount: Math.Max(1, host.PeerCount),
+                HasLan: true,
+                HasRelay: false,
+                IsCurrentRoom: isSameRoom,
+                LanHost: host.Host,
+                LanWsPort: host.WsPort,
+                LanDeviceId: host.DeviceId,
+                LanDeviceName: host.DeviceName,
+                IsLanConnected: isConnected));
+        }
+
+        return result
+            .OrderByDescending(r => r.IsCurrentRoom)
+            .ThenByDescending(r => r.HasLan)
+            .ThenByDescending(r => r.PeerCount)
+            .ThenBy(r => r.RoomName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     public void TriggerReconnectNow()
     {
         _relayClient?.TriggerImmediateReconnect();
@@ -289,7 +529,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var (relayLevel, relayBadge, relayDetail) = ComputeRelayStatus(relayState, relayPeers, _relayClient?.LastError);
 
         if (!_syncEnabled)
-            return new SyncStatusSnapshot(TrayStatusLevel.Paused, "同步已暂停", "点击恢复即可重新监听剪贴板", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
+            return new SyncStatusSnapshot(TrayStatusLevel.Paused, "剪贴板已暂停", "仅传文件，点击恢复开启剪贴板", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
 
         if (relayState == WsClientState.AuthFailed)
             return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", _relayClient?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
@@ -968,14 +1208,31 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         EmitDiscoveredDevices();
     }
 
-    private void OnLanPeerDiscovered(IPAddress ip, LanDiscoveryPacket packet)
+    private void OnSignedLanPeerDiscovered(IPAddress ip, LanDiscoveryPacket packet)
     {
         if (string.Equals(packet.DeviceId, _settings.DeviceId, StringComparison.Ordinal)) return;
+        _sameGroupLanDeviceIds[packet.DeviceId] = 1;
+        UpsertDiscoveredLanDevice(ip, packet, isVerifiedSameGroup: true);
+    }
 
+    private void OnOpenLanPeerDiscovered(IPAddress ip, LanDiscoveryPacket packet)
+    {
+        if (string.Equals(packet.DeviceId, _settings.DeviceId, StringComparison.Ordinal)) return;
+        var legacySameGroup = !string.IsNullOrWhiteSpace(packet.GroupId) &&
+                              string.Equals(packet.GroupId, _keys.GroupId, StringComparison.OrdinalIgnoreCase);
+        var isSameGroup = legacySameGroup || _sameGroupLanDeviceIds.ContainsKey(packet.DeviceId);
+        UpsertDiscoveredLanDevice(ip, packet, isVerifiedSameGroup: isSameGroup);
+    }
+
+    private void UpsertDiscoveredLanDevice(IPAddress ip, LanDiscoveryPacket packet, bool isVerifiedSameGroup)
+    {
         var host = ip.ToString();
-        var isSameGroup = !string.IsNullOrWhiteSpace(packet.GroupId) &&
-                          string.Equals(packet.GroupId, _keys.GroupId, StringComparison.OrdinalIgnoreCase);
         var isConnected = GetConnectedLanPeerIds().Contains(packet.DeviceId);
+        _discoveredLanDevices.TryGetValue(packet.DeviceId, out var existing);
+
+        var roomName = !string.IsNullOrWhiteSpace(packet.RoomName) ? packet.RoomName.Trim() : existing?.RoomName;
+        var publicRoomId = !string.IsNullOrWhiteSpace(packet.PublicRoomId) ? packet.PublicRoomId.Trim() : existing?.PublicRoomId;
+        var peerCount = packet.PeerCount is > 0 ? packet.PeerCount.Value : (existing?.PeerCount ?? 1);
 
         _discoveredLanDevices[packet.DeviceId] = new DiscoveredLanDevice(
             packet.DeviceId,
@@ -984,11 +1241,15 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             host,
             packet.WsPort,
             packet.GroupId ?? string.Empty,
-            isSameGroup,
+            isVerifiedSameGroup || (existing?.IsSameGroup ?? false),
             isConnected,
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow,
+            roomName,
+            publicRoomId,
+            peerCount);
 
         EmitDiscoveredDevices();
+        EmitLobbyRooms();
     }
 
     private void PruneStaleDiscoveredDevices()
@@ -1004,6 +1265,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     private void EmitDiscoveredDevices() =>
         DiscoveredDevicesChanged?.Invoke(GetDiscoveredDevicesSnapshot());
+
+    private void EmitLobbyRooms() =>
+        LobbyRoomsChanged?.Invoke(GetLobbyRoomsSnapshot(), _relayLobbyNotice);
 
     private void HandleAck(AckMessage ack, string transportLabel)
     {

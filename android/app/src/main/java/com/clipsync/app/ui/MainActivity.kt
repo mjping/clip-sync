@@ -11,8 +11,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.SystemBarStyle
@@ -32,18 +35,22 @@ import androidx.recyclerview.widget.RecyclerView
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.R
 import com.clipsync.app.clipboard.ShizukuClipboardBridge
+import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppConfig
 import com.clipsync.app.data.AppLogger
 import com.clipsync.app.data.FileTransferItem
+import com.clipsync.app.data.SavedRoom
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.RelayUrlNormalizer
+import com.clipsync.app.protocol.RoomNameGenerator
 import com.clipsync.app.service.AutoStartState
 import com.clipsync.app.service.KeepAliveNavigator
 import com.clipsync.app.service.SyncForegroundService
 import com.clipsync.app.transport.FileTargetDevice
+import com.clipsync.app.transport.LobbyRoomItem
 import com.clipsync.app.transport.RelayStatusLevel
 import com.clipsync.app.transport.ScannedLanDevice
 import com.clipsync.app.transport.StatusLevel
@@ -73,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var historyAdapter: HistoryAdapter
     private lateinit var fileAdapter: FileTransferAdapter
     private lateinit var lanDeviceAdapter: LanDeviceAdapter
+    private lateinit var lobbyRoomAdapter: LobbyRoomAdapter
     private var currentTab: MainTab = MainTab.CLIPBOARD
     private var activePairJob: Job? = null
     private var selectedRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
@@ -221,7 +229,7 @@ class MainActivity : AppCompatActivity() {
         binding.tvTopPageTitle.text = when (tab) {
             MainTab.CLIPBOARD -> "剪贴板"
             MainTab.FILES -> "传文件"
-            MainTab.PAIRING -> "设备配对"
+            MainTab.PAIRING -> "房间"
             MainTab.SETTINGS -> "系统设置"
         }
 
@@ -231,7 +239,7 @@ class MainActivity : AppCompatActivity() {
         applyNavItemStyle(binding.navPillSettings, binding.navIconSettings, binding.navLabelSettings, tab == MainTab.SETTINGS)
 
         if (tab == MainTab.PAIRING) {
-            app.syncEngine.scanLanDevices()
+            app.syncEngine.refreshLobbyRooms()
         }
     }
 
@@ -295,6 +303,10 @@ class MainActivity : AppCompatActivity() {
         lanDeviceAdapter = LanDeviceAdapter { device -> onLanDeviceActionClicked(device) }
         binding.rvLanDevices.layoutManager = LinearLayoutManager(this)
         binding.rvLanDevices.adapter = lanDeviceAdapter
+
+        lobbyRoomAdapter = LobbyRoomAdapter { room -> onLobbyRoomActionClicked(room) }
+        binding.rvLobbyRooms.layoutManager = LinearLayoutManager(this)
+        binding.rvLobbyRooms.adapter = lobbyRoomAdapter
     }
 
     private fun setupButtons() {
@@ -366,7 +378,46 @@ class MainActivity : AppCompatActivity() {
         binding.chipRetentionForever.setOnClickListener { selectRetentionHours(0) }
 
         binding.btnScanLanDevices.setOnClickListener {
-            app.syncEngine.scanLanDevices()
+            app.syncEngine.refreshLobbyRooms()
+        }
+
+        binding.btnResumeClipboardSync.setOnClickListener {
+            setClipboardSyncEnabled(true)
+        }
+
+        binding.btnCreateNewRoom.setOnClickListener {
+            val updated = app.configStore.current.withNewRandomRoom()
+            savePairing(updated, toastMsg = "已新建并进入房间「${updated.roomName}」")
+        }
+
+        binding.etRoomName.doAfterTextChanged {
+            updateRoomNameActions()
+        }
+        binding.btnRandomRoomName.setOnClickListener {
+            val generated = RoomNameGenerator.generate()
+            binding.etRoomName.setText(generated)
+            applyRoomMetaChange(generated, binding.switchRoomVisibleInLobby.isChecked)
+        }
+        binding.btnSaveRoomName.setOnClickListener {
+            val name = binding.etRoomName.text?.toString()?.trim().orEmpty()
+            if (name.isBlank()) {
+                Toast.makeText(this, "房间名不能为空", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            applyRoomMetaChange(name, binding.switchRoomVisibleInLobby.isChecked)
+            finishEditingKey()
+        }
+        binding.switchRoomVisibleInLobby.setOnCheckedChangeListener { _, isChecked ->
+            if (loadingSettingsUi) return@setOnCheckedChangeListener
+            val name = binding.etRoomName.text?.toString()?.trim().orEmpty().ifBlank { app.configStore.current.roomName }
+            applyRoomMetaChange(name, isChecked)
+        }
+        binding.switchRoomClipboardSync.setOnCheckedChangeListener { _, isChecked ->
+            if (loadingSettingsUi) return@setOnCheckedChangeListener
+            setClipboardSyncEnabled(isChecked)
+        }
+        binding.btnRandomSyncKey.setOnClickListener {
+            binding.etSyncKey.setText(SyncCrypto.generateSyncKey())
         }
 
         binding.btnCopyGroupId.setOnClickListener {
@@ -472,7 +523,7 @@ class MainActivity : AppCompatActivity() {
                 null,
                 null
             )
-            Toast.makeText(this, "已复制配对口令", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已复制房间密码", Toast.LENGTH_SHORT).show()
         }
 
         binding.btnShareTodayLog.setOnClickListener {
@@ -892,17 +943,39 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             app.syncEngine.discoveredLanDevices.collect { devices ->
-                lanDeviceAdapter.submitList(devices)
-                val hasDevices = devices.isNotEmpty()
+                val sameRoomOnly = devices.filter { it.isConnected || it.isSameGroup }
+                lanDeviceAdapter.submitList(sameRoomOnly)
+                val hasDevices = sameRoomOnly.isNotEmpty()
+                binding.cardLanDevices.visibility = if (hasDevices) View.VISIBLE else View.GONE
                 binding.rvLanDevices.visibility = if (hasDevices) View.VISIBLE else View.GONE
-                binding.tvEmptyLanDevices.visibility = if (hasDevices) View.GONE else View.VISIBLE
+                binding.tvEmptyLanDevices.visibility = View.GONE
+            }
+        }
+
+        lifecycleScope.launch {
+            app.syncEngine.lobbyRooms.collect { rooms ->
+                lobbyRoomAdapter.submitList(rooms)
+                val hasRooms = rooms.isNotEmpty()
+                binding.rvLobbyRooms.visibility = if (hasRooms) View.VISIBLE else View.GONE
+                binding.tvEmptyLobbyRooms.visibility = if (hasRooms) View.GONE else View.VISIBLE
+            }
+        }
+
+        lifecycleScope.launch {
+            app.syncEngine.relayLobbyNotice.collect { notice ->
+                if (notice.isNullOrBlank()) {
+                    binding.tvLobbyRelayNotice.visibility = View.GONE
+                } else {
+                    binding.tvLobbyRelayNotice.text = notice
+                    binding.tvLobbyRelayNotice.visibility = View.VISIBLE
+                }
             }
         }
 
         lifecycleScope.launch {
             app.syncEngine.isScanningLan.collect { scanning ->
                 binding.btnScanLanDevices.isEnabled = !scanning
-                binding.btnScanLanDevices.text = if (scanning) "扫描中..." else "扫描"
+                binding.btnScanLanDevices.text = if (scanning) "刷新中..." else "刷新"
             }
         }
 
@@ -984,6 +1057,273 @@ class MainActivity : AppCompatActivity() {
         applyFilterChipStyle(binding.chipRetentionForever, selectedRetentionHours == 0)
     }
 
+    private fun updateRoomNameActions() {
+        val current = binding.etRoomName.text?.toString()?.trim().orEmpty()
+        val changed = current.isNotEmpty() && current != app.configStore.current.roomName
+        binding.btnSaveRoomName.visibility = if (changed) View.VISIBLE else View.GONE
+    }
+
+    private fun applyRoomMetaChange(roomName: String, visibleInLobby: Boolean) {
+        val updated = app.configStore.current.withRoomMeta(roomName, visibleInLobby)
+        app.configStore.save(updated)
+        app.syncEngine.updateRoomMeta(updated.roomName, updated.roomVisibleInLobby)
+        loadRoomUi(updated)
+        Toast.makeText(
+            this,
+            if (visibleInLobby) "房间「${updated.roomName}」已在大厅公开显示" else "房间「${updated.roomName}」已设为隐藏",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun setClipboardSyncEnabled(enabled: Boolean) {
+        app.syncEngine.setSyncEnabled(enabled)
+        loadingSettingsUi = true
+        try {
+            binding.switchSyncEnabled.isChecked = enabled
+            binding.switchRoomClipboardSync.isChecked = enabled
+            binding.cardClipboardPausedBanner.visibility = if (enabled) View.GONE else View.VISIBLE
+        } finally {
+            loadingSettingsUi = false
+        }
+        Toast.makeText(
+            this,
+            if (enabled) "已恢复剪贴板自动同步" else "已临时关闭剪贴板同步（传文件不受影响）",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun onLobbyRoomActionClicked(room: LobbyRoomItem) {
+        if (room.canDirectConnectLan && !room.lanHost.isNullOrBlank() && room.lanWsPort > 0 && !room.lanDeviceId.isNullOrBlank()) {
+            val dev = ScannedLanDevice(
+                deviceId = room.lanDeviceId,
+                deviceName = room.lanDeviceName ?: room.roomName,
+                platform = ProtocolConstants.PLATFORM_WINDOWS,
+                host = room.lanHost,
+                wsPort = room.lanWsPort,
+                groupId = "",
+                isSameGroup = true,
+                isConnected = false,
+                roomName = room.roomName,
+                publicRoomId = room.publicRoomId,
+                peerCount = room.peerCount
+            )
+            onLanDeviceActionClicked(dev)
+            return
+        }
+
+        showJoinLobbyRoomDialog(room)
+    }
+
+    private fun showJoinLobbyRoomDialog(room: LobbyRoomItem) {
+        val dp = resources.displayMetrics.density
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
+        }
+
+        val tvMeta = TextView(this).apply {
+            text = "${room.sourceBadgeText} · ${room.peerCount.coerceAtLeast(1)} 台在线"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+            textSize = 12f
+        }
+        val etPassword = EditText(this).apply {
+            hint = "输入房间密码（至少 8 位）"
+            isSingleLine = true
+            typeface = Typeface.MONOSPACE
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (10 * dp).toInt() }
+        }
+        val tvError = TextView(this).apply {
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.rose_text))
+            textSize = 12f
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (4 * dp).toInt() }
+        }
+        val cbFilesOnly = CheckBox(this).apply {
+            text = "暂不同步剪贴板（仅传文件）"
+            isChecked = false
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (8 * dp).toInt() }
+        }
+
+        container.addView(tvMeta)
+        container.addView(etPassword)
+        container.addView(tvError)
+        container.addView(cbFilesOnly)
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("进入房间「${room.roomName}」")
+            .setView(container)
+            .setPositiveButton("进入房间", null)
+            .setNegativeButton("取消", null)
+
+        if (room.canRequestLanPair && !room.lanHost.isNullOrBlank() && !room.lanDeviceId.isNullOrBlank()) {
+            builder.setNeutralButton("核对码申请") { d, _ ->
+                d.dismiss()
+                val dev = ScannedLanDevice(
+                    deviceId = room.lanDeviceId,
+                    deviceName = room.lanDeviceName ?: room.roomName,
+                    platform = ProtocolConstants.PLATFORM_WINDOWS,
+                    host = room.lanHost,
+                    wsPort = room.lanWsPort,
+                    groupId = "",
+                    isSameGroup = false,
+                    isConnected = false,
+                    roomName = room.roomName,
+                    publicRoomId = room.publicRoomId,
+                    peerCount = room.peerCount
+                )
+                startInteractiveLanPairing(dev)
+            }
+        }
+
+        val dialog = builder.create()
+        dialog.show()
+
+        val positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        positiveBtn.setOnClickListener {
+            val pwd = etPassword.text?.toString()?.trim().orEmpty()
+            if (pwd.length < 8) {
+                tvError.text = "房间密码至少需要 8 位"
+                tvError.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+
+            tvError.visibility = View.GONE
+            positiveBtn.isEnabled = false
+            positiveBtn.text = "校验中..."
+            etPassword.isEnabled = false
+            cbFilesOnly.isEnabled = false
+
+            lifecycleScope.launch {
+                val res = app.syncEngine.verifyLobbyRoomPassword(room, pwd)
+                if (!dialog.isShowing) return@launch
+                if (res.success) {
+                    val filesOnly = cbFilesOnly.isChecked
+                    dialog.dismiss()
+                    val cur = app.configStore.current
+                    val lanEndpoint = if (room.hasLan && !room.lanHost.isNullOrBlank() && room.lanWsPort > 0) {
+                        "${room.lanHost}:${room.lanWsPort}"
+                    } else cur.lanHint
+
+                    val updated = cur.withUpsertedCurrentRoom()
+                        .withPairingKey(pwd, newRoomName = room.roomName, visibleInLobby = true)
+                        .copy(
+                            syncEnabled = !filesOnly,
+                            lanHint = lanEndpoint
+                        )
+                    if (lanEndpoint.isNotBlank()) app.configStore.saveLastLanEndpoint(lanEndpoint)
+                    savePairing(
+                        updated,
+                        toastMsg = if (filesOnly) "已进入「${room.roomName}」（仅传文件）" else "已进入房间「${room.roomName}」"
+                    )
+                } else {
+                    positiveBtn.isEnabled = true
+                    positiveBtn.text = "进入房间"
+                    etPassword.isEnabled = true
+                    cbFilesOnly.isEnabled = true
+                    tvError.text = res.errorMessage ?: "房间密码错误"
+                    tvError.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun rebuildSavedRoomsChips(config: AppConfig) {
+        val rooms = config.savedRooms
+        if (rooms.size < 2) {
+            binding.layoutSavedRoomsSection.visibility = View.GONE
+            return
+        }
+        binding.layoutSavedRoomsSection.visibility = View.VISIBLE
+        binding.layoutSavedRoomsChips.removeAllViews()
+
+        val currentGid = if (config.syncKey.isBlank()) "" else {
+            runCatching { SyncCrypto.deriveKeys(config.syncKey).groupId }.getOrDefault("")
+        }
+        val dp = resources.displayMetrics.density
+        for (saved in rooms) {
+            val isCurrent = currentGid.isNotBlank() && saved.groupId.equals(currentGid, ignoreCase = true)
+            val chip = TextView(this).apply {
+                text = if (isCurrent) "✓ ${saved.roomName}" else saved.roomName
+                setBackgroundResource(R.drawable.bg_pill_badge)
+                backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (isCurrent) R.color.accent_emerald_soft else R.color.canvas_bg
+                    )
+                )
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (isCurrent) R.color.accent_emerald_text else R.color.text_secondary
+                    )
+                )
+                textSize = 12f
+                setTypeface(null, if (isCurrent) Typeface.BOLD else Typeface.NORMAL)
+                setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (6 * dp).toInt())
+                isClickable = !isCurrent
+                isFocusable = !isCurrent
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = (6 * dp).toInt() }
+
+                if (!isCurrent) {
+                    setOnClickListener {
+                        val switched = app.configStore.current.withSwitchedSavedRoom(saved)
+                        savePairing(switched, toastMsg = "已切换到房间「${switched.roomName}」")
+                    }
+                    setOnLongClickListener {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("移除常用房间")
+                            .setMessage("确定从「我的房间」移除「${saved.roomName}」？")
+                            .setPositiveButton("移除") { _, _ ->
+                                val next = app.configStore.current.withoutSavedRoom(saved.groupId)
+                                app.configStore.save(next)
+                                loadRoomUi(next)
+                                Toast.makeText(this@MainActivity, "已移除", Toast.LENGTH_SHORT).show()
+                            }
+                            .setNegativeButton("取消", null)
+                            .show()
+                        true
+                    }
+                }
+            }
+            binding.layoutSavedRoomsChips.addView(chip)
+        }
+    }
+
+    private fun loadRoomUi(config: AppConfig) {
+        loadingSettingsUi = true
+        try {
+            if (binding.etRoomName.text?.toString() != config.roomName) {
+                binding.etRoomName.setText(config.roomName)
+            }
+            if (binding.etSyncKey.text?.toString() != config.syncKey) {
+                binding.etSyncKey.setText(config.syncKey)
+            }
+            binding.switchRoomVisibleInLobby.isChecked = config.roomVisibleInLobby
+            binding.switchRoomClipboardSync.isChecked = config.syncEnabled
+            binding.switchSyncEnabled.isChecked = config.syncEnabled
+            binding.cardClipboardPausedBanner.visibility = if (config.syncEnabled) View.GONE else View.VISIBLE
+        } finally {
+            loadingSettingsUi = false
+        }
+        updatePairingActions()
+        updateRoomNameActions()
+        rebuildSavedRoomsChips(config)
+    }
+
     private fun updatePairingActions() {
         val saved = app.configStore.current.syncKey
         val changed = binding.etSyncKey.text.toString().trim() != saved
@@ -994,15 +1334,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun finishEditingKey() {
         binding.etSyncKey.clearFocus()
+        binding.etRoomName.clearFocus()
         WindowCompat.getInsetsController(window, binding.root).hide(WindowInsetsCompat.Type.ime())
     }
 
-    private fun savePairing(updated: AppConfig) {
+    private fun savePairing(updated: AppConfig, toastMsg: String = "房间密码已保存，正在连接…") {
         app.configStore.save(updated)
-        binding.etSyncKey.setText(updated.syncKey)
+        loadRoomUi(updated)
         finishEditingKey()
         app.syncEngine.applyConfigAndRestart(updated)
-        Toast.makeText(this, "配对口令已保存，正在连接…", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
     }
 
     private fun loadConnectionFields(config: AppConfig) {
@@ -1018,15 +1359,13 @@ class MainActivity : AppCompatActivity() {
         loadingSettingsUi = true
         try {
             binding.etDeviceName.setText(config.deviceName)
-            binding.etSyncKey.setText(config.syncKey)
-            updatePairingActions()
             loadConnectionFields(config)
             binding.switchExcludeFromRecents.isChecked = config.excludeFromRecents
-            binding.switchSyncEnabled.isChecked = config.syncEnabled
             selectRetentionHours(config.historyRetentionHours)
         } finally {
             loadingSettingsUi = false
         }
+        loadRoomUi(config)
     }
 
     private fun saveSettingsFromUi() {
@@ -1055,6 +1394,7 @@ class MainActivity : AppCompatActivity() {
             excludeFromRecents = binding.switchExcludeFromRecents.isChecked
         )
         app.configStore.save(updated)
+        loadRoomUi(updated)
         applyExcludeFromRecents(updated.excludeFromRecents)
         lifecycleScope.launch(Dispatchers.IO) {
             app.historyStore.setRetentionHours(updated.historyRetentionHours)

@@ -34,7 +34,10 @@ data class ScannedLanDevice(
     val wsPort: Int,
     val groupId: String,
     val isSameGroup: Boolean,
-    val isConnected: Boolean
+    val isConnected: Boolean,
+    val roomName: String? = null,
+    val publicRoomId: String? = null,
+    val peerCount: Int = 1
 ) {
     val endpoint: String get() = if (wsPort > 0) "$host:$wsPort" else host
 }
@@ -122,9 +125,11 @@ class LanDiscoveryClient(private val context: Context) {
         deviceName: String,
         localGroupId: String,
         udpPort: Int,
-        timeoutMs: Long = 2_200L
+        timeoutMs: Long = 2_200L,
+        keys: DerivedKeys? = null
     ): List<ScannedLanDevice> = withContext(Dispatchers.IO) {
         val found = LinkedHashMap<String, ScannedLanDevice>()
+        val verifiedSameGroupIds = HashSet<String>()
         val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val lock = runCatching { wifiMgr?.createMulticastLock("ClipSyncOpenScan")?.apply { setReferenceCounted(false); acquire() } }.getOrNull()
 
@@ -135,18 +140,33 @@ class LanDiscoveryClient(private val context: Context) {
 
                 val probeBytes = LanDiscoveryPacket.encodeOpenDiscovery(
                     type = LanDiscoveryPacket.TYPE_DISCOVER_PROBE,
-                    groupId = localGroupId,
+                    groupId = "",
                     deviceId = deviceId,
                     deviceName = deviceName,
                     platform = ProtocolConstants.PLATFORM_ANDROID,
                     wsPort = 0
                 )
+                val signedProbeBytes = keys?.let {
+                    LanDiscoveryPacket.encodeSigned(
+                        keys = it,
+                        type = LanDiscoveryPacket.TYPE_PROBE,
+                        deviceId = deviceId,
+                        deviceName = deviceName,
+                        platform = ProtocolConstants.PLATFORM_ANDROID,
+                        wsPort = 0
+                    )
+                }
 
                 val targets = collectBroadcastTargets()
                 fun sendBurst() {
                     for (t in targets) {
                         runCatching {
                             socket.send(DatagramPacket(probeBytes, probeBytes.size, t, udpPort))
+                        }
+                        if (signedProbeBytes != null) {
+                            runCatching {
+                                socket.send(DatagramPacket(signedProbeBytes, signedProbeBytes.size, t, udpPort))
+                            }
                         }
                     }
                 }
@@ -161,11 +181,36 @@ class LanDiscoveryClient(private val context: Context) {
                     val pkt = DatagramPacket(buf, buf.size)
                     try {
                         socket.receive(pkt)
+                        val host = pkt.address.hostAddress ?: continue
+
+                        if (keys != null) {
+                            val signed = LanDiscoveryPacket.decodeAndVerify(pkt.data, pkt.length, keys)
+                            if (signed != null && signed.deviceId != deviceId && signed.t == LanDiscoveryPacket.TYPE_ANNOUNCE) {
+                                verifiedSameGroupIds.add(signed.deviceId)
+                                val prev = found[signed.deviceId]
+                                found[signed.deviceId] = ScannedLanDevice(
+                                    deviceId = signed.deviceId,
+                                    deviceName = signed.deviceName.ifBlank { signed.deviceId },
+                                    platform = signed.platform.ifBlank { ProtocolConstants.PLATFORM_WINDOWS },
+                                    host = host,
+                                    wsPort = signed.wsPort,
+                                    groupId = "",
+                                    isSameGroup = true,
+                                    isConnected = false,
+                                    roomName = prev?.roomName,
+                                    publicRoomId = prev?.publicRoomId,
+                                    peerCount = prev?.peerCount ?: 1
+                                )
+                                continue
+                            }
+                        }
+
                         val decoded = LanDiscoveryPacket.decodeOpenDiscovery(pkt.data, pkt.length) ?: continue
                         if (decoded.deviceId == deviceId) continue
                         if (decoded.t != LanDiscoveryPacket.TYPE_DISCOVER_ANNOUNCE) continue
-                        val host = pkt.address.hostAddress ?: continue
-                        val sameGroup = localGroupId.isNotBlank() && decoded.groupId.equals(localGroupId, ignoreCase = true)
+                        val prev = found[decoded.deviceId]
+                        val legacySameGroup = localGroupId.isNotBlank() && decoded.groupId.equals(localGroupId, ignoreCase = true)
+                        val sameGroup = legacySameGroup || verifiedSameGroupIds.contains(decoded.deviceId) || (prev?.isSameGroup == true)
                         found[decoded.deviceId] = ScannedLanDevice(
                             deviceId = decoded.deviceId,
                             deviceName = decoded.deviceName.ifBlank { decoded.deviceId },
@@ -174,7 +219,10 @@ class LanDiscoveryClient(private val context: Context) {
                             wsPort = decoded.wsPort,
                             groupId = decoded.groupId,
                             isSameGroup = sameGroup,
-                            isConnected = false
+                            isConnected = false,
+                            roomName = decoded.roomName?.takeIf { it.isNotBlank() } ?: prev?.roomName,
+                            publicRoomId = decoded.publicRoomId?.takeIf { it.isNotBlank() } ?: prev?.publicRoomId,
+                            peerCount = decoded.peerCount?.takeIf { it > 0 } ?: (prev?.peerCount ?: 1)
                         )
                     } catch (_: SocketTimeoutException) {
                         if (!sentSecondBurst && System.currentTimeMillis() - startMs >= 600L) {
@@ -199,7 +247,7 @@ class LanDiscoveryClient(private val context: Context) {
     fun startForegroundResponder(
         scope: CoroutineScope,
         udpPort: Int,
-        getIdentity: () -> Triple<String, String, String> // (deviceId, deviceName, groupId)
+        getIdentity: () -> QuadIdentity
     ) {
         if (responderJob?.isActive == true) return
         responderJob = scope.launch(Dispatchers.IO) {
@@ -220,16 +268,17 @@ class LanDiscoveryClient(private val context: Context) {
                     try {
                         socket.receive(pkt)
                         val decoded = LanDiscoveryPacket.decodeOpenDiscovery(pkt.data, pkt.length) ?: continue
-                        val (myId, myName, myGroupId) = getIdentity()
-                        if (decoded.deviceId == myId) continue
-                        if (decoded.t == LanDiscoveryPacket.TYPE_DISCOVER_PROBE) {
+                        val id = getIdentity()
+                        if (decoded.deviceId == id.deviceId) continue
+                        if (decoded.t == LanDiscoveryPacket.TYPE_DISCOVER_PROBE && id.roomVisibleInLobby) {
                             val reply = LanDiscoveryPacket.encodeOpenDiscovery(
                                 type = LanDiscoveryPacket.TYPE_DISCOVER_ANNOUNCE,
-                                groupId = myGroupId,
-                                deviceId = myId,
-                                deviceName = myName,
+                                groupId = "",
+                                deviceId = id.deviceId,
+                                deviceName = id.deviceName,
                                 platform = ProtocolConstants.PLATFORM_ANDROID,
-                                wsPort = 0
+                                wsPort = 0,
+                                roomName = id.roomName
                             )
                             runCatching {
                                 socket.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
@@ -247,6 +296,13 @@ class LanDiscoveryClient(private val context: Context) {
             }
         }
     }
+
+    data class QuadIdentity(
+        val deviceId: String,
+        val deviceName: String,
+        val roomName: String,
+        val roomVisibleInLobby: Boolean
+    )
 
     fun stopForegroundResponder() {
         responderJob?.cancel()

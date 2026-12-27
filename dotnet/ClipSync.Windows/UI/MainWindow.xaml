@@ -105,7 +105,7 @@
                                  Style="{StaticResource SidebarNavButton}"
                                  Tag="&#xED14;"
                                  Checked="OnSidebarNavChanged">
-                        <TextBlock Text="设备配对" VerticalAlignment="Center"/>
+                        <TextBlock Text="房间" VerticalAlignment="Center"/>
                     </RadioButton>
 
                     <RadioButton x:Name="NavSettings"
@@ -262,11 +262,40 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
+                    <!-- Temporary Clipboard Paused Banner (files still work) -->
+                    <Border x:Name="ClipboardPausedBanner"
+                            Grid.Row="0"
+                            Visibility="Collapsed"
+                            Margin="0,0,4,10"
+                            Background="#FEF3C7"
+                            BorderBrush="#FDE68A"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="12,8">
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right"
+                                    Content="恢复同步"
+                                    Style="{StaticResource PrimaryButton}"
+                                    Height="28"
+                                    FontSize="11.5"
+                                    Padding="12,0"
+                                    Margin="10,0,0,0"
+                                    Click="OnResumeClipboardSyncClick"/>
+                            <TextBlock Text="已临时关闭剪贴板同步（传文件不受影响）"
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       Foreground="#92400E"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                    </Border>
+
                     <!-- Search & Type Filter Bar -->
-                    <Grid Grid.Row="0" Margin="0,0,4,10">
+                    <Grid Grid.Row="1" Margin="0,0,4,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
@@ -339,7 +368,7 @@
                         </Border>
                     </Grid>
 
-                    <Grid Grid.Row="1" Margin="2,0,4,10">
+                    <Grid Grid.Row="2" Margin="2,0,4,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
@@ -359,7 +388,7 @@
 
                     <!-- Empty State -->
                     <Border x:Name="EmptyHistoryState"
-                            Grid.Row="2"
+                            Grid.Row="3"
                             Margin="0,2,4,2"
                             Background="{StaticResource SurfaceBrush}"
                             BorderBrush="{StaticResource BorderSubtleBrush}"
@@ -395,7 +424,7 @@
 
                     <!-- History Cards -->
                     <ListBox x:Name="HistoryList"
-                             Grid.Row="2"
+                             Grid.Row="3"
                              Visibility="Collapsed"
                              BorderThickness="0"
                              Background="Transparent"
@@ -929,35 +958,119 @@
                     </ListBox>
                 </Grid>
 
-                <!-- ==================== View 3: Dedicated Device Pairing ==================== -->
+                <!-- ==================== View 3: Room Lobby & Current Room ==================== -->
                 <ScrollViewer x:Name="PairingView"
                               Visibility="Collapsed"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
                               Margin="22,2,14,12">
                     <StackPanel Margin="0,0,8,10">
-                        <!-- Pairing passphrase -->
+                        <!-- Card 1: Current Room -->
                         <Border Background="{StaticResource SurfaceBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
                                 CornerRadius="14" Padding="18,15" Margin="0,0,0,14"
                                 Effect="{StaticResource CardShadow}">
                             <StackPanel>
-                                <DockPanel>
-                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                        <Button Content="随机生成" Style="{StaticResource SubtleActionButton}"
-                                                Margin="0,0,8,0" Click="OnRegenerateKeyClick"/>
-                                        <Button x:Name="CopySyncKeyButton" Content="复制口令"
-                                                Height="32" FontSize="12" Padding="12,0"
-                                                Style="{StaticResource PrimaryButton}" Click="OnCopySyncKeyClick"/>
-                                    </StackPanel>
-                                    <TextBlock Text="配对口令" FontSize="15" FontWeight="SemiBold"
+                                <DockPanel Margin="0,0,0,12">
+                                    <Button DockPanel.Dock="Right"
+                                            Content="新建房间"
+                                            Style="{StaticResource PillButton}"
+                                            Height="30"
+                                            FontSize="12"
+                                            Padding="12,0"
+                                            Click="OnCreateNewRoomClick"/>
+                                    <TextBlock Text="当前房间" FontSize="15" FontWeight="SemiBold"
                                                VerticalAlignment="Center" Foreground="{StaticResource TextPrimaryBrush}"/>
                                 </DockPanel>
-                                <TextBlock Text="在其他设备上输入相同口令即可加入同步组"
-                                           FontSize="12" Foreground="{StaticResource TextMutedBrush}"
-                                           TextWrapping="Wrap" Margin="0,5,0,10"/>
+
+                                <!-- Room Name Row -->
+                                <TextBlock Text="房间名" Style="{StaticResource FieldLabel}"/>
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="RoomNameBox"
+                                             Grid.Column="0"
+                                             Style="{StaticResource ModernTextBox}"
+                                             MaxLength="24"
+                                             Tag="输入房间名称"
+                                             TextChanged="OnRoomNameChanged"/>
+                                    <Button Grid.Column="1"
+                                            Content="随机"
+                                            Style="{StaticResource SubtleActionButton}"
+                                            Height="38"
+                                            Padding="12,0"
+                                            Margin="8,0,0,0"
+                                            Click="OnRandomRoomNameClick"/>
+                                    <Button x:Name="SaveRoomNameButton"
+                                            Grid.Column="2"
+                                            Content="保存"
+                                            Style="{StaticResource PrimaryButton}"
+                                            Height="38"
+                                            FontSize="12"
+                                            Padding="14,0"
+                                            Margin="6,0,0,0"
+                                            Visibility="Collapsed"
+                                            Click="OnSaveRoomNameClick"/>
+                                </Grid>
+
+                                <!-- Room Toggles: Visible in Lobby & Clipboard Sync -->
+                                <Grid Margin="0,0,0,14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Border Grid.Column="0"
+                                            Background="#F8FAFC"
+                                            BorderBrush="#E8EDF5"
+                                            BorderThickness="1"
+                                            CornerRadius="10"
+                                            Padding="11,9">
+                                        <CheckBox x:Name="RoomVisibleCheck"
+                                                  Style="{StaticResource ToggleSwitch}"
+                                                  Checked="OnRoomVisibleChanged"
+                                                  Unchecked="OnRoomVisibleChanged">
+                                            <StackPanel>
+                                                <TextBlock Text="在大厅公开显示" FontSize="12" FontWeight="Medium" Foreground="#1E293B"/>
+                                                <TextBlock Text="关闭后仅可扫码或手输密码进入" FontSize="10.5" Foreground="#8A94A6" Margin="0,1,0,0"/>
+                                            </StackPanel>
+                                        </CheckBox>
+                                    </Border>
+                                    <Border Grid.Column="2"
+                                            Background="#F8FAFC"
+                                            BorderBrush="#E8EDF5"
+                                            BorderThickness="1"
+                                            CornerRadius="10"
+                                            Padding="11,9">
+                                        <CheckBox x:Name="RoomClipboardSyncCheck"
+                                                  Style="{StaticResource ToggleSwitch}"
+                                                  Checked="OnRoomClipboardSyncChanged"
+                                                  Unchecked="OnRoomClipboardSyncChanged">
+                                            <StackPanel>
+                                                <TextBlock Text="同步剪贴板" FontSize="12" FontWeight="Medium" Foreground="#1E293B"/>
+                                                <TextBlock Text="关闭后可临时仅传文件" FontSize="10.5" Foreground="#8A94A6" Margin="0,1,0,0"/>
+                                            </StackPanel>
+                                        </CheckBox>
+                                    </Border>
+                                </Grid>
+
+                                <!-- Room Password Row -->
+                                <DockPanel Margin="0,0,0,6">
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                        <Button Content="随机生成" Style="{StaticResource SubtleActionButton}"
+                                                Height="28" FontSize="11.5" Padding="10,0"
+                                                Margin="0,0,6,0" Click="OnRegenerateKeyClick"/>
+                                        <Button x:Name="CopySyncKeyButton" Content="复制密码"
+                                                Height="28" FontSize="11.5" Padding="11,0"
+                                                Style="{StaticResource PrimaryButton}" Click="OnCopySyncKeyClick"/>
+                                    </StackPanel>
+                                    <TextBlock Text="房间密码" Style="{StaticResource FieldLabel}" Margin="0" VerticalAlignment="Center"/>
+                                </DockPanel>
                                 <TextBox x:Name="SyncKeyBox" Style="{StaticResource ModernTextBox}"
-                                         Tag="输入另一台设备的配对口令（至少 8 位）"
+                                         Tag="输入房间密码（至少 8 位）"
                                          FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
                                          TextChanged="OnSyncKeyChanged"/>
                                 <DockPanel x:Name="PairingActions" Margin="0,10,0,0" Visibility="Collapsed">
@@ -967,13 +1080,244 @@
                                         <Button Content="保存并重连" Style="{StaticResource PrimaryButton}"
                                                 Height="32" FontSize="12" Padding="12,0" Click="OnSaveSyncKeyClick"/>
                                     </StackPanel>
-                                    <TextBlock Text="保存后将切换同步组并更新二维码。" TextWrapping="Wrap"
+                                    <TextBlock Text="保存后将切换房间并更新二维码" TextWrapping="Wrap"
                                                VerticalAlignment="Center" FontSize="11.5" Foreground="#B45309"/>
                                 </DockPanel>
+
+                                <!-- Saved Rooms Quick Switch -->
+                                <StackPanel x:Name="SavedRoomsSection" Visibility="Collapsed" Margin="0,14,0,0">
+                                    <Border Height="1" Background="#EDF1F7" Margin="0,0,0,10"/>
+                                    <TextBlock Text="我的房间（点击快速切换）"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="#64748B"
+                                               Margin="0,0,0,7"/>
+                                    <WrapPanel x:Name="SavedRoomsPanel" Orientation="Horizontal"/>
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 
-                        <!-- QR Hero Card -->
+                        <!-- Card 2: Unified Room Lobby (LAN + Relay) -->
+                        <Border Background="{StaticResource SurfaceBrush}"
+                                BorderBrush="{StaticResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="14"
+                                Padding="18,16"
+                                Margin="0,0,0,14"
+                                Effect="{StaticResource CardShadow}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="房间大厅"
+                                                       FontSize="15"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                                            <Border Background="#EEF2F8" CornerRadius="8" Padding="7,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                <TextBlock x:Name="LobbyRoomsCountText" Text="0 个" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock Text="展示局域网与中转站下所有公开房间，输入房间密码即可进入"
+                                                   FontSize="11.5"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   Margin="0,3,0,0"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+
+                                    <Button x:Name="ScanLanButton"
+                                            Grid.Column="1"
+                                            Style="{StaticResource PillButton}"
+                                            Height="32"
+                                            Padding="12,0"
+                                            Click="OnScanLanDevicesClick">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,5,0" Foreground="#00B386"/>
+                                            <TextBlock x:Name="ScanLanButtonLabel" Text="刷新大厅" FontSize="12" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+
+                                <!-- Outbound Pairing SAS Code Banner -->
+                                <Border x:Name="OutboundPairBanner"
+                                        Visibility="Collapsed"
+                                        Background="#E6F8F3"
+                                        BorderBrush="#A7F3D0"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="12,9"
+                                        Margin="0,0,0,10">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="OutboundPairBannerText"
+                                                   Grid.Column="0"
+                                                   Text="正在等待房主确认加入..."
+                                                   FontSize="12"
+                                                   FontWeight="Medium"
+                                                   Foreground="#047857"
+                                                   VerticalAlignment="Center"
+                                                   TextWrapping="Wrap"/>
+                                        <Button Grid.Column="1"
+                                                Content="取消"
+                                                Style="{StaticResource DangerGhostButton}"
+                                                Margin="10,0,0,0"
+                                                Click="OnCancelOutboundPairClick"/>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Optional Relay Lobby Notice -->
+                                <Border x:Name="LobbyRelayNoticeBanner"
+                                        Visibility="Collapsed"
+                                        Background="#FEF3C7"
+                                        BorderBrush="#FDE68A"
+                                        BorderThickness="1"
+                                        CornerRadius="9"
+                                        Padding="11,7"
+                                        Margin="0,0,0,10">
+                                    <TextBlock x:Name="LobbyRelayNoticeText"
+                                               FontSize="11.5"
+                                               Foreground="#92400E"
+                                               TextWrapping="Wrap"/>
+                                </Border>
+
+                                <!-- Empty Lobby Rooms State -->
+                                <Border x:Name="EmptyLobbyRoomsState"
+                                        Background="#F8FAFC"
+                                        BorderBrush="#E8EDF5"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="16,14">
+                                    <TextBlock Text="暂未发现公开房间，可点击右上角刷新，或等待其他设备开启「在大厅公开显示」"
+                                               FontSize="12"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               TextWrapping="Wrap"
+                                               TextAlignment="Center"/>
+                                </Border>
+
+                                <!-- Discovered Lobby Rooms List -->
+                                <ItemsControl x:Name="LobbyRoomsList" Visibility="Collapsed">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border x:Name="RoomCard"
+                                                    Background="#F8FAFC"
+                                                    BorderBrush="#E5EAF2"
+                                                    BorderThickness="1"
+                                                    CornerRadius="11"
+                                                    Padding="12,10"
+                                                    Margin="0,0,0,8">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+
+                                                    <Border x:Name="RoomIconBadge"
+                                                            Grid.Column="0"
+                                                            Width="36"
+                                                            Height="36"
+                                                            CornerRadius="10"
+                                                            Background="#EBF5FF"
+                                                            Margin="0,0,11,0"
+                                                            VerticalAlignment="Center">
+                                                        <TextBlock x:Name="RoomIconGlyph"
+                                                                   Text="&#xE72E;"
+                                                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                                   FontSize="14.5"
+                                                                   Foreground="#2563EB"
+                                                                   HorizontalAlignment="Center"
+                                                                   VerticalAlignment="Center"/>
+                                                    </Border>
+
+                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding RoomName}"
+                                                                       FontSize="13.5"
+                                                                       FontWeight="SemiBold"
+                                                                       Foreground="#111827"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       MaxWidth="220"/>
+                                                            <Border x:Name="RoomSourcePill"
+                                                                    CornerRadius="5"
+                                                                    Padding="6,1.5"
+                                                                    Margin="8,0,0,0"
+                                                                    Background="#DBEAFE"
+                                                                    VerticalAlignment="Center">
+                                                                <TextBlock x:Name="RoomSourceText"
+                                                                           Text="{Binding SourceBadgeText}"
+                                                                           FontSize="10.5"
+                                                                           FontWeight="SemiBold"
+                                                                           Foreground="#1D4ED8"/>
+                                                            </Border>
+                                                        </StackPanel>
+                                                        <TextBlock Text="{Binding SubtitleText}"
+                                                                   FontSize="11.5"
+                                                                   Foreground="#64748B"
+                                                                   Margin="0,3,0,0"
+                                                                   TextTrimming="CharacterEllipsis"/>
+                                                    </StackPanel>
+
+                                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Button x:Name="EnterRoomBtn"
+                                                                Content="{Binding ActionButtonText}"
+                                                                Style="{StaticResource PrimaryButton}"
+                                                                Height="30"
+                                                                FontSize="12"
+                                                                Padding="12,0"
+                                                                Visibility="Collapsed"
+                                                                Tag="{Binding}"
+                                                                Click="OnLobbyRoomActionClick"/>
+                                                        <Border x:Name="CurrentRoomPill"
+                                                                Visibility="Collapsed"
+                                                                Background="#E6F8F3"
+                                                                CornerRadius="7"
+                                                                Padding="9,4"
+                                                                VerticalAlignment="Center">
+                                                            <TextBlock Text="当前房间"
+                                                                       FontSize="11"
+                                                                       FontWeight="SemiBold"
+                                                                       Foreground="#047857"/>
+                                                        </Border>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+
+                                            <DataTemplate.Triggers>
+                                                <DataTrigger Binding="{Binding HasLan}" Value="True">
+                                                    <Setter TargetName="RoomIconBadge" Property="Background" Value="#E6F8F3"/>
+                                                    <Setter TargetName="RoomIconGlyph" Property="Foreground" Value="#00B386"/>
+                                                    <Setter TargetName="RoomSourcePill" Property="Background" Value="#E6F8F3"/>
+                                                    <Setter TargetName="RoomSourceText" Property="Foreground" Value="#047857"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding IsCurrentRoom}" Value="True">
+                                                    <Setter TargetName="RoomCard" Property="Background" Value="#FFFFFF"/>
+                                                    <Setter TargetName="RoomCard" Property="BorderBrush" Value="#A7F3D0"/>
+                                                    <Setter TargetName="RoomIconGlyph" Property="Text" Value="&#xE73E;"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding CanEnterWithPassword}" Value="True">
+                                                    <Setter TargetName="EnterRoomBtn" Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding CanDirectConnectLan}" Value="True">
+                                                    <Setter TargetName="EnterRoomBtn" Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding ShowCurrentBadge}" Value="True">
+                                                    <Setter TargetName="CurrentRoomPill" Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </DataTemplate.Triggers>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Card 3: QR Quick Join Card -->
                         <Border Background="{StaticResource SurfaceBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}"
                                 BorderThickness="1"
@@ -996,26 +1340,28 @@
                                         Margin="0,0,22,0"
                                         VerticalAlignment="Center"
                                         Effect="{StaticResource CardShadow}">
-                                    <Image x:Name="QrCodeImage" Width="178" Height="178" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                    <Image x:Name="QrCodeImage" Width="168" Height="168" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
                                 </Border>
 
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                    <TextBlock Text="扫码配对" FontSize="16" FontWeight="SemiBold"
+                                    <TextBlock Text="扫码进房" FontSize="16" FontWeight="SemiBold"
                                                Foreground="{StaticResource TextPrimaryBrush}"/>
-                                    <TextBlock Text="打开手机 ClipSync，在「配对」页扫描左侧二维码"
+                                    <TextBlock Text="打开手机 ClipSync，在「房间」页扫描左侧二维码直接进入当前房间"
                                                FontSize="12.5" Foreground="#334155" TextWrapping="Wrap"
                                                LineHeight="19" Margin="0,8,0,6"/>
-                                    <TextBlock Text="请勿向他人分享二维码或配对链接"
+                                    <TextBlock Text="二维码包含当前房间密码，请勿分享给陌生人"
                                                FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"
                                                TextWrapping="Wrap" LineHeight="18" Margin="0,0,0,12"/>
-                                    <Button Content="复制配对链接" Style="{StaticResource PillButton}"
+                                    <Button Content="复制房间链接" Style="{StaticResource PillButton}"
                                             HorizontalAlignment="Left" Click="OnCopyPairingUriClick"/>
                                 </StackPanel>
                             </Grid>
                         </Border>
 
-                        <!-- LAN Device Scanner & Manual Connect Card -->
-                        <Border Background="{StaticResource SurfaceBrush}"
+                        <!-- Card 4: Connected LAN Devices in Current Room (shown when connected or discovered) -->
+                        <Border x:Name="LanDevicesCard"
+                                Visibility="Collapsed"
+                                Background="{StaticResource SurfaceBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}"
                                 BorderThickness="1"
                                 CornerRadius="14"
@@ -1023,87 +1369,18 @@
                                 Margin="0,0,0,14"
                                 Effect="{StaticResource CardShadow}">
                             <StackPanel>
-                                <Grid Margin="0,0,0,12">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,10">
+                                    <TextBlock Text="当前房间局域网设备"
+                                               FontSize="14.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"/>
+                                    <Border Background="#EEF2F8" CornerRadius="8" Padding="7,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock x:Name="LanDevicesCountText" Text="0 台" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                                    </Border>
+                                </StackPanel>
 
-                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                            <TextBlock Text="局域网设备"
-                                                       FontSize="15"
-                                                       FontWeight="SemiBold"
-                                                       Foreground="{StaticResource TextPrimaryBrush}"/>
-                                            <Border Background="#EEF2F8" CornerRadius="8" Padding="7,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
-                                                <TextBlock x:Name="LanDevicesCountText" Text="0 台" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
-                                            </Border>
-                                        </StackPanel>
-                                        <TextBlock Text="发现同一局域网下的设备"
-                                                   FontSize="11.5"
-                                                   Foreground="{StaticResource TextMutedBrush}"
-                                                   Margin="0,3,0,0"
-                                                   TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
+                                <Border x:Name="EmptyLanDevicesState" Visibility="Collapsed"/>
 
-                                    <Button x:Name="ScanLanButton"
-                                            Grid.Column="1"
-                                            Style="{StaticResource PillButton}"
-                                            Height="32"
-                                            Padding="12,0"
-                                            Click="OnScanLanDevicesClick">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,5,0" Foreground="#00B386"/>
-                                            <TextBlock x:Name="ScanLanButtonLabel" Text="刷新扫描" FontSize="12" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Button>
-                                </Grid>
-
-                                <!-- Outbound Pairing SAS Code Banner -->
-                                <Border x:Name="OutboundPairBanner"
-                                        Visibility="Collapsed"
-                                        Background="#E6F8F3"
-                                        BorderBrush="#A7F3D0"
-                                        BorderThickness="1"
-                                        CornerRadius="10"
-                                        Padding="12,9"
-                                        Margin="0,0,0,10">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock x:Name="OutboundPairBannerText"
-                                                   Grid.Column="0"
-                                                   Text="正在等待对端确认配对..."
-                                                   FontSize="12"
-                                                   FontWeight="Medium"
-                                                   Foreground="#047857"
-                                                   VerticalAlignment="Center"
-                                                   TextWrapping="Wrap"/>
-                                        <Button Grid.Column="1"
-                                                Content="取消"
-                                                Style="{StaticResource DangerGhostButton}"
-                                                Margin="10,0,0,0"
-                                                Click="OnCancelOutboundPairClick"/>
-                                    </Grid>
-                                </Border>
-
-                                <!-- Empty LAN Devices State -->
-                                <Border x:Name="EmptyLanDevicesState"
-                                        Background="#F8FAFC"
-                                        BorderBrush="#E8EDF5"
-                                        BorderThickness="1"
-                                        CornerRadius="10"
-                                        Padding="16,14">
-                                    <TextBlock Text="暂未发现局域网设备，请确认对方已打开软件并在同一 Wi-Fi 下"
-                                               FontSize="12"
-                                               Foreground="{StaticResource TextMutedBrush}"
-                                               TextWrapping="Wrap"
-                                               TextAlignment="Center"/>
-                                </Border>
-
-                                <!-- Discovered LAN Devices List -->
                                 <ItemsControl x:Name="LanDevicesList" Visibility="Collapsed">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
@@ -1237,8 +1514,8 @@
 
                                     <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                            <TextBlock Text="中转在线设备"
-                                                       FontSize="15"
+                                            <TextBlock Text="当前房间中转在线设备"
+                                                       FontSize="14.5"
                                                        FontWeight="SemiBold"
                                                        Foreground="{StaticResource TextPrimaryBrush}"/>
                                             <Border Background="#DBEAFE" CornerRadius="8" Padding="7,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
@@ -1246,7 +1523,7 @@
                                             </Border>
                                         </StackPanel>
                                         <TextBlock x:Name="RelayPeersSubtitleText"
-                                                   Text="通过中转站在线的同组设备"
+                                                   Text="通过中转站在线的同房设备"
                                                    FontSize="11.5"
                                                    Foreground="{StaticResource TextMutedBrush}"
                                                    Margin="0,3,0,0"
@@ -1274,7 +1551,7 @@
                                         CornerRadius="10"
                                         Padding="16,13">
                                     <TextBlock x:Name="EmptyRelayPeersText"
-                                               Text="中转站已连接，等待其他同组设备上线"
+                                               Text="中转站已连接，等待当前房间内其他设备上线"
                                                FontSize="12"
                                                Foreground="{StaticResource TextMutedBrush}"
                                                TextWrapping="Wrap"
@@ -1657,10 +1934,10 @@
                                                    TextWrapping="Wrap"
                                                    Margin="2,0,0,12"/>
 
-                                        <TextBlock Text="访问口令（可选）" Style="{StaticResource FieldLabel}"/>
+                                        <TextBlock Text="服务器门禁口令（可选）" Style="{StaticResource FieldLabel}"/>
                                         <TextBox x:Name="RelayTokenBox"
                                                  Style="{StaticResource ModernTextBox}"
-                                                 Tag="服务器设置了访问口令时填写"/>
+                                                 Tag="仅私有中转站设置了服务器门禁时填写"/>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>

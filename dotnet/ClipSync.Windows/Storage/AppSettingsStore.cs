@@ -7,9 +7,32 @@ using ClipSync.Protocol.Wire;
 
 namespace ClipSync.Windows.Storage;
 
+/// <summary>
+/// 本地记住的常用房间，支持一键切换而不丢失原房间密码。
+/// </summary>
+public sealed class SavedRoom
+{
+    public string RoomName { get; set; } = string.Empty;
+    public string SyncKey { get; set; } = string.Empty;
+    public bool VisibleInLobby { get; set; } = true;
+    public long LastUsedUnixMs { get; set; }
+
+    [JsonIgnore]
+    public string GroupId
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(SyncKey)) return string.Empty;
+            try { return SyncCrypto.DeriveKeys(SyncKey).GroupId; }
+            catch { return string.Empty; }
+        }
+    }
+}
+
 public sealed class AppSettings
 {
     public const int DefaultHistoryRetentionHours = 168; // 7 days; 0 = forever
+    public const int MaxSavedRooms = 12;
     public const string ShortcutAltV = "alt+v";
     public const string ShortcutCtrlAltV = "ctrl+alt+v";
     public const string ShortcutCtrlShiftV = "ctrl+shift+v";
@@ -17,6 +40,9 @@ public sealed class AppSettings
     public string DeviceId { get; set; } = string.Empty;
     public string DeviceName { get; set; } = string.Empty;
     public string SyncKey { get; set; } = string.Empty;
+    public string RoomName { get; set; } = string.Empty;
+    public bool RoomVisibleInLobby { get; set; } = true;
+    public List<SavedRoom> SavedRooms { get; set; } = [];
     public bool RelayEnabled { get; set; }
     public string RelayUrl { get; set; } = string.Empty;
     public string RelayToken { get; set; } = string.Empty;
@@ -38,11 +64,67 @@ public sealed class AppSettings
     [JsonIgnore]
     public string EffectiveRelayToken => RelayEnabled ? RelayToken.Trim() : string.Empty;
 
-    public AppSettings WithSyncKey(string syncKey)
+    public AppSettings WithSyncKey(string syncKey, string? roomName = null, bool? visibleInLobby = null)
     {
-        var updated = (AppSettings)MemberwiseClone();
-        updated.SyncKey = syncKey;
+        var updated = Clone();
+        updated.SyncKey = syncKey.Trim();
+        if (!string.IsNullOrWhiteSpace(roomName))
+            updated.RoomName = RoomNameGenerator.Normalize(roomName);
+        else if (string.IsNullOrWhiteSpace(updated.RoomName))
+            updated.RoomName = RoomNameGenerator.Generate();
+
+        if (visibleInLobby.HasValue)
+            updated.RoomVisibleInLobby = visibleInLobby.Value;
+
+        updated.UpsertCurrentRoomIntoSaved();
         return updated;
+    }
+
+    public AppSettings Clone()
+    {
+        var copy = (AppSettings)MemberwiseClone();
+        copy.SavedRooms = SavedRooms
+            .Select(r => new SavedRoom
+            {
+                RoomName = r.RoomName,
+                SyncKey = r.SyncKey,
+                VisibleInLobby = r.VisibleInLobby,
+                LastUsedUnixMs = r.LastUsedUnixMs
+            })
+            .ToList();
+        return copy;
+    }
+
+    public void UpsertCurrentRoomIntoSaved()
+    {
+        if (string.IsNullOrWhiteSpace(SyncKey)) return;
+        string groupId;
+        try { groupId = SyncCrypto.DeriveKeys(SyncKey).GroupId; }
+        catch { return; }
+
+        RoomName = RoomNameGenerator.Normalize(RoomName);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        SavedRooms ??= [];
+        SavedRooms.RemoveAll(r =>
+            string.IsNullOrWhiteSpace(r.SyncKey) ||
+            string.Equals(r.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+
+        SavedRooms.Insert(0, new SavedRoom
+        {
+            RoomName = RoomName,
+            SyncKey = SyncKey.Trim(),
+            VisibleInLobby = RoomVisibleInLobby,
+            LastUsedUnixMs = now
+        });
+
+        if (SavedRooms.Count > MaxSavedRooms)
+            SavedRooms = SavedRooms.Take(MaxSavedRooms).ToList();
+    }
+
+    public bool RemoveSavedRoom(string groupId)
+    {
+        if (string.IsNullOrWhiteSpace(groupId) || SavedRooms is null) return false;
+        return SavedRooms.RemoveAll(r => string.Equals(r.GroupId, groupId, StringComparison.OrdinalIgnoreCase)) > 0;
     }
 
     public static string NormalizeAlternateShortcut(string? shortcut) => shortcut?.Trim().ToLowerInvariant() switch
@@ -143,6 +225,26 @@ public static class AppSettingsStore
         if (string.IsNullOrWhiteSpace(settings.SyncKey))
         {
             settings.SyncKey = SyncCrypto.GenerateSyncKey();
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(settings.RoomName))
+        {
+            settings.RoomName = RoomNameGenerator.Generate();
+            changed = true;
+        }
+
+        if (rawJson is not null && !rawJson.Contains("\"RoomVisibleInLobby\"", StringComparison.OrdinalIgnoreCase))
+        {
+            settings.RoomVisibleInLobby = true;
+            changed = true;
+        }
+
+        settings.SavedRooms ??= [];
+        var currentGroupId = SyncCrypto.DeriveKeys(settings.SyncKey).GroupId;
+        if (!settings.SavedRooms.Any(r => string.Equals(r.GroupId, currentGroupId, StringComparison.OrdinalIgnoreCase)))
+        {
+            settings.UpsertCurrentRoomIntoSaved();
             changed = true;
         }
 

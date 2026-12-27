@@ -6,13 +6,19 @@ public sealed record PairingInfo(
     string SyncKey,
     string? RelayUrl,
     string? RelayToken,
-    string? LanEndpoint);
+    string? LanEndpoint,
+    string? RoomName = null);
 
 public static class PairingUri
 {
     public const string Scheme = "clipsync";
 
-    public static string Encode(string syncKey, string? relayUrl = null, string? relayToken = null, string? lanEndpoint = null)
+    public static string Encode(
+        string syncKey,
+        string? relayUrl = null,
+        string? relayToken = null,
+        string? lanEndpoint = null,
+        string? roomName = null)
     {
         if (string.IsNullOrWhiteSpace(syncKey))
             throw new ArgumentException("SyncKey cannot be empty.", nameof(syncKey));
@@ -26,6 +32,8 @@ public static class PairingUri
             sb.Append("&rt=").Append(Uri.EscapeDataString(relayToken.Trim()));
         if (!string.IsNullOrWhiteSpace(lanEndpoint))
             sb.Append("&lan=").Append(Uri.EscapeDataString(lanEndpoint.Trim()));
+        if (!string.IsNullOrWhiteSpace(roomName))
+            sb.Append("&rn=").Append(Uri.EscapeDataString(roomName.Trim()));
 
         return sb.ToString();
     }
@@ -58,12 +66,14 @@ public static class PairingUri
         query.TryGetValue("r", out var relayUrl);
         query.TryGetValue("rt", out var relayToken);
         query.TryGetValue("lan", out var lanEndpoint);
+        query.TryGetValue("rn", out var roomName);
 
         info = new PairingInfo(
             syncKey.Trim(),
             string.IsNullOrWhiteSpace(relayUrl) ? null : relayUrl.Trim(),
             string.IsNullOrWhiteSpace(relayToken) ? null : relayToken.Trim(),
-            string.IsNullOrWhiteSpace(lanEndpoint) ? null : lanEndpoint.Trim());
+            string.IsNullOrWhiteSpace(lanEndpoint) ? null : lanEndpoint.Trim(),
+            string.IsNullOrWhiteSpace(roomName) ? null : roomName.Trim());
         return true;
     }
 

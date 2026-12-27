@@ -14,7 +14,10 @@ public sealed record LanDiscoveryPacket(
     string Platform,
     int WsPort,
     long Ts,
-    string Sig)
+    string Sig,
+    string? RoomName = null,
+    string? PublicRoomId = null,
+    int? PeerCount = null)
 {
     public const string TypeAnnounce = "announce";
     public const string TypeProbe = "probe";
@@ -28,7 +31,10 @@ public sealed record LanDiscoveryPacket(
         string deviceName,
         string platform,
         int wsPort,
-        long? tsMs = null)
+        long? tsMs = null,
+        string? roomName = null,
+        string? publicRoomId = null,
+        int? peerCount = null)
     {
         if (type is not (TypeDiscoverProbe or TypeDiscoverAnnounce))
             throw new ArgumentException($"Unsupported open discovery type: {type}", nameof(type));
@@ -43,7 +49,10 @@ public sealed record LanDiscoveryPacket(
             platform,
             wsPort,
             ts,
-            string.Empty);
+            string.Empty,
+            roomName,
+            publicRoomId,
+            peerCount);
         return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pkt, ProtocolJson.Options));
     }
 

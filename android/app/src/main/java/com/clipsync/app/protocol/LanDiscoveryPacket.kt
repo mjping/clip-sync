@@ -10,13 +10,16 @@ import kotlin.math.abs
 data class LanDiscoveryPacket(
     val t: String,
     val v: Int = ProtocolConstants.PROTOCOL_VERSION,
-    val groupId: String,
+    val groupId: String = "",
     val deviceId: String,
     val deviceName: String,
     val platform: String,
     val wsPort: Int,
     val ts: Long,
-    val sig: String
+    val sig: String = "",
+    val roomName: String? = null,
+    val publicRoomId: String? = null,
+    val peerCount: Int? = null
 ) {
     companion object {
         const val TYPE_ANNOUNCE = "announce"
@@ -31,7 +34,10 @@ data class LanDiscoveryPacket(
             deviceName: String,
             platform: String,
             wsPort: Int,
-            tsMs: Long = System.currentTimeMillis()
+            tsMs: Long = System.currentTimeMillis(),
+            roomName: String? = null,
+            publicRoomId: String? = null,
+            peerCount: Int? = null
         ): ByteArray {
             require(type == TYPE_DISCOVER_PROBE || type == TYPE_DISCOVER_ANNOUNCE) {
                 "Unsupported open discovery type: $type"
@@ -45,7 +51,10 @@ data class LanDiscoveryPacket(
                 platform = platform,
                 wsPort = wsPort,
                 ts = tsMs,
-                sig = ""
+                sig = "",
+                roomName = roomName,
+                publicRoomId = publicRoomId,
+                peerCount = peerCount
             )
             return ProtocolJson.encode(pkt).toByteArray(StandardCharsets.UTF_8)
         }

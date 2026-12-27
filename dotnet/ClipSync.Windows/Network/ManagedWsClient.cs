@@ -29,14 +29,17 @@ public sealed class ManagedWsClient : IAsyncDisposable
     private readonly string? _relayToken;
     private readonly bool _isLanDirect;
     private readonly Func<(string? EventId, long Ts)> _getLatestLocalInfo;
+    private readonly Func<(string RoomName, bool VisibleInLobby)>? _getRoomMeta;
 
     private readonly CancellationTokenSource _rootCts = new();
     private readonly ChunkReassembler _reassembler = new();
     private readonly ConcurrentDictionary<long, TaskCompletionSource<bool>> _pendingPongs = new();
+    private TaskCompletionSource<List<LobbyRoomInfo>>? _pendingRoomsList;
 
     private volatile WebSocketConnection? _activeConn;
     private volatile WsClientState _state = WsClientState.Disconnected;
     private volatile string _lastError = string.Empty;
+    private volatile string? _publicRoomId;
     private CancellationTokenSource? _reconnectWakeCts;
     private List<PeerInfo> _peers = [];
     private Task? _runTask;
@@ -44,6 +47,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
 
     public WsClientState State => _state;
     public string LastError => _lastError;
+    public string? PublicRoomId => _publicRoomId;
     public IReadOnlyList<PeerInfo> Peers => _peers;
     public bool IsReady => _state == WsClientState.Ready && _activeConn is { IsOpen: true };
 
@@ -66,7 +70,8 @@ public sealed class ManagedWsClient : IAsyncDisposable
         string deviceName,
         bool isLanDirect,
         string? relayToken,
-        Func<(string? EventId, long Ts)> getLatestLocalInfo)
+        Func<(string? EventId, long Ts)> getLatestLocalInfo,
+        Func<(string RoomName, bool VisibleInLobby)>? getRoomMeta = null)
     {
         _endpoint = endpoint;
         _keys = keys;
@@ -75,6 +80,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
         _isLanDirect = isLanDirect;
         _relayToken = relayToken;
         _getLatestLocalInfo = getLatestLocalInfo;
+        _getRoomMeta = getRoomMeta;
     }
 
     public void Start()
@@ -117,6 +123,46 @@ public sealed class ManagedWsClient : IAsyncDisposable
         var conn = _activeConn;
         if (conn is not null && conn.IsOpen)
             await conn.SendControlAsync(message, ct).ConfigureAwait(false);
+    }
+
+    public async Task SendRoomMetaAsync(string roomName, bool visibleInLobby, CancellationToken ct = default)
+    {
+        var conn = _activeConn;
+        if (conn is null || !conn.IsOpen || _state != WsClientState.Ready) return;
+        try
+        {
+            await conn.SendControlAsync(RoomMetaMessage.Create(roomName, visibleInLobby), ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Ignore transient write errors; next reconnect sends latest room meta in auth.
+        }
+    }
+
+    public async Task<List<LobbyRoomInfo>?> RequestRoomsListAsync(CancellationToken ct = default)
+    {
+        var conn = _activeConn;
+        if (conn is null || !conn.IsOpen || _state != WsClientState.Ready) return null;
+
+        var tcs = new TaskCompletionSource<List<LobbyRoomInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prev = Interlocked.Exchange(ref _pendingRoomsList, tcs);
+        prev?.TrySetCanceled();
+
+        try
+        {
+            await conn.SendControlAsync(ListRoomsMessage.Create(), ct).ConfigureAwait(false);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+            return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _pendingRoomsList, null, tcs);
+        }
     }
 
     public async Task<bool> SendTextRawAsync(string text, CancellationToken ct)
@@ -195,9 +241,10 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 var relaySig = !_isLanDirect && !string.IsNullOrWhiteSpace(_relayToken)
                     ? SyncCrypto.ComputeRelayAuthSignature(_relayToken, challenge.Nonce, _keys.GroupId, _deviceId, ProtocolConstants.PlatformWindows)
                     : null;
+                var roomMeta = !_isLanDirect && _getRoomMeta is not null ? _getRoomMeta() : ((string?)null, (bool?)null);
 
                 await conn.SendControlAsync(
-                    AuthMessage.Create(_keys.GroupId, _deviceId, _deviceName, ProtocolConstants.PlatformWindows, latestId, latestTs, clientSig, relaySig),
+                    AuthMessage.Create(_keys.GroupId, _deviceId, _deviceName, ProtocolConstants.PlatformWindows, latestId, latestTs, clientSig, relaySig, roomMeta.Item1, roomMeta.Item2),
                     sessionCts.Token).ConfigureAwait(false);
 
                 var authRespRaw = await conn.ReceiveMessageAsync(10_000, sessionCts.Token).ConfigureAwait(false);
@@ -234,6 +281,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 _activeConn = conn;
                 _reassembler.Clear();
                 attempt = 0;
+                _publicRoomId = authOk.PublicRoomId;
                 _peers = authOk.Peers ?? [];
                 AppLogger.Info("WsClient", $"Connected ({(_isLanDirect ? "LAN" : "Relay")}) to {_endpoint.Host}:{_endpoint.Port}, peers={_peers.Count}");
                 SetState(WsClientState.Ready, string.Empty);
@@ -336,6 +384,13 @@ public sealed class ManagedWsClient : IAsyncDisposable
                         var peers = ControlMessageParser.Deserialize<PeersMessage>(json);
                         _peers = peers.Peers ?? [];
                         PeersChanged?.Invoke(_peers);
+                        break;
+                    }
+                    case "rooms_list":
+                    {
+                        var resp = ControlMessageParser.Deserialize<RoomsListMessage>(json);
+                        var waiter = Interlocked.Exchange(ref _pendingRoomsList, null);
+                        waiter?.TrySetResult(resp.Rooms ?? []);
                         break;
                     }
                     case "ack":

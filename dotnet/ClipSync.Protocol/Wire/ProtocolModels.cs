@@ -49,7 +49,10 @@ public sealed record AuthMessage(
     string? LatestEventId,
     long LatestTs,
     string Sig,
-    string? RelaySig = null)
+    string? RelaySig = null,
+    string? RoomName = null,
+    bool? RoomVisible = null,
+    string? ExpectedPublicRoomId = null)
 {
     public static AuthMessage Create(
         string groupId,
@@ -59,8 +62,11 @@ public sealed record AuthMessage(
         string? latestEventId,
         long latestTs,
         string sig,
-        string? relaySig = null) =>
-        new("auth", ProtocolConstants.ProtocolVersion, groupId, deviceId, deviceName, platform, latestEventId, latestTs, sig, relaySig);
+        string? relaySig = null,
+        string? roomName = null,
+        bool? roomVisible = null,
+        string? expectedPublicRoomId = null) =>
+        new("auth", ProtocolConstants.ProtocolVersion, groupId, deviceId, deviceName, platform, latestEventId, latestTs, sig, relaySig, roomName, roomVisible, expectedPublicRoomId);
 }
 
 public sealed record AuthOkMessage(
@@ -70,15 +76,60 @@ public sealed record AuthOkMessage(
     string? ServerDeviceId,
     string? ServerSig,
     List<PeerInfo> Peers,
-    LatestItemMeta? LatestMeta)
+    LatestItemMeta? LatestMeta,
+    string? PublicRoomId = null)
 {
     public static AuthOkMessage Create(
         string sessionId,
         List<PeerInfo> peers,
         LatestItemMeta? latestMeta,
         string? serverDeviceId = null,
-        string? serverSig = null) =>
-        new("auth_ok", ProtocolConstants.ProtocolVersion, sessionId, serverDeviceId, serverSig, peers, latestMeta);
+        string? serverSig = null,
+        string? publicRoomId = null) =>
+        new("auth_ok", ProtocolConstants.ProtocolVersion, sessionId, serverDeviceId, serverSig, peers, latestMeta, publicRoomId);
+}
+
+/// <summary>
+/// 房间大厅中对外展示的公开房间摘要（不包含 GroupId，避免离线撞库）。
+/// </summary>
+public sealed record LobbyRoomInfo(
+    string PublicRoomId,
+    string RoomName,
+    int PeerCount);
+
+/// <summary>
+/// 请求中转站返回公开房间大厅列表。
+/// </summary>
+public sealed record ListRoomsMessage(
+    string T,
+    int V,
+    string? RelaySig = null)
+{
+    public static ListRoomsMessage Create(string? relaySig = null) =>
+        new("list_rooms", ProtocolConstants.ProtocolVersion, relaySig);
+}
+
+/// <summary>
+/// 中转站返回的公开房间列表响应。
+/// </summary>
+public sealed record RoomsListMessage(
+    string T,
+    List<LobbyRoomInfo> Rooms)
+{
+    public static RoomsListMessage Create(List<LobbyRoomInfo> rooms) =>
+        new("rooms_list", rooms);
+}
+
+/// <summary>
+/// 在线更新当前房间的显示名称与大厅可见性。
+/// </summary>
+public sealed record RoomMetaMessage(
+    string T,
+    string RoomName,
+    bool RoomVisible)
+{
+    public static RoomMetaMessage Create(string roomName, bool roomVisible) =>
+        new("room_meta", roomName, roomVisible);
 }
 
 public sealed record AuthErrorMessage(
@@ -177,7 +228,8 @@ public sealed record PairErrorMessage(
 public sealed record PairSecretsPayload(
     string SyncKey,
     string RelayUrl,
-    string RelayToken);
+    string RelayToken,
+    string? RoomName = null);
 
 public sealed record FileStreamMeta(
     string TransferId,

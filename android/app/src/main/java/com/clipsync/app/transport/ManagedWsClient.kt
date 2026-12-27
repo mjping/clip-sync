@@ -17,12 +17,16 @@ import com.clipsync.app.protocol.FileCancelMessage
 import com.clipsync.app.protocol.FileDoneMessage
 import com.clipsync.app.protocol.FileOfferMessage
 import com.clipsync.app.protocol.FileStreamCodec
+import com.clipsync.app.protocol.ListRoomsMessage
+import com.clipsync.app.protocol.LobbyRoomInfo
 import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.PeersMessage
 import com.clipsync.app.protocol.PingMessage
 import com.clipsync.app.protocol.PongMessage
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
+import com.clipsync.app.protocol.RoomMetaMessage
+import com.clipsync.app.protocol.RoomsListMessage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,13 +76,21 @@ class ManagedWsClient(
     private val onFileChunkReceived: (DecodedFileChunkFrame) -> Unit = {},
     private val onFileDoneReceived: (FileDoneMessage) -> Unit = {},
     private val onFileAckReceived: (FileAckMessage) -> Unit = {},
-    private val onFileCancelReceived: (FileCancelMessage) -> Unit = {}
+    private val onFileCancelReceived: (FileCancelMessage) -> Unit = {},
+    private val getRoomMeta: (() -> Pair<String, Boolean>)? = null
 ) {
     private val backoffSec = intArrayOf(1, 2, 4, 8, 15, 30)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val reassembler = ChunkReassembler()
     private val pingSeq = AtomicLong(0)
     private val pendingPongs = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
+
+    @Volatile
+    private var pendingRoomsList: CompletableDeferred<List<LobbyRoomInfo>>? = null
+
+    @Volatile
+    var publicRoomId: String? = null
+        private set
 
     private val okHttp = OkHttpClient.Builder()
         .connectTimeout(ProtocolConstants.CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -145,6 +157,28 @@ class ManagedWsClient(
         return runCatching { ws.send(json) }.getOrDefault(false)
     }
 
+    fun sendRoomMeta(roomName: String, visibleInLobby: Boolean) {
+        val ws = activeSocket ?: return
+        if (state != WsClientState.Ready) return
+        runCatching { ws.send(ProtocolJson.encode(RoomMetaMessage(roomName = roomName, roomVisible = visibleInLobby))) }
+    }
+
+    suspend fun requestRoomsList(): List<LobbyRoomInfo>? {
+        val ws = activeSocket ?: return null
+        if (state != WsClientState.Ready) return null
+        val deferred = CompletableDeferred<List<LobbyRoomInfo>>()
+        pendingRoomsList?.cancel()
+        pendingRoomsList = deferred
+        val sent = runCatching { ws.send(ProtocolJson.encode(ListRoomsMessage())) }.getOrDefault(false)
+        if (!sent) {
+            pendingRoomsList = null
+            return null
+        }
+        return withTimeoutOrNull(3_000L) { deferred.await() }.also {
+            if (pendingRoomsList === deferred) pendingRoomsList = null
+        }
+    }
+
     suspend fun sendBinaryWithBackpressure(frame: ByteArray): Boolean {
         val ws = activeSocket ?: return false
         if (state != WsClientState.Ready) return false
@@ -203,6 +237,7 @@ class ManagedWsClient(
                                         relayToken, ch.nonce, keys.groupId, deviceId, ProtocolConstants.PLATFORM_ANDROID
                                     )
                                 } else null
+                                val meta = if (!isLanDirect) getRoomMeta?.invoke() else null
 
                                 val auth = AuthMessage(
                                     groupId = keys.groupId,
@@ -212,7 +247,9 @@ class ManagedWsClient(
                                     latestEventId = latestId,
                                     latestTs = latestTs,
                                     sig = sig,
-                                    relaySig = relaySig
+                                    relaySig = relaySig,
+                                    roomName = meta?.first,
+                                    roomVisible = meta?.second
                                 )
                                 webSocket.send(ProtocolJson.encode(auth))
                             }.onFailure {
@@ -249,6 +286,7 @@ class ManagedWsClient(
                                 activeSocket = webSocket
                                 reassembler.clear()
                                 attempt = 0
+                                publicRoomId = ok.publicRoomId
                                 peers = ok.peers
                                 AppLogger.info("WsClient", "Connected (${if (isLanDirect) "LAN" else "Relay"}) to $endpointUrl, peers=${peers.size}")
                                 setState(WsClientState.Ready, "")
@@ -267,6 +305,13 @@ class ManagedWsClient(
                                 val msg = ProtocolJson.decode<PeersMessage>(text)
                                 peers = msg.peers
                                 onPeersChanged(peers)
+                            }
+                        }
+
+                        "rooms_list" -> {
+                            runCatching {
+                                val msg = ProtocolJson.decode<RoomsListMessage>(text)
+                                pendingRoomsList?.complete(msg.rooms)
                             }
                         }
 

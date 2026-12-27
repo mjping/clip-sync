@@ -75,8 +75,36 @@ public partial class App : System.Windows.Application
         _mainWindow = new MainWindow(_settings, _historyDb);
         _mainWindow.ReconnectClicked += () => _syncEngine?.TriggerReconnectNow();
         _mainWindow.TogglePauseClicked += TogglePause;
+        _mainWindow.SyncEnabledChanged += SetSyncEnabled;
         _mainWindow.SettingsSaved += OnSettingsSaved;
         _mainWindow.PairingKeySaved += OnPairingKeySaved;
+        _mainWindow.RoomMetaChanged += OnRoomMetaChanged;
+        _mainWindow.CreateNewRoomRequested += OnCreateNewRoomRequested;
+        _mainWindow.SwitchSavedRoomRequested += OnSwitchSavedRoomRequested;
+        _mainWindow.DeleteSavedRoomRequested += OnDeleteSavedRoomRequested;
+        _mainWindow.JoinLobbyRoomRequested += OnJoinLobbyRoomRequested;
+        _mainWindow.RequestLanPairForRoomRequested += room =>
+        {
+            if (string.IsNullOrWhiteSpace(room.LanHost) || room.LanWsPort <= 0 || string.IsNullOrWhiteSpace(room.LanDeviceId)) return;
+            var dev = new DiscoveredLanDevice(
+                room.LanDeviceId,
+                room.LanDeviceName ?? room.RoomName,
+                ProtocolConstants.PlatformWindows,
+                room.LanHost,
+                room.LanWsPort,
+                string.Empty,
+                IsSameGroup: false,
+                IsConnected: false,
+                DateTimeOffset.UtcNow,
+                room.RoomName,
+                room.PublicRoomId,
+                room.PeerCount);
+            _ = ConnectOrPairLanDeviceAsync(dev);
+        };
+        _mainWindow.VerifyLobbyRoomPasswordHandler = (room, pwd, ct) =>
+            _syncEngine is not null
+                ? _syncEngine.VerifyLobbyRoomPasswordAsync(room, pwd, ct)
+                : Task.FromResult(new RoomLobbyClient.PasswordVerifyResult(false, "同步引擎未就绪"));
         _mainWindow.CopyPairingTextRequested += CopyPairingTextLocally;
         _mainWindow.AutoStartChanged += OnAutoStartChanged;
         _mainWindow.QuickPopupConfigChanged += OnQuickPopupConfigChanged;
@@ -89,7 +117,7 @@ public partial class App : System.Windows.Application
             AppSettingsStore.Save(_settings);
         };
         _mainWindow.FileCancelRequested += transferId => _syncEngine?.CancelFileTransfer(transferId);
-        _mainWindow.ScanLanDevicesRequested += () => _ = ScanLanDevicesAsync();
+        _mainWindow.ScanLanDevicesRequested += () => _ = RefreshLobbyRoomsAsync();
         _mainWindow.ConnectLanDeviceRequested += device => _ = ConnectOrPairLanDeviceAsync(device);
         _mainWindow.DisconnectLanDeviceRequested += deviceId => _ = DisconnectLanDeviceAsync(deviceId);
         _mainWindow.CancelOutboundPairRequested += () => _outboundPairCts?.Cancel();
@@ -149,6 +177,7 @@ public partial class App : System.Windows.Application
             });
         };
         engine.DiscoveredDevicesChanged += devices => _mainWindow?.UpdateLanDevices(devices);
+        engine.LobbyRoomsChanged += (rooms, notice) => _mainWindow?.UpdateLobbyRooms(rooms, notice);
         engine.HistoryAdded += item => _mainWindow?.AddHistoryItem(item);
         engine.HistoryStatusUpdated += (id, transport, status, isError, isPending) =>
             _mainWindow?.ApplyHistoryStatusUpdate(id, transport, status, isError, isPending);
@@ -165,6 +194,7 @@ public partial class App : System.Windows.Application
         _syncEngine = engine;
         engine.Start();
         _mainWindow?.UpdateLanDevices(engine.GetDiscoveredDevicesSnapshot());
+        _mainWindow?.UpdateLobbyRooms(engine.GetLobbyRoomsSnapshot(), engine.RelayLobbyNotice);
     }
 
     private async Task<bool> HandlePairApprovalAsync(PairApprovalRequest request, CancellationToken ct)
@@ -193,13 +223,13 @@ public partial class App : System.Windows.Application
         return await tcs.Task.ConfigureAwait(false);
     }
 
-    private async Task ScanLanDevicesAsync()
+    private async Task RefreshLobbyRoomsAsync()
     {
         if (_syncEngine is null) return;
         _mainWindow?.SetLanScanningState(true);
         try
         {
-            await _syncEngine.ScanLanDevicesAsync().ConfigureAwait(true);
+            await _syncEngine.RefreshLobbyRoomsAsync().ConfigureAwait(true);
         }
         finally
         {
@@ -246,25 +276,12 @@ public partial class App : System.Windows.Application
             _mainWindow?.ShowOutboundPairBanner(null);
 
             var incomingRelayUrl = secrets.RelayUrl?.Trim() ?? string.Empty;
-            var updated = new AppSettings
-            {
-                DeviceId = _settings.DeviceId,
-                DeviceName = _settings.DeviceName,
-                SyncKey = secrets.SyncKey,
-                RelayEnabled = !string.IsNullOrWhiteSpace(incomingRelayUrl),
-                RelayUrl = string.IsNullOrWhiteSpace(incomingRelayUrl) ? _settings.RelayUrl : incomingRelayUrl,
-                RelayToken = string.IsNullOrWhiteSpace(secrets.RelayToken) ? _settings.RelayToken : secrets.RelayToken,
-                LanWsPort = _settings.LanWsPort,
-                LanUdpPort = _settings.LanUdpPort,
-                FileDownloadDir = _settings.FileDownloadDir,
-                AutoStart = _settings.AutoStart,
-                SyncEnabled = _settings.SyncEnabled,
-                HistoryRetentionHours = _settings.HistoryRetentionHours,
-                TakeOverSystemWinV = _settings.TakeOverSystemWinV,
-                AlternatePopupShortcut = _settings.AlternatePopupShortcut,
-                QuickPopupLeft = _settings.QuickPopupLeft,
-                QuickPopupTop = _settings.QuickPopupTop
-            };
+            var updated = _settings.WithSyncKey(
+                secrets.SyncKey,
+                roomName: string.IsNullOrWhiteSpace(secrets.RoomName) ? device.RoomName : secrets.RoomName);
+            updated.RelayEnabled = !string.IsNullOrWhiteSpace(incomingRelayUrl);
+            updated.RelayUrl = string.IsNullOrWhiteSpace(incomingRelayUrl) ? _settings.RelayUrl : incomingRelayUrl;
+            updated.RelayToken = string.IsNullOrWhiteSpace(secrets.RelayToken) ? _settings.RelayToken : secrets.RelayToken;
 
             _settings = updated;
             AppSettingsStore.Save(_settings);
@@ -419,7 +436,67 @@ public partial class App : System.Windows.Application
         AppSettingsStore.Save(_settings);
         _mainWindow?.LoadPairingSettings(_settings);
         await RestartSyncEngineAsync().ConfigureAwait(true);
-        _mainWindow?.ShowNotice("配对口令已保存，二维码已更新");
+        _mainWindow?.ShowNotice("房间密码已更新，正在重新连接");
+    }
+
+    private void OnRoomMetaChanged(string roomName, bool visibleInLobby)
+    {
+        _settings.RoomName = RoomNameGenerator.Normalize(roomName, _settings.RoomName);
+        _settings.RoomVisibleInLobby = visibleInLobby;
+        _settings.UpsertCurrentRoomIntoSaved();
+        AppSettingsStore.Save(_settings);
+        _mainWindow?.LoadPairingSettings(_settings);
+        _syncEngine?.UpdateRoomMeta(_settings.RoomName, _settings.RoomVisibleInLobby);
+        _mainWindow?.ShowNotice(visibleInLobby
+            ? $"房间「{_settings.RoomName}」已在大厅公开显示"
+            : $"房间「{_settings.RoomName}」已设为隐藏");
+    }
+
+    private async void OnCreateNewRoomRequested()
+    {
+        _settings.UpsertCurrentRoomIntoSaved();
+        var newName = RoomNameGenerator.Generate();
+        var newKey = ClipSync.Protocol.Crypto.SyncCrypto.GenerateSyncKey();
+        _settings = _settings.WithSyncKey(newKey, newName, visibleInLobby: true);
+        AppSettingsStore.Save(_settings);
+        _mainWindow?.LoadPairingSettings(_settings);
+        await RestartSyncEngineAsync().ConfigureAwait(true);
+        _mainWindow?.ShowNotice($"已新建并切换到房间「{newName}」");
+    }
+
+    private async void OnSwitchSavedRoomRequested(SavedRoom room)
+    {
+        if (string.IsNullOrWhiteSpace(room.SyncKey)) return;
+        _settings = _settings.WithSyncKey(room.SyncKey, room.RoomName, room.VisibleInLobby);
+        AppSettingsStore.Save(_settings);
+        _mainWindow?.LoadPairingSettings(_settings);
+        await RestartSyncEngineAsync().ConfigureAwait(true);
+        _mainWindow?.ShowNotice($"已切换到房间「{_settings.RoomName}」");
+    }
+
+    private void OnDeleteSavedRoomRequested(string groupId)
+    {
+        if (!_settings.RemoveSavedRoom(groupId)) return;
+        AppSettingsStore.Save(_settings);
+        _mainWindow?.LoadPairingSettings(_settings);
+        _mainWindow?.ShowNotice("已从常用房间列表移除");
+    }
+
+    private async void OnJoinLobbyRoomRequested(LobbyRoomDisplayItem room, string verifiedPassword, bool filesOnly)
+    {
+        _settings.UpsertCurrentRoomIntoSaved();
+        _settings = _settings.WithSyncKey(verifiedPassword, room.RoomName, visibleInLobby: true);
+        _settings.SyncEnabled = !filesOnly;
+        AppSettingsStore.Save(_settings);
+        _mainWindow?.LoadPairingSettings(_settings);
+        await RestartSyncEngineAsync().ConfigureAwait(true);
+
+        if (room.HasLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0 && !string.IsNullOrWhiteSpace(room.LanDeviceId))
+            _syncEngine?.ConnectOutboundLanPeer(room.LanDeviceId, room.LanHost, room.LanWsPort);
+
+        _mainWindow?.ShowNotice(filesOnly
+            ? $"已进入房间「{room.RoomName}」（已临时关闭剪贴板，仅传文件）"
+            : $"已进入房间「{room.RoomName}」");
     }
 
     private async Task RestartSyncEngineAsync()
@@ -433,11 +510,17 @@ public partial class App : System.Windows.Application
         StartSyncEngine(_settings);
     }
 
-    private void TogglePause()
+    private void TogglePause() => SetSyncEnabled(!_settings.SyncEnabled);
+
+    private void SetSyncEnabled(bool enabled)
     {
-        _settings.SyncEnabled = !_settings.SyncEnabled;
+        if (_settings.SyncEnabled == enabled) return;
+        _settings.SyncEnabled = enabled;
         AppSettingsStore.Save(_settings);
-        _syncEngine?.SetSyncEnabled(_settings.SyncEnabled);
+        _syncEngine?.SetSyncEnabled(enabled);
+        _mainWindow?.ShowNotice(enabled
+            ? "已恢复剪贴板自动同步"
+            : "已临时关闭剪贴板同步（传文件不受影响）");
     }
 
     private async Task SendFilesAsync(IReadOnlyList<string> paths, FileTargetDevice? target)

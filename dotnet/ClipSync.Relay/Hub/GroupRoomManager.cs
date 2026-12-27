@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using ClipSync.Protocol.Transport;
 using ClipSync.Protocol.Wire;
 
@@ -18,18 +19,29 @@ public sealed class RelayPeerSession : IAsyncDisposable
     public string DeviceId { get; }
     public string DeviceName { get; }
     public string Platform { get; }
+    public string? RoomName { get; set; }
+    public bool? RoomVisible { get; set; }
     public WebSocketConnection Connection { get; }
     public ChunkReassembler Reassembler { get; } = new();
     public ConcurrentDictionary<string, HashSet<string>> EventExcludes { get; } = new(StringComparer.Ordinal);
     public ConcurrentDictionary<string, FileTransferRoute> FileRoutes { get; } = new(StringComparer.Ordinal);
 
-    public RelayPeerSession(string groupId, string deviceId, string deviceName, string platform, WebSocketConnection connection)
+    public RelayPeerSession(
+        string groupId,
+        string deviceId,
+        string deviceName,
+        string platform,
+        WebSocketConnection connection,
+        string? roomName = null,
+        bool? roomVisible = null)
     {
         GroupId = groupId;
         DeviceId = deviceId;
         DeviceName = deviceName;
         Platform = platform;
         Connection = connection;
+        RoomName = roomName;
+        RoomVisible = roomVisible;
     }
 
     public PeerInfo ToPeerInfo() => new(DeviceId, DeviceName, Platform);
@@ -45,6 +57,9 @@ public sealed record CachedLatestEntry(EncryptedBlobEnvelope Envelope, DateTimeO
 public sealed class GroupRoom
 {
     public string GroupId { get; }
+    public string PublicRoomId { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+    public string RoomName { get; set; } = string.Empty;
+    public bool VisibleInLobby { get; set; }
     public Lock Gate { get; } = new();
     public Dictionary<string, RelayPeerSession> Peers { get; } = new(StringComparer.Ordinal);
     public CachedLatestEntry? Latest { get; set; }
@@ -60,6 +75,8 @@ public sealed class GroupRoomManager
 {
     private readonly Lock _globalGate = new();
     private readonly Dictionary<string, GroupRoom> _rooms = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, GroupRoom> _roomsByPublicId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _passwordFailuresByIp = new(StringComparer.OrdinalIgnoreCase);
     private readonly RelayOptions _options;
     private readonly ILogger<GroupRoomManager> _logger;
     private long _totalCachedBytes;
@@ -86,6 +103,125 @@ public sealed class GroupRoomManager
         }
     }
 
+    /// <summary>
+    /// 返回所有当前在线且开启了大厅可见性的房间摘要（绝不包含 GroupId）。
+    /// </summary>
+    public List<LobbyRoomInfo> ListPublicRooms()
+    {
+        List<GroupRoom> snapshot;
+        lock (_globalGate)
+        {
+            snapshot = _rooms.Values.ToList();
+        }
+
+        var result = new List<LobbyRoomInfo>();
+        foreach (var room in snapshot)
+        {
+            lock (room.Gate)
+            {
+                if (room.Peers.Count <= 0 || !room.VisibleInLobby)
+                    continue;
+
+                var displayName = string.IsNullOrWhiteSpace(room.RoomName) ? "未命名房间" : room.RoomName;
+                result.Add(new LobbyRoomInfo(room.PublicRoomId, displayName, room.Peers.Count));
+            }
+        }
+
+        return result
+            .OrderByDescending(r => r.PeerCount)
+            .ThenBy(r => r.RoomName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>
+    /// 校验客户端在房间大厅中输入的密码是否匹配目标公开房间（不暴露 GroupId，且不会误建幽灵房间）。
+    /// </summary>
+    public bool ValidateExpectedPublicRoom(
+        string expectedPublicRoomId,
+        string candidateGroupId,
+        out string errCode,
+        out string errMsg)
+    {
+        errCode = string.Empty;
+        errMsg = string.Empty;
+
+        GroupRoom? target;
+        lock (_globalGate)
+        {
+            _roomsByPublicId.TryGetValue(expectedPublicRoomId.Trim(), out target);
+        }
+
+        if (target is null)
+        {
+            errCode = "ROOM_NOT_FOUND";
+            errMsg = "该房间已关闭或无人在线";
+            return false;
+        }
+
+        lock (target.Gate)
+        {
+            if (target.Peers.Count <= 0)
+            {
+                errCode = "ROOM_NOT_FOUND";
+                errMsg = "该房间已关闭或无人在线";
+                return false;
+            }
+
+            if (!string.Equals(target.GroupId, candidateGroupId, StringComparison.OrdinalIgnoreCase))
+            {
+                errCode = "ROOM_PASSWORD_INVALID";
+                errMsg = "房间密码错误";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public bool IsPasswordRateLimited(string clientIp)
+    {
+        var max = Math.Max(1, _options.MaxRoomPasswordFailuresPerMinute);
+        if (!_passwordFailuresByIp.TryGetValue(clientIp, out var queue))
+            return false;
+
+        var cutoff = DateTimeOffset.UtcNow.AddSeconds(-60);
+        lock (queue)
+        {
+            while (queue.Count > 0 && queue.Peek() < cutoff)
+                queue.Dequeue();
+            return queue.Count >= max;
+        }
+    }
+
+    public void RecordPasswordFailure(string clientIp)
+    {
+        var queue = _passwordFailuresByIp.GetOrAdd(clientIp, _ => new Queue<DateTimeOffset>());
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now.AddSeconds(-60);
+        lock (queue)
+        {
+            while (queue.Count > 0 && queue.Peek() < cutoff)
+                queue.Dequeue();
+            queue.Enqueue(now);
+        }
+    }
+
+    public void UpdateRoomMeta(GroupRoom room, RelayPeerSession session, string? roomName, bool visibleInLobby)
+    {
+        lock (room.Gate)
+        {
+            room.LastActivityUtc = DateTimeOffset.UtcNow;
+            if (!string.IsNullOrWhiteSpace(roomName))
+            {
+                var normalized = RoomNameGenerator.Normalize(roomName, room.RoomName);
+                session.RoomName = normalized;
+                room.RoomName = normalized;
+            }
+            session.RoomVisible = visibleInLobby;
+            room.VisibleInLobby = visibleInLobby;
+        }
+    }
+
     public async Task<(GroupRoom Room, List<PeerInfo> OtherPeers, LatestItemMeta? LatestMeta)> JoinAsync(
         RelayPeerSession session,
         CancellationToken ct)
@@ -104,12 +240,18 @@ public sealed class GroupRoomManager
 
                 room = new GroupRoom(session.GroupId);
                 _rooms[session.GroupId] = room;
+                _roomsByPublicId[room.PublicRoomId] = room;
             }
         }
 
         lock (room.Gate)
         {
             room.LastActivityUtc = DateTimeOffset.UtcNow;
+            if (!string.IsNullOrWhiteSpace(session.RoomName))
+                room.RoomName = RoomNameGenerator.Normalize(session.RoomName, room.RoomName);
+            if (session.RoomVisible.HasValue)
+                room.VisibleInLobby = session.RoomVisible.Value;
+
             if (room.Peers.TryGetValue(session.DeviceId, out var existing))
                 replaced = existing;
 
@@ -524,6 +666,7 @@ public sealed class GroupRoomManager
 
         if (victimKey is not null && _rooms.Remove(victimKey, out var removed))
         {
+            _roomsByPublicId.Remove(removed.PublicRoomId);
             lock (removed.Gate)
             {
                 if (removed.Latest is not null)

@@ -36,6 +36,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<SyncHistoryItem> _history = [];
     private readonly ObservableCollection<FileTransferItem> _files = [];
     private readonly ObservableCollection<DiscoveredLanDevice> _lanDevices = [];
+    private readonly ObservableCollection<LobbyRoomDisplayItem> _lobbyRooms = [];
     private readonly ObservableCollection<RelayPeerDisplayItem> _relayPeers = [];
     private List<FileTargetDevice> _onlineFileTargets = [];
     private string _selectedFileTargetId = string.Empty;
@@ -56,8 +57,15 @@ public partial class MainWindow : Window
 
     public event Action? ReconnectClicked;
     public event Action? TogglePauseClicked;
+    public event Action<bool>? SyncEnabledChanged;
     public event Action<AppSettings>? SettingsSaved;
     public event Action<string>? PairingKeySaved;
+    public event Action<string, bool>? RoomMetaChanged;
+    public event Action? CreateNewRoomRequested;
+    public event Action<SavedRoom>? SwitchSavedRoomRequested;
+    public event Action<string>? DeleteSavedRoomRequested;
+    public event Action<LobbyRoomDisplayItem, string, bool>? JoinLobbyRoomRequested;
+    public event Action<LobbyRoomDisplayItem>? RequestLanPairForRoomRequested;
     public event Action<string, string>? CopyPairingTextRequested;
     public event Action<bool>? AutoStartChanged;
     public event Action<bool, string>? QuickPopupConfigChanged;
@@ -69,6 +77,8 @@ public partial class MainWindow : Window
     public event Action<DiscoveredLanDevice>? ConnectLanDeviceRequested;
     public event Action<string>? DisconnectLanDeviceRequested;
     public event Action? CancelOutboundPairRequested;
+
+    public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
 
     public MainWindow(AppSettings initialSettings, HistoryDatabase historyDb)
     {
@@ -91,6 +101,7 @@ public partial class MainWindow : Window
         HistoryList.ItemsSource = _history;
         FileList.ItemsSource = _files;
         LanDevicesList.ItemsSource = _lanDevices;
+        LobbyRoomsList.ItemsSource = _lobbyRooms;
         RelayPeersList.ItemsSource = _relayPeers;
 
         AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
@@ -132,6 +143,12 @@ public partial class MainWindow : Window
 
             PauseButtonLabel.Text = syncEnabled ? "暂停" : "恢复";
             PauseButtonIcon.Text = syncEnabled ? "\uE769" : "\uE768";
+            ClipboardPausedBanner.Visibility = syncEnabled ? Visibility.Collapsed : Visibility.Visible;
+
+            var prevLoading = _loadingSettingsForm;
+            _loadingSettingsForm = true;
+            RoomClipboardSyncCheck.IsChecked = syncEnabled;
+            _loadingSettingsForm = prevLoading;
 
             var showReconnect = snapshot.Level is TrayStatusLevel.Connecting or TrayStatusLevel.Error or TrayStatusLevel.Idle
                 || snapshot.RelayLevel == RelayStatusLevel.Error;
@@ -475,14 +492,41 @@ public partial class MainWindow : Window
     {
         Dispatcher.Invoke(() =>
         {
+            var sameRoomOnly = devices.Where(d => d.IsConnected || d.IsSameGroup).ToList();
             _lanDevices.Clear();
-            foreach (var d in devices)
+            foreach (var d in sameRoomOnly)
                 _lanDevices.Add(d);
 
             LanDevicesCountText.Text = $"{_lanDevices.Count} 台";
             var hasDevices = _lanDevices.Count > 0;
+            LanDevicesCard.Visibility = hasDevices ? Visibility.Visible : Visibility.Collapsed;
             LanDevicesList.Visibility = hasDevices ? Visibility.Visible : Visibility.Collapsed;
-            EmptyLanDevicesState.Visibility = hasDevices ? Visibility.Collapsed : Visibility.Visible;
+            EmptyLanDevicesState.Visibility = Visibility.Collapsed;
+        });
+    }
+
+    public void UpdateLobbyRooms(IReadOnlyList<LobbyRoomDisplayItem> rooms, string? relayNotice)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _lobbyRooms.Clear();
+            foreach (var r in rooms)
+                _lobbyRooms.Add(r);
+
+            LobbyRoomsCountText.Text = $"{_lobbyRooms.Count} 个";
+            var hasRooms = _lobbyRooms.Count > 0;
+            LobbyRoomsList.Visibility = hasRooms ? Visibility.Visible : Visibility.Collapsed;
+            EmptyLobbyRoomsState.Visibility = hasRooms ? Visibility.Collapsed : Visibility.Visible;
+
+            if (!string.IsNullOrWhiteSpace(relayNotice))
+            {
+                LobbyRelayNoticeText.Text = relayNotice;
+                LobbyRelayNoticeBanner.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                LobbyRelayNoticeBanner.Visibility = Visibility.Collapsed;
+            }
         });
     }
 
@@ -491,7 +535,7 @@ public partial class MainWindow : Window
         Dispatcher.Invoke(() =>
         {
             ScanLanButton.IsEnabled = !scanning;
-            ScanLanButtonLabel.Text = scanning ? "扫描中..." : "刷新扫描";
+            ScanLanButtonLabel.Text = scanning ? "刷新中..." : "刷新大厅";
         });
     }
 
@@ -514,12 +558,27 @@ public partial class MainWindow : Window
     public void LoadPairingSettings(AppSettings settings)
     {
         var keyChanged = _settings.SyncKey != settings.SyncKey;
+        var nameChanged = _settings.RoomName != settings.RoomName;
         _settings = settings;
-        if (keyChanged)
+        var prevLoading = _loadingSettingsForm;
+        _loadingSettingsForm = true;
+        try
         {
-            SyncKeyBox.Text = settings.SyncKey;
-            UpdatePairingActions();
+            if (keyChanged || string.IsNullOrWhiteSpace(SyncKeyBox.Text))
+                SyncKeyBox.Text = settings.SyncKey;
+            if (nameChanged || string.IsNullOrWhiteSpace(RoomNameBox.Text))
+                RoomNameBox.Text = settings.RoomName;
+            RoomVisibleCheck.IsChecked = settings.RoomVisibleInLobby;
+            RoomClipboardSyncCheck.IsChecked = settings.SyncEnabled;
+            ClipboardPausedBanner.Visibility = settings.SyncEnabled ? Visibility.Collapsed : Visibility.Visible;
         }
+        finally
+        {
+            _loadingSettingsForm = prevLoading;
+        }
+        UpdatePairingActions();
+        UpdateRoomNameActions();
+        RebuildSavedRoomsPanel();
         RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
     }
 
@@ -711,7 +770,7 @@ public partial class MainWindow : Window
             : NavFiles.IsChecked == true
                 ? "传文件"
                 : NavPairing.IsChecked == true
-                    ? "设备配对"
+                    ? "房间"
                     : "系统设置";
 
         if (NavPairing.IsChecked == true)
@@ -1139,7 +1198,7 @@ public partial class MainWindow : Window
         try
         {
             if (string.IsNullOrWhiteSpace(_settings.SyncKey)) return;
-            var nextUri = PairingUri.Encode(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken, lanEndpoint);
+            var nextUri = PairingUri.Encode(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken, lanEndpoint, _settings.RoomName);
             if (string.Equals(nextUri, _currentPairingUri, StringComparison.Ordinal) && QrCodeImage.Source is not null)
                 return;
             _currentPairingUri = nextUri;
@@ -1311,6 +1370,206 @@ public partial class MainWindow : Window
 
     private void OnReconnectClick(object sender, RoutedEventArgs e) => ReconnectClicked?.Invoke();
     private void OnTogglePauseClick(object sender, RoutedEventArgs e) => TogglePauseClicked?.Invoke();
+    private void OnResumeClipboardSyncClick(object sender, RoutedEventArgs e) => SyncEnabledChanged?.Invoke(true);
+
+    private void OnRoomClipboardSyncChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _loadingSettingsForm || RoomClipboardSyncCheck is null) return;
+        SyncEnabledChanged?.Invoke(RoomClipboardSyncCheck.IsChecked == true);
+    }
+
+    private void OnRoomNameChanged(object sender, TextChangedEventArgs e) => UpdateRoomNameActions();
+
+    private void UpdateRoomNameActions()
+    {
+        if (RoomNameBox is null || SaveRoomNameButton is null) return;
+        var current = RoomNameBox.Text.Trim();
+        var changed = !string.IsNullOrEmpty(current) && !string.Equals(current, _settings.RoomName, StringComparison.Ordinal);
+        SaveRoomNameButton.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnRandomRoomNameClick(object sender, RoutedEventArgs e)
+    {
+        var generated = RoomNameGenerator.Generate();
+        RoomNameBox.Text = generated;
+        RoomMetaChanged?.Invoke(generated, RoomVisibleCheck.IsChecked == true);
+    }
+
+    private void OnSaveRoomNameClick(object sender, RoutedEventArgs e)
+    {
+        var name = RoomNameBox.Text.Trim();
+        if (string.IsNullOrEmpty(name))
+        {
+            ShowNotice("房间名不能为空");
+            RoomNameBox.Focus();
+            return;
+        }
+        RoomMetaChanged?.Invoke(name, RoomVisibleCheck.IsChecked == true);
+    }
+
+    private void OnRoomVisibleChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _loadingSettingsForm || RoomVisibleCheck is null) return;
+        var name = string.IsNullOrWhiteSpace(RoomNameBox.Text) ? _settings.RoomName : RoomNameBox.Text.Trim();
+        RoomMetaChanged?.Invoke(name, RoomVisibleCheck.IsChecked == true);
+    }
+
+    private void OnCreateNewRoomClick(object sender, RoutedEventArgs e)
+    {
+        CreateNewRoomRequested?.Invoke();
+    }
+
+    private void OnLobbyRoomActionClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: LobbyRoomDisplayItem room }) return;
+
+        if (room.CanDirectConnectLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0 && !string.IsNullOrWhiteSpace(room.LanDeviceId))
+        {
+            ConnectLanDeviceRequested?.Invoke(new DiscoveredLanDevice(
+                room.LanDeviceId,
+                room.LanDeviceName ?? room.RoomName,
+                ProtocolConstants.PlatformWindows,
+                room.LanHost,
+                room.LanWsPort,
+                _currentGroupId,
+                IsSameGroup: true,
+                IsConnected: false,
+                DateTimeOffset.UtcNow,
+                room.RoomName,
+                room.PublicRoomId,
+                room.PeerCount));
+            return;
+        }
+
+        if (VerifyLobbyRoomPasswordHandler is null) return;
+        var dialog = new JoinRoomWindow(room, VerifyLobbyRoomPasswordHandler) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+
+        if (dialog.RequestedLanPairing)
+        {
+            RequestLanPairForRoomRequested?.Invoke(room);
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(dialog.VerifiedPassword))
+            JoinLobbyRoomRequested?.Invoke(room, dialog.VerifiedPassword, dialog.FilesOnly);
+    }
+
+    private void RebuildSavedRoomsPanel()
+    {
+        if (SavedRoomsPanel is null || SavedRoomsSection is null) return;
+        SavedRoomsPanel.Children.Clear();
+        var rooms = _settings.SavedRooms ?? [];
+        if (rooms.Count < 2)
+        {
+            SavedRoomsSection.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        SavedRoomsSection.Visibility = Visibility.Visible;
+        var currentGid = string.Empty;
+        try { currentGid = SyncCrypto.DeriveKeys(_settings.SyncKey).GroupId; } catch { }
+
+        foreach (var saved in rooms)
+        {
+            var isCurrent = !string.IsNullOrWhiteSpace(currentGid) &&
+                            string.Equals(saved.GroupId, currentGid, StringComparison.OrdinalIgnoreCase);
+
+            var row = new StackPanel
+            {
+                Orientation = System.Windows.Controls.Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            if (isCurrent)
+            {
+                row.Children.Add(new TextBlock
+                {
+                    Text = "\uE73E",
+                    FontFamily = new System.Windows.Media.FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                    FontSize = 10,
+                    Foreground = new SolidColorBrush(MediaColor.FromRgb(4, 120, 87)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 5, 0)
+                });
+            }
+
+            row.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(saved.RoomName) ? "未命名房间" : saved.RoomName,
+                FontSize = 12,
+                FontWeight = isCurrent ? FontWeights.SemiBold : FontWeights.Medium,
+                Foreground = new SolidColorBrush(isCurrent
+                    ? MediaColor.FromRgb(4, 120, 87)
+                    : MediaColor.FromRgb(30, 41, 59)),
+                VerticalAlignment = VerticalAlignment.Center,
+                MaxWidth = 140,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+
+            if (!isCurrent)
+            {
+                var delBtn = new System.Windows.Controls.Button
+                {
+                    Content = "\uE711",
+                    FontFamily = new System.Windows.Media.FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                    FontSize = 8.5,
+                    Foreground = new SolidColorBrush(MediaColor.FromRgb(148, 163, 184)),
+                    Background = System.Windows.Media.Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(4, 0, 0, 0),
+                    Margin = new Thickness(4, 0, 0, 0),
+                    Cursor = System.Windows.Input.Cursors.Hand,
+                    ToolTip = "从常用房间移除",
+                    FocusVisualStyle = null
+                };
+                var delTpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+                delTpl.VisualTree = new FrameworkElementFactory(typeof(ContentPresenter));
+                delBtn.Template = delTpl;
+                var gidToDelete = saved.GroupId;
+                delBtn.Click += (_, args) =>
+                {
+                    args.Handled = true;
+                    DeleteSavedRoomRequested?.Invoke(gidToDelete);
+                };
+                row.Children.Add(delBtn);
+            }
+
+            var chipBorder = new Border
+            {
+                Background = new SolidColorBrush(isCurrent
+                    ? MediaColor.FromRgb(230, 248, 243)
+                    : MediaColor.FromRgb(248, 250, 252)),
+                BorderBrush = new SolidColorBrush(isCurrent
+                    ? MediaColor.FromRgb(0, 179, 134)
+                    : MediaColor.FromRgb(226, 232, 240)),
+                BorderThickness = new Thickness(isCurrent ? 1.2 : 1),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(10, 5, isCurrent ? 10 : 8, 5),
+                Child = row
+            };
+
+            var chipBtn = new System.Windows.Controls.Button
+            {
+                Content = chipBorder,
+                Margin = new Thickness(0, 2, 6, 4),
+                Padding = new Thickness(0),
+                Background = System.Windows.Media.Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = isCurrent ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.Hand,
+                FocusVisualStyle = null
+            };
+            var chipTpl = new ControlTemplate(typeof(System.Windows.Controls.Button));
+            chipTpl.VisualTree = new FrameworkElementFactory(typeof(ContentPresenter));
+            chipBtn.Template = chipTpl;
+            if (!isCurrent)
+            {
+                var targetRoom = saved;
+                chipBtn.Click += (_, _) => SwitchSavedRoomRequested?.Invoke(targetRoom);
+            }
+            SavedRoomsPanel.Children.Add(chipBtn);
+        }
+    }
 
     private async void OnClearHistoryClick(object sender, RoutedEventArgs e)
     {
@@ -1365,7 +1624,7 @@ public partial class MainWindow : Window
 
     private void OnCopySyncKeyClick(object sender, RoutedEventArgs e)
     {
-        CopyPairingTextRequested?.Invoke(_settings.SyncKey, "已复制配对口令");
+        CopyPairingTextRequested?.Invoke(_settings.SyncKey, "已复制房间密码");
     }
 
     private void OnRegenerateKeyClick(object sender, RoutedEventArgs e)
@@ -1383,7 +1642,7 @@ public partial class MainWindow : Window
         var key = SyncKeyBox.Text.Trim();
         if (key.Length < 8)
         {
-            ShowNotice("配对口令至少需要 8 位");
+            ShowNotice("房间密码至少需要 8 位");
             SyncKeyBox.Focus();
             return;
         }
@@ -1408,7 +1667,7 @@ public partial class MainWindow : Window
     private void OnCopyPairingUriClick(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrWhiteSpace(_currentPairingUri)) return;
-        CopyPairingTextRequested?.Invoke(_currentPairingUri, "已复制配对链接");
+        CopyPairingTextRequested?.Invoke(_currentPairingUri, "已复制房间链接");
     }
 
     private void OnAutoStartSettingChanged(object sender, RoutedEventArgs e)
@@ -1505,28 +1764,21 @@ public partial class MainWindow : Window
             ? AppSettingsStore.DefaultFileDownloadDir
             : FileDownloadDirBox.Text.Trim();
 
-        var updated = new AppSettings
-        {
-            DeviceId = _settings.DeviceId,
-            DeviceName = string.IsNullOrWhiteSpace(DeviceNameBox.Text) ? Environment.MachineName : DeviceNameBox.Text.Trim(),
-            SyncKey = _settings.SyncKey,
-            RelayEnabled = relayEnabled,
-            RelayUrl = relayUrl,
-            RelayToken = RelayTokenBox.Text.Trim(),
-            LanWsPort = wsPort,
-            LanUdpPort = udpPort,
-            FileDownloadDir = downloadDir,
-            AutoStart = AutoStartCheck.IsChecked == true,
-            SyncEnabled = _settings.SyncEnabled,
-            HistoryRetentionHours = ReadSelectedRetentionHours(),
-            TakeOverSystemWinV = TakeOverWinVCheck.IsChecked == true,
-            AlternatePopupShortcut = ReadSelectedAlternateShortcut(),
-            QuickPopupLeft = _settings.QuickPopupLeft,
-            QuickPopupTop = _settings.QuickPopupTop,
-            LastFileTargetDeviceId = string.IsNullOrWhiteSpace(_selectedFileTargetId)
-                ? _settings.LastFileTargetDeviceId
-                : _selectedFileTargetId
-        };
+        var updated = _settings.Clone();
+        updated.DeviceName = string.IsNullOrWhiteSpace(DeviceNameBox.Text) ? Environment.MachineName : DeviceNameBox.Text.Trim();
+        updated.RelayEnabled = relayEnabled;
+        updated.RelayUrl = relayUrl;
+        updated.RelayToken = RelayTokenBox.Text.Trim();
+        updated.LanWsPort = wsPort;
+        updated.LanUdpPort = udpPort;
+        updated.FileDownloadDir = downloadDir;
+        updated.AutoStart = AutoStartCheck.IsChecked == true;
+        updated.HistoryRetentionHours = ReadSelectedRetentionHours();
+        updated.TakeOverSystemWinV = TakeOverWinVCheck.IsChecked == true;
+        updated.AlternatePopupShortcut = ReadSelectedAlternateShortcut();
+        updated.LastFileTargetDeviceId = string.IsNullOrWhiteSpace(_selectedFileTargetId)
+            ? _settings.LastFileTargetDeviceId
+            : _selectedFileTargetId;
 
         SettingsSaved?.Invoke(updated);
         ShowNotice("设置已保存并重新连接");

@@ -7,6 +7,7 @@ import com.clipsync.app.protocol.PairingInfo
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import com.clipsync.app.protocol.RelayUrlNormalizer
+import com.clipsync.app.protocol.RoomNameGenerator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,10 +16,27 @@ import kotlinx.serialization.encodeToString
 import java.io.File
 import java.security.SecureRandom
 
+/**
+ * 本地记住的常用房间，支持一键切换而不覆盖原房间密码。
+ */
+@Serializable
+data class SavedRoom(
+    val roomName: String,
+    val syncKey: String,
+    val visibleInLobby: Boolean = true,
+    val lastUsedMillis: Long = 0L
+) {
+    val groupId: String
+        get() = if (syncKey.isBlank()) "" else runCatching { SyncCrypto.deriveKeys(syncKey).groupId }.getOrDefault("")
+}
+
 data class AppConfig(
     val deviceId: String,
     val deviceName: String,
     val syncKey: String,
+    val roomName: String = "",
+    val roomVisibleInLobby: Boolean = true,
+    val savedRooms: List<SavedRoom> = emptyList(),
     val relayEnabled: Boolean = false,
     val relayUrl: String,
     val relayToken: String,
@@ -32,16 +50,74 @@ data class AppConfig(
     val effectiveRelayUrl: String get() = if (relayEnabled) RelayUrlNormalizer.normalizeOrEmpty(relayUrl) else ""
     val effectiveRelayToken: String get() = if (relayEnabled) relayToken.trim() else ""
 
-    fun withPairingKey(input: String): AppConfig {
+    fun withPairingKey(
+        input: String,
+        newRoomName: String? = null,
+        visibleInLobby: Boolean? = null
+    ): AppConfig {
         val key = input.trim()
-        require(key.length >= 8) { "配对口令至少需要 8 位" }
-        return copy(syncKey = key)
+        require(key.length >= 8) { "房间密码至少需要 8 位" }
+        val resolvedName = when {
+            !newRoomName.isNullOrBlank() -> RoomNameGenerator.normalize(newRoomName)
+            roomName.isNotBlank() -> RoomNameGenerator.normalize(roomName)
+            else -> RoomNameGenerator.generate()
+        }
+        val resolvedVisible = visibleInLobby ?: roomVisibleInLobby
+        return copy(
+            syncKey = key,
+            roomName = resolvedName,
+            roomVisibleInLobby = resolvedVisible
+        ).withUpsertedCurrentRoom()
+    }
+
+    fun withRoomMeta(newRoomName: String, visibleInLobby: Boolean): AppConfig {
+        val resolvedName = RoomNameGenerator.normalize(newRoomName, roomName)
+        return copy(
+            roomName = resolvedName,
+            roomVisibleInLobby = visibleInLobby
+        ).withUpsertedCurrentRoom()
+    }
+
+    fun withNewRandomRoom(): AppConfig {
+        val withOldSaved = withUpsertedCurrentRoom()
+        val newKey = SyncCrypto.generateSyncKey()
+        val newName = RoomNameGenerator.generate()
+        return withOldSaved.withPairingKey(newKey, newName, visibleInLobby = true)
+    }
+
+    fun withSwitchedSavedRoom(target: SavedRoom): AppConfig {
+        val withOldSaved = withUpsertedCurrentRoom()
+        return withOldSaved.withPairingKey(target.syncKey, target.roomName, target.visibleInLobby)
+    }
+
+    fun withoutSavedRoom(groupId: String): AppConfig {
+        if (groupId.isBlank()) return this
+        return copy(savedRooms = savedRooms.filterNot { it.groupId.equals(groupId, ignoreCase = true) })
+    }
+
+    fun withUpsertedCurrentRoom(): AppConfig {
+        if (syncKey.isBlank()) return this
+        val gid = runCatching { SyncCrypto.deriveKeys(syncKey).groupId }.getOrNull() ?: return this
+        val resolvedName = RoomNameGenerator.normalize(roomName)
+        val filtered = savedRooms.filterNot {
+            it.syncKey.isBlank() || it.groupId.equals(gid, ignoreCase = true)
+        }
+        val entry = SavedRoom(
+            roomName = resolvedName,
+            syncKey = syncKey.trim(),
+            visibleInLobby = roomVisibleInLobby,
+            lastUsedMillis = System.currentTimeMillis()
+        )
+        return copy(
+            roomName = resolvedName,
+            savedRooms = (listOf(entry) + filtered).take(MAX_SAVED_ROOMS)
+        )
     }
 
     fun withScannedPairing(info: PairingInfo): AppConfig {
         val relay = info.relayUrl.orEmpty()
         if (relay.isNotBlank()) RelayUrlNormalizer.normalize(relay).getOrThrow()
-        return withPairingKey(info.syncKey).copy(
+        return withUpsertedCurrentRoom().withPairingKey(info.syncKey, info.roomName).copy(
             relayEnabled = relay.isNotBlank(),
             relayUrl = relay,
             relayToken = info.relayToken.orEmpty(),
@@ -51,6 +127,7 @@ data class AppConfig(
 
     companion object {
         const val DEFAULT_HISTORY_RETENTION_HOURS = 168 // 7 days; 0 = forever
+        const val MAX_SAVED_ROOMS = 12
 
         fun normalizeRetentionHours(hours: Int): Int = when {
             hours < 0 -> DEFAULT_HISTORY_RETENTION_HOURS
@@ -84,6 +161,18 @@ class AppConfigStore(context: Context) {
         val defaultName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" }
         val deviceName = prefs.getString("device_name", null)?.takeIf { it.isNotBlank() } ?: defaultName
         val syncKey = prefs.getString("sync_key", "") ?: ""
+        var roomName = prefs.getString("room_name", "")?.trim().orEmpty()
+        if (roomName.isBlank()) {
+            roomName = RoomNameGenerator.generate()
+            prefs.edit().putString("room_name", roomName).apply()
+        }
+        val roomVisibleInLobby = prefs.getBoolean("room_visible_in_lobby", true)
+        val savedRoomsRaw = prefs.getString("saved_rooms_json", null)
+        val parsedSavedRooms: List<SavedRoom> = if (!savedRoomsRaw.isNullOrBlank()) {
+            runCatching { ProtocolJson.decode<List<SavedRoom>>(savedRoomsRaw) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
         val relayUrl = prefs.getString("relay_url", "") ?: ""
         val relayEnabled = if (prefs.contains("relay_enabled")) {
             prefs.getBoolean("relay_enabled", false)
@@ -100,10 +189,13 @@ class AppConfigStore(context: Context) {
         )
         val excludeFromRecents = prefs.getBoolean("exclude_from_recents", false)
 
-        return AppConfig(
+        val base = AppConfig(
             deviceId = deviceId,
             deviceName = deviceName,
             syncKey = syncKey,
+            roomName = roomName,
+            roomVisibleInLobby = roomVisibleInLobby,
+            savedRooms = parsedSavedRooms,
             relayEnabled = relayEnabled,
             relayUrl = relayUrl,
             relayToken = relayToken,
@@ -114,15 +206,31 @@ class AppConfigStore(context: Context) {
             historyRetentionHours = retentionHours,
             excludeFromRecents = excludeFromRecents
         )
+        val migrated = if (base.syncKey.isNotBlank() &&
+            base.savedRooms.none { it.syncKey.trim() == base.syncKey.trim() }
+        ) {
+            base.withUpsertedCurrentRoom().also {
+                prefs.edit().putString("saved_rooms_json", ProtocolJson.encode(it.savedRooms)).apply()
+            }
+        } else {
+            base
+        }
+        return migrated
     }
 
     fun save(updated: AppConfig) {
         val normalizedRetention = AppConfig.normalizeRetentionHours(updated.historyRetentionHours)
-        val normalized = updated.copy(historyRetentionHours = normalizedRetention)
+        val normalized = updated.copy(
+            roomName = RoomNameGenerator.normalize(updated.roomName),
+            historyRetentionHours = normalizedRetention
+        )
         prefs.edit()
             .putString("device_id", normalized.deviceId)
             .putString("device_name", normalized.deviceName.trim())
             .putString("sync_key", normalized.syncKey.trim())
+            .putString("room_name", normalized.roomName)
+            .putBoolean("room_visible_in_lobby", normalized.roomVisibleInLobby)
+            .putString("saved_rooms_json", ProtocolJson.encode(normalized.savedRooms))
             .putBoolean("relay_enabled", normalized.relayEnabled)
             .putString("relay_url", normalized.relayUrl.trim())
             .putString("relay_token", normalized.relayToken.trim())

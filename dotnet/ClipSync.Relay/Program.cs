@@ -25,6 +25,9 @@ if (int.TryParse(Environment.GetEnvironmentVariable("CLIPSYNC_READ_IDLE_TIMEOUT_
     relayOptions.ReadIdleTimeoutMs = envIdle;
 if (long.TryParse(Environment.GetEnvironmentVariable("CLIPSYNC_MAX_CACHE_BYTES"), out var envCache) && envCache >= 1024 * 1024)
     relayOptions.MaxCacheTotalBytes = envCache;
+if (Environment.GetEnvironmentVariable("CLIPSYNC_ENABLE_ROOM_LOBBY") is { } envLobby &&
+    bool.TryParse(envLobby, out var lobbyEnabled))
+    relayOptions.EnableRoomLobby = lobbyEnabled;
 
 builder.Services.AddSingleton(relayOptions);
 builder.Services.AddSingleton<GroupRoomManager>();

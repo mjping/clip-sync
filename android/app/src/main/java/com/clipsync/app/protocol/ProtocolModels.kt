@@ -67,7 +67,10 @@ data class AuthMessage(
     val latestEventId: String? = null,
     val latestTs: Long = 0,
     val sig: String,
-    val relaySig: String? = null
+    val relaySig: String? = null,
+    val roomName: String? = null,
+    val roomVisible: Boolean? = null,
+    val expectedPublicRoomId: String? = null
 )
 
 @Serializable
@@ -78,7 +81,47 @@ data class AuthOkMessage(
     val serverDeviceId: String? = null,
     val serverSig: String? = null,
     val peers: List<PeerInfo> = emptyList(),
-    val latestMeta: LatestItemMeta? = null
+    val latestMeta: LatestItemMeta? = null,
+    val publicRoomId: String? = null
+)
+
+/**
+ * 房间大厅中对外展示的公开房间摘要（不包含 groupId）。
+ */
+@Serializable
+data class LobbyRoomInfo(
+    val publicRoomId: String,
+    val roomName: String,
+    val peerCount: Int
+)
+
+/**
+ * 请求中转站返回公开房间列表。
+ */
+@Serializable
+data class ListRoomsMessage(
+    val t: String = "list_rooms",
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val relaySig: String? = null
+)
+
+/**
+ * 中转站返回的公开房间列表响应。
+ */
+@Serializable
+data class RoomsListMessage(
+    val t: String = "rooms_list",
+    val rooms: List<LobbyRoomInfo> = emptyList()
+)
+
+/**
+ * 在线更新当前房间的显示名称与大厅公开可见性。
+ */
+@Serializable
+data class RoomMetaMessage(
+    val t: String = "room_meta",
+    val roomName: String,
+    val roomVisible: Boolean
 )
 
 @Serializable
@@ -162,7 +205,8 @@ data class PairErrorMessage(
 data class PairSecretsPayload(
     val syncKey: String,
     val relayUrl: String = "",
-    val relayToken: String = ""
+    val relayToken: String = "",
+    val roomName: String? = null
 )
 
 @Serializable

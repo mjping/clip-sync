@@ -47,7 +47,28 @@ public sealed class RelayConnectionHandler
                 return;
 
             var authJson = authMsgRaw.Value.AsUtf8Text();
-            if (ControlMessageParser.PeekType(authJson) != "auth")
+            var firstType = ControlMessageParser.PeekType(authJson);
+            if (firstType == "list_rooms")
+            {
+                var listReq = ControlMessageParser.Deserialize<ListRoomsMessage>(authJson);
+                if (_options.RequiresAccessToken)
+                {
+                    var expectedLobbySig = SyncCrypto.ComputeRelayAuthSignature(
+                        _options.AccessToken!, nonce, "lobby", "lobby", "lobby");
+                    if (!SyncCrypto.VerifyHexSignature(expectedLobbySig, listReq.RelaySig))
+                    {
+                        await SendAuthErrorAndCloseAsync(conn, "INVALID_RELAY_TOKEN", "Invalid relay access token.", ct).ConfigureAwait(false);
+                        return;
+                    }
+                }
+
+                var rooms = _options.EnableRoomLobby ? _rooms.ListPublicRooms() : [];
+                await conn.SendControlAsync(RoomsListMessage.Create(rooms), ct).ConfigureAwait(false);
+                await conn.TryCloseAsync(WebSocketCloseStatus.NormalClosure, "rooms_listed").ConfigureAwait(false);
+                return;
+            }
+
+            if (firstType != "auth")
             {
                 await SendAuthErrorAndCloseAsync(conn, "PROTOCOL_ERROR", "Expected auth frame.", ct).ConfigureAwait(false);
                 return;
@@ -60,18 +81,41 @@ public sealed class RelayConnectionHandler
                 return;
             }
 
+            if (!string.IsNullOrWhiteSpace(auth.ExpectedPublicRoomId))
+            {
+                var clientIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                if (_rooms.IsPasswordRateLimited(clientIp))
+                {
+                    await SendAuthErrorAndCloseAsync(conn, "RATE_LIMITED", "密码尝试过于频繁，请 1 分钟后再试", ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (!_rooms.ValidateExpectedPublicRoom(auth.ExpectedPublicRoomId, auth.GroupId.ToLowerInvariant(), out var roomErrCode, out var roomErrMsg))
+                {
+                    if (roomErrCode == "ROOM_PASSWORD_INVALID")
+                        _rooms.RecordPasswordFailure(clientIp);
+                    await SendAuthErrorAndCloseAsync(conn, roomErrCode, roomErrMsg, ct).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            var normalizedRoomName = string.IsNullOrWhiteSpace(auth.RoomName)
+                ? null
+                : RoomNameGenerator.Normalize(auth.RoomName);
             session = new RelayPeerSession(
                 auth.GroupId.ToLowerInvariant(),
                 auth.DeviceId.Trim(),
                 string.IsNullOrWhiteSpace(auth.DeviceName) ? auth.DeviceId : auth.DeviceName.Trim(),
                 auth.Platform.Trim().ToLowerInvariant(),
-                conn);
+                conn,
+                normalizedRoomName,
+                auth.RoomVisible);
 
             var (room, otherPeers, latestMeta) = await _rooms.JoinAsync(session, ct).ConfigureAwait(false);
             joinedRoom = room;
 
             await conn.SendControlAsync(
-                AuthOkMessage.Create(session.SessionId, otherPeers, latestMeta),
+                AuthOkMessage.Create(session.SessionId, otherPeers, latestMeta, publicRoomId: room.PublicRoomId),
                 ct).ConfigureAwait(false);
 
             _logger.LogInformation("Peer connected: device={Device} platform={Platform} group={Group} peers={Count}",
@@ -159,6 +203,18 @@ public sealed class RelayConnectionHandler
             {
                 var pull = ControlMessageParser.Deserialize<PullLatestMessage>(json);
                 await _rooms.HandlePullLatestAsync(room, session, pull.EventId, ct).ConfigureAwait(false);
+                break;
+            }
+            case "list_rooms":
+            {
+                var rooms = _options.EnableRoomLobby ? _rooms.ListPublicRooms() : [];
+                await session.Connection.SendControlAsync(RoomsListMessage.Create(rooms), ct).ConfigureAwait(false);
+                break;
+            }
+            case "room_meta":
+            {
+                var meta = ControlMessageParser.Deserialize<RoomMetaMessage>(json);
+                _rooms.UpdateRoomMeta(room, session, meta.RoomName, meta.RoomVisible);
                 break;
             }
             case "file_offer":

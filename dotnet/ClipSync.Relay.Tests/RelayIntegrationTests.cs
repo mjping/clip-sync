@@ -400,6 +400,128 @@ public class RelayIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task RoomLobby_ListsOnlyPublicRooms_AndSupportsLiveMetaUpdates()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        var pubKeys = SyncCrypto.DeriveKeys("public-room-secret-key");
+        var privKeys = SyncCrypto.DeriveKeys("hidden-room-secret-key");
+
+        await using var pubPeer = await ConnectAndAuthAsync(
+            factory, pubKeys, "win-pub", "HostPC", ProtocolConstants.PlatformWindows,
+            roomName: "薄荷工坊", roomVisible: true);
+        await using var privPeer = await ConnectAndAuthAsync(
+            factory, privKeys, "win-priv", "SecretPC", ProtocolConstants.PlatformWindows,
+            roomName: "隐身房", roomVisible: false);
+
+        Assert.False(string.IsNullOrWhiteSpace(pubPeer.AuthOk.PublicRoomId));
+        Assert.NotEqual(pubKeys.GroupId, pubPeer.AuthOk.PublicRoomId);
+
+        // Standalone lobby list over /ws should only show the public room and never leak GroupId
+        var rooms = await FetchRoomsUnauthenticatedAsync(factory);
+        Assert.Single(rooms);
+        Assert.Equal("薄荷工坊", rooms[0].RoomName);
+        Assert.Equal(pubPeer.AuthOk.PublicRoomId, rooms[0].PublicRoomId);
+        Assert.Equal(1, rooms[0].PeerCount);
+
+        // Live rename + hide via room_meta
+        await pubPeer.Conn.SendControlAsync(RoomMetaMessage.Create("翡翠书房", roomVisible: true), CancellationToken.None);
+        await pubPeer.Conn.SendControlAsync(ListRoomsMessage.Create(), CancellationToken.None);
+        var updatedList = await ExpectControlAsync<RoomsListMessage>(pubPeer.Conn, "rooms_list");
+        Assert.Single(updatedList.Rooms);
+        Assert.Equal("翡翠书房", updatedList.Rooms[0].RoomName);
+
+        await pubPeer.Conn.SendControlAsync(RoomMetaMessage.Create("翡翠书房", roomVisible: false), CancellationToken.None);
+        await pubPeer.Conn.SendControlAsync(ListRoomsMessage.Create(), CancellationToken.None);
+        var hiddenList = await ExpectControlAsync<RoomsListMessage>(pubPeer.Conn, "rooms_list");
+        Assert.Empty(hiddenList.Rooms);
+    }
+
+    [Fact]
+    public async Task RoomLobby_PasswordVerification_RejectsWrongPassword_PreventsGhostRoom_AndRateLimits()
+    {
+        await using var factory = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(b => b.ConfigureServices(services =>
+            {
+                services.Configure<RelayOptions>(_ => { });
+                var desc = services.Single(d => d.ServiceType == typeof(RelayOptions));
+                services.Remove(desc);
+                services.AddSingleton(new RelayOptions { MaxRoomPasswordFailuresPerMinute = 3 });
+            }));
+
+        var hostKeys = SyncCrypto.DeriveKeys("correct-room-password-123");
+        var wrongKeys = SyncCrypto.DeriveKeys("wrong-room-password-999");
+
+        await using var host = await ConnectAndAuthAsync(
+            factory, hostKeys, "win-host", "HostPC", ProtocolConstants.PlatformWindows,
+            roomName: "星云驿站", roomVisible: true);
+        var publicRoomId = host.AuthOk.PublicRoomId!;
+
+        // 3 wrong password attempts must fail with ROOM_PASSWORD_INVALID and NOT create ghost rooms
+        for (var i = 0; i < 3; i++)
+        {
+            var err = await AttemptAuthExpectErrorAsync(factory, wrongKeys, $"guest-{i}", expectedPublicRoomId: publicRoomId);
+            Assert.Equal("ROOM_PASSWORD_INVALID", err.Code);
+        }
+
+        // Only 1 room should still exist (no ghost rooms created)
+        var roomsAfterWrong = await FetchRoomsUnauthenticatedAsync(factory);
+        Assert.Single(roomsAfterWrong);
+        Assert.Equal(1, roomsAfterWrong[0].PeerCount);
+
+        // 4th attempt should trigger RATE_LIMITED
+        var rateErr = await AttemptAuthExpectErrorAsync(factory, wrongKeys, "guest-4", expectedPublicRoomId: publicRoomId);
+        Assert.Equal("RATE_LIMITED", rateErr.Code);
+
+        // Non-existent room should return ROOM_NOT_FOUND (use fresh factory without rate limit hit)
+        await using var factory2 = new WebApplicationFactory<Program>();
+        await using var host2 = await ConnectAndAuthAsync(
+            factory2, hostKeys, "win-host2", "HostPC", ProtocolConstants.PlatformWindows,
+            roomName: "松影桌面", roomVisible: true);
+        var missingErr = await AttemptAuthExpectErrorAsync(factory2, hostKeys, "guest-miss", expectedPublicRoomId: "nonexistent1");
+        Assert.Equal("ROOM_NOT_FOUND", missingErr.Code);
+
+        // Correct password with expectedPublicRoomId joins cleanly
+        await using var guestOk = await ConnectAndAuthAsync(
+            factory2, hostKeys, "and-guest", "Phone", ProtocolConstants.PlatformAndroid,
+            expectedPublicRoomId: host2.AuthOk.PublicRoomId);
+        Assert.Single(guestOk.AuthOk.Peers);
+        Assert.Equal("win-host2", guestOk.AuthOk.Peers[0].DeviceId);
+    }
+
+    [Fact]
+    public async Task RoomLobby_StandaloneListRooms_EnforcesRelayAccessTokenWhenConfigured()
+    {
+        await using var factory = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(b => b.ConfigureServices(services =>
+            {
+                var desc = services.Single(d => d.ServiceType == typeof(RelayOptions));
+                services.Remove(desc);
+                services.AddSingleton(new RelayOptions { AccessToken = "vps-gate-secret" });
+            }));
+
+        var keys = SyncCrypto.DeriveKeys("room-pass-under-token");
+        await using var host = await ConnectAndAuthAsync(
+            factory, keys, "win-1", "HostPC", ProtocolConstants.PlatformWindows,
+            relayToken: "vps-gate-secret", roomName: "清风茶室", roomVisible: true);
+
+        // Missing token -> rejected
+        var wsClient = factory.Server.CreateWebSocketClient();
+        using (var wsBad = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None))
+        await using (var connBad = new WebSocketConnection(wsBad))
+        {
+            _ = await ExpectControlAsync<ChallengeMessage>(connBad, "challenge");
+            await connBad.SendControlAsync(ListRoomsMessage.Create(relaySig: null), CancellationToken.None);
+            var err = await ExpectControlAsync<AuthErrorMessage>(connBad, "auth_err");
+            Assert.Equal("INVALID_RELAY_TOKEN", err.Code);
+        }
+
+        // Valid token -> returns room list
+        var rooms = await FetchRoomsUnauthenticatedAsync(factory, relayToken: "vps-gate-secret");
+        Assert.Single(rooms);
+        Assert.Equal("清风茶室", rooms[0].RoomName);
+    }
+
     private sealed record ConnectedPeer(WebSocketConnection Conn, AuthOkMessage AuthOk) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Conn.DisposeAsync();
@@ -411,7 +533,10 @@ public class RelayIntegrationTests
         string deviceId,
         string deviceName,
         string platform,
-        string? relayToken = null)
+        string? relayToken = null,
+        string? roomName = null,
+        bool? roomVisible = null,
+        string? expectedPublicRoomId = null)
     {
         var wsClient = factory.Server.CreateWebSocketClient();
         var ws = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None);
@@ -424,11 +549,53 @@ public class RelayIntegrationTests
             : SyncCrypto.ComputeRelayAuthSignature(relayToken, challenge.Nonce, keys.GroupId, deviceId, platform);
 
         await conn.SendControlAsync(
-            AuthMessage.Create(keys.GroupId, deviceId, deviceName, platform, null, 0, clientSig, relaySig),
+            AuthMessage.Create(keys.GroupId, deviceId, deviceName, platform, null, 0, clientSig, relaySig, roomName, roomVisible, expectedPublicRoomId),
             CancellationToken.None);
 
         var authOk = await ExpectControlAsync<AuthOkMessage>(conn, "auth_ok");
         return new ConnectedPeer(conn, authOk);
+    }
+
+    private static async Task<AuthErrorMessage> AttemptAuthExpectErrorAsync(
+        WebApplicationFactory<Program> factory,
+        DerivedKeys keys,
+        string deviceId,
+        string? relayToken = null,
+        string? expectedPublicRoomId = null)
+    {
+        var wsClient = factory.Server.CreateWebSocketClient();
+        using var ws = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None);
+        await using var conn = new WebSocketConnection(ws);
+
+        var challenge = await ExpectControlAsync<ChallengeMessage>(conn, "challenge");
+        var clientSig = SyncCrypto.ComputeClientAuthSignature(keys.AuthKey, challenge.Nonce, keys.GroupId, deviceId, ProtocolConstants.PlatformAndroid);
+        var relaySig = string.IsNullOrWhiteSpace(relayToken)
+            ? null
+            : SyncCrypto.ComputeRelayAuthSignature(relayToken, challenge.Nonce, keys.GroupId, deviceId, ProtocolConstants.PlatformAndroid);
+
+        await conn.SendControlAsync(
+            AuthMessage.Create(keys.GroupId, deviceId, "Guest", ProtocolConstants.PlatformAndroid, null, 0, clientSig, relaySig, expectedPublicRoomId: expectedPublicRoomId),
+            CancellationToken.None);
+
+        return await ExpectControlAsync<AuthErrorMessage>(conn, "auth_err");
+    }
+
+    private static async Task<List<LobbyRoomInfo>> FetchRoomsUnauthenticatedAsync(
+        WebApplicationFactory<Program> factory,
+        string? relayToken = null)
+    {
+        var wsClient = factory.Server.CreateWebSocketClient();
+        using var ws = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None);
+        await using var conn = new WebSocketConnection(ws);
+
+        var challenge = await ExpectControlAsync<ChallengeMessage>(conn, "challenge");
+        var relaySig = string.IsNullOrWhiteSpace(relayToken)
+            ? null
+            : SyncCrypto.ComputeRelayAuthSignature(relayToken, challenge.Nonce, "lobby", "lobby", "lobby");
+
+        await conn.SendControlAsync(ListRoomsMessage.Create(relaySig), CancellationToken.None);
+        var resp = await ExpectControlAsync<RoomsListMessage>(conn, "rooms_list");
+        return resp.Rooms;
     }
 
     private static async Task<T> ExpectControlAsync<T>(WebSocketConnection conn, string expectedType)

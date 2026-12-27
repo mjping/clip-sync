@@ -9,6 +9,7 @@ import org.junit.Test
 class PairingConfigTest {
     private val current = AppConfig(
         deviceId = "phone", deviceName = "Phone", syncKey = "original",
+        roomName = "薄荷工坊",
         relayEnabled = true, relayUrl = "relay.example.com", relayToken = "test",
         lanHint = "192.0.2.1:19527", lanUdpPort = 19528,
         autoStartOnBoot = true, syncEnabled = false, historyRetentionHours = 72
@@ -17,20 +18,39 @@ class PairingConfigTest {
     @Test
     fun enteringKeyOnlyChangesTheKey() {
         val updated = current.withPairingKey("  changed1  ")
-        assertEquals(current.copy(syncKey = "changed1"), updated)
+        assertEquals(
+            current.copy(syncKey = "changed1", savedRooms = updated.savedRooms),
+            updated
+        )
+        assertEquals("changed1", updated.savedRooms.first().syncKey)
     }
 
     @Test
     fun scanningImportsNetworkFieldsAndPreservesLocalPreferences() {
-        val info = PairingInfo("changed1", "clip.example.com", "abc", "192.0.2.2:19527")
+        val info = PairingInfo("changed1", "clip.example.com", "abc", "192.0.2.2:19527", roomName = "星云驿站")
+        val scanned = current.withScannedPairing(info)
         assertEquals(
-            current.copy(syncKey = "changed1", relayUrl = "clip.example.com",
-                relayToken = "abc", lanHint = "192.0.2.2:19527"),
-            current.withScannedPairing(info)
+            current.copy(
+                syncKey = "changed1",
+                roomName = "星云驿站",
+                savedRooms = scanned.savedRooms,
+                relayUrl = "clip.example.com",
+                relayToken = "abc",
+                lanHint = "192.0.2.2:19527"
+            ),
+            scanned
         )
+        val lanOnly = current.withScannedPairing(PairingInfo("changed1", null, null, null))
         assertEquals(
-            current.copy(syncKey = "changed1", relayEnabled = false, relayUrl = "", relayToken = "", lanHint = ""),
-            current.withScannedPairing(PairingInfo("changed1", null, null, null))
+            current.copy(
+                syncKey = "changed1",
+                savedRooms = lanOnly.savedRooms,
+                relayEnabled = false,
+                relayUrl = "",
+                relayToken = "",
+                lanHint = ""
+            ),
+            lanOnly
         )
     }
 

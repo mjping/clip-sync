@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Discovery;
 using ClipSync.Protocol.Wire;
@@ -17,6 +18,8 @@ public sealed class LanUdpDiscovery : IAsyncDisposable
     private readonly string _deviceId;
     private readonly string _deviceName;
     private readonly DerivedKeys _keys;
+    private readonly Func<(string RoomName, bool VisibleInLobby, int PeerCount)> _getRoomState;
+    private readonly string _lanPublicRoomId = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
 
     private UdpClient? _udp;
     private CancellationTokenSource? _cts;
@@ -26,13 +29,20 @@ public sealed class LanUdpDiscovery : IAsyncDisposable
     public event Action<IPAddress, LanDiscoveryPacket>? PeerDiscovered;
     public event Action<IPAddress, LanDiscoveryPacket>? OpenPeerDiscovered;
 
-    public LanUdpDiscovery(int udpPort, int wsPort, string deviceId, string deviceName, DerivedKeys keys)
+    public LanUdpDiscovery(
+        int udpPort,
+        int wsPort,
+        string deviceId,
+        string deviceName,
+        DerivedKeys keys,
+        Func<(string RoomName, bool VisibleInLobby, int PeerCount)> getRoomState)
     {
         _udpPort = udpPort;
         _wsPort = wsPort;
         _deviceId = deviceId;
         _deviceName = deviceName;
         _keys = keys;
+        _getRoomState = getRoomState;
     }
 
     public void Start()
@@ -66,24 +76,42 @@ public sealed class LanUdpDiscovery : IAsyncDisposable
             _deviceName,
             ProtocolConstants.PlatformWindows,
             _wsPort);
-        var openPayload = LanDiscoveryPacket.EncodeOpenDiscovery(
-            LanDiscoveryPacket.TypeDiscoverAnnounce,
-            _keys.GroupId,
-            _deviceId,
-            _deviceName,
-            ProtocolConstants.PlatformWindows,
-            _wsPort);
-
         await BroadcastPayloadAsync(signedPayload, ct).ConfigureAwait(false);
-        await BroadcastPayloadAsync(openPayload, ct).ConfigureAwait(false);
+
+        var (roomName, visible, peerCount) = _getRoomState();
+        if (visible)
+        {
+            var openPayload = LanDiscoveryPacket.EncodeOpenDiscovery(
+                LanDiscoveryPacket.TypeDiscoverAnnounce,
+                string.Empty,
+                _deviceId,
+                _deviceName,
+                ProtocolConstants.PlatformWindows,
+                _wsPort,
+                roomName: roomName,
+                publicRoomId: _lanPublicRoomId,
+                peerCount: Math.Max(1, peerCount));
+            await BroadcastPayloadAsync(openPayload, ct).ConfigureAwait(false);
+        }
     }
 
     public async Task ScanLanNowAsync(CancellationToken ct = default)
     {
         if (_udp is null) return;
+        var (roomName, visible, peerCount) = _getRoomState();
         var openProbe = LanDiscoveryPacket.EncodeOpenDiscovery(
             LanDiscoveryPacket.TypeDiscoverProbe,
-            _keys.GroupId,
+            string.Empty,
+            _deviceId,
+            _deviceName,
+            ProtocolConstants.PlatformWindows,
+            _wsPort,
+            roomName: visible ? roomName : null,
+            publicRoomId: visible ? _lanPublicRoomId : null,
+            peerCount: visible ? Math.Max(1, peerCount) : null);
+        var signedProbe = LanDiscoveryPacket.EncodeSigned(
+            _keys,
+            LanDiscoveryPacket.TypeProbe,
             _deviceId,
             _deviceName,
             ProtocolConstants.PlatformWindows,
@@ -92,6 +120,7 @@ public sealed class LanUdpDiscovery : IAsyncDisposable
         for (var i = 0; i < 2; i++)
         {
             await BroadcastPayloadAsync(openProbe, ct).ConfigureAwait(false);
+            await BroadcastPayloadAsync(signedProbe, ct).ConfigureAwait(false);
             if (i == 0)
             {
                 try { await Task.Delay(550, ct).ConfigureAwait(false); }
@@ -140,18 +169,26 @@ public sealed class LanUdpDiscovery : IAsyncDisposable
                     if (string.Equals(openPkt.DeviceId, _deviceId, StringComparison.Ordinal))
                         continue;
 
-                    OpenPeerDiscovered?.Invoke(result.RemoteEndPoint.Address, openPkt);
+                    if (openPkt.T == LanDiscoveryPacket.TypeDiscoverAnnounce)
+                        OpenPeerDiscovered?.Invoke(result.RemoteEndPoint.Address, openPkt);
 
                     if (openPkt.T == LanDiscoveryPacket.TypeDiscoverProbe)
                     {
-                        var openReply = LanDiscoveryPacket.EncodeOpenDiscovery(
-                            LanDiscoveryPacket.TypeDiscoverAnnounce,
-                            _keys.GroupId,
-                            _deviceId,
-                            _deviceName,
-                            ProtocolConstants.PlatformWindows,
-                            _wsPort);
-                        await _udp.SendAsync(openReply, result.RemoteEndPoint, ct).ConfigureAwait(false);
+                        var (roomName, visible, peerCount) = _getRoomState();
+                        if (visible)
+                        {
+                            var openReply = LanDiscoveryPacket.EncodeOpenDiscovery(
+                                LanDiscoveryPacket.TypeDiscoverAnnounce,
+                                string.Empty,
+                                _deviceId,
+                                _deviceName,
+                                ProtocolConstants.PlatformWindows,
+                                _wsPort,
+                                roomName: roomName,
+                                publicRoomId: _lanPublicRoomId,
+                                peerCount: Math.Max(1, peerCount));
+                            await _udp.SendAsync(openReply, result.RemoteEndPoint, ct).ConfigureAwait(false);
+                        }
                     }
                     continue;
                 }

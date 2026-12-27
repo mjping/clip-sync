@@ -1,0 +1,97 @@
+package com.clipsync.app
+
+import com.clipsync.app.data.AppConfig
+import com.clipsync.app.protocol.LanDiscoveryPacket
+import com.clipsync.app.protocol.PairingUri
+import com.clipsync.app.protocol.ProtocolConstants
+import com.clipsync.app.protocol.RoomNameGenerator
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RoomLobbyTest {
+
+    @Test
+    fun roomNameGenerator_generatesAndNormalizesCleanNames() {
+        val generated = RoomNameGenerator.generate()
+        assertTrue(generated.length in 2..RoomNameGenerator.MAX_LENGTH)
+
+        val trimmed = RoomNameGenerator.normalize("  办公室\n桌面  ")
+        assertEquals("办公室 桌面", trimmed)
+
+        val clamped = RoomNameGenerator.normalize("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十")
+        assertEquals(RoomNameGenerator.MAX_LENGTH, clamped.length)
+    }
+
+    @Test
+    fun pairingUri_roundTripsOptionalRoomName() {
+        val uri = PairingUri.encode(
+            syncKey = "secret-room-pass-1234",
+            relayUrl = "wss://clip.example.com/ws",
+            lanEndpoint = "192.168.1.10:19527",
+            roomName = "薄荷工坊"
+        )
+        val parsed = PairingUri.parse(uri).getOrThrow()
+        assertEquals("secret-room-pass-1234", parsed.syncKey)
+        assertEquals("薄荷工坊", parsed.roomName)
+    }
+
+    @Test
+    fun openDiscoveryPacket_preservesRoomMetadataWithoutGroupId() {
+        val bytes = LanDiscoveryPacket.encodeOpenDiscovery(
+            type = LanDiscoveryPacket.TYPE_DISCOVER_ANNOUNCE,
+            groupId = "",
+            deviceId = "win-01",
+            deviceName = "OfficePC",
+            platform = ProtocolConstants.PLATFORM_WINDOWS,
+            wsPort = 19527,
+            roomName = "星云驿站",
+            publicRoomId = "abcdef123456",
+            peerCount = 3
+        )
+        val decoded = LanDiscoveryPacket.decodeOpenDiscovery(bytes, bytes.size)
+        assertNotNull(decoded)
+        assertEquals("", decoded!!.groupId)
+        assertEquals("星云驿站", decoded.roomName)
+        assertEquals("abcdef123456", decoded.publicRoomId)
+        assertEquals(3, decoded.peerCount)
+    }
+
+    @Test
+    fun appConfig_savedRoomsSupportCreateSwitchAndRemove() {
+        val base = AppConfig(
+            deviceId = "and-1",
+            deviceName = "Xiaomi",
+            syncKey = "primary-room-password-111",
+            roomName = "主力房间",
+            roomVisibleInLobby = true,
+            relayEnabled = false,
+            relayUrl = "",
+            relayToken = "",
+            lanHint = "",
+            lanUdpPort = 19528,
+            autoStartOnBoot = true,
+            syncEnabled = true
+        ).withUpsertedCurrentRoom()
+
+        assertEquals(1, base.savedRooms.size)
+
+        val created = base.withNewRandomRoom()
+        assertNotEquals(base.syncKey, created.syncKey)
+        assertEquals(2, created.savedRooms.size)
+        assertTrue(created.savedRooms.any { it.syncKey == base.syncKey && it.roomName == "主力房间" })
+
+        val primarySaved = created.savedRooms.first { it.syncKey == base.syncKey }
+        val switchedBack = created.withSwitchedSavedRoom(primarySaved)
+        assertEquals(base.syncKey, switchedBack.syncKey)
+        assertEquals("主力房间", switchedBack.roomName)
+
+        val otherSaved = switchedBack.savedRooms.first { it.syncKey == created.syncKey }
+        val removed = switchedBack.withoutSavedRoom(otherSaved.groupId)
+        assertEquals(1, removed.savedRooms.size)
+        assertFalse(removed.savedRooms.any { it.syncKey == created.syncKey })
+    }
+}

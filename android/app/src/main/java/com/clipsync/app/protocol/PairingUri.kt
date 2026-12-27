@@ -9,7 +9,8 @@ data class PairingInfo(
     val syncKey: String,
     val relayUrl: String?,
     val relayToken: String?,
-    val lanEndpoint: String?
+    val lanEndpoint: String?,
+    val roomName: String? = null
 )
 
 object PairingUri {
@@ -17,12 +18,14 @@ object PairingUri {
         syncKey: String,
         relayUrl: String? = null,
         relayToken: String? = null,
-        lanEndpoint: String? = null
+        lanEndpoint: String? = null,
+        roomName: String? = null
     ): String {
         val sb = StringBuilder("clipsync://pair?v=1&k=").append(enc(syncKey.trim()))
         if (!relayUrl.isNullOrBlank()) sb.append("&r=").append(enc(relayUrl.trim()))
         if (!relayToken.isNullOrBlank()) sb.append("&rt=").append(enc(relayToken.trim()))
         if (!lanEndpoint.isNullOrBlank()) sb.append("&lan=").append(enc(lanEndpoint.trim()))
+        if (!roomName.isNullOrBlank()) sb.append("&rn=").append(enc(roomName.trim()))
         return sb.toString()
     }
 
@@ -50,7 +53,8 @@ object PairingUri {
                     syncKey = syncKey,
                     relayUrl = params["r"]?.trim()?.takeIf { it.isNotEmpty() },
                     relayToken = params["rt"]?.trim()?.takeIf { it.isNotEmpty() },
-                    lanEndpoint = params["lan"]?.trim()?.takeIf { it.isNotEmpty() }
+                    lanEndpoint = params["lan"]?.trim()?.takeIf { it.isNotEmpty() },
+                    roomName = params["rn"]?.trim()?.takeIf { it.isNotEmpty() }
                 )
             )
         } catch (e: Exception) {

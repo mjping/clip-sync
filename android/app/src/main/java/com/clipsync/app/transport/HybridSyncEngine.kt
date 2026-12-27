@@ -23,17 +23,21 @@ import com.clipsync.app.protocol.AuthOkMessage
 import com.clipsync.app.protocol.DeduplicationCache
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
 import com.clipsync.app.protocol.EventIdGenerator
+import com.clipsync.app.protocol.LobbyRoomInfo
 import com.clipsync.app.protocol.PairSecretsPayload
 import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import com.clipsync.app.protocol.PullLatestMessage
+import com.clipsync.app.protocol.RoomNameGenerator
 import com.clipsync.app.service.FileTransferNotifier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -76,6 +80,48 @@ data class FileTargetDevice(
 ) {
     val channelBadgeText: String
         get() = if (hasLan) "局域网" else "中转"
+}
+
+/**
+ * 房间大厅展示项（聚合局域网公开房间与中转站公开房间，不包含 groupId）。
+ */
+data class LobbyRoomItem(
+    val roomKey: String,
+    val roomName: String,
+    val publicRoomId: String?,
+    val peerCount: Int,
+    val hasLan: Boolean,
+    val hasRelay: Boolean,
+    val isCurrentRoom: Boolean,
+    val lanHost: String? = null,
+    val lanWsPort: Int = 0,
+    val lanDeviceId: String? = null,
+    val lanDeviceName: String? = null,
+    val isLanConnected: Boolean = false
+) {
+    val sourceBadgeText: String
+        get() = when {
+            hasLan && hasRelay -> "局域网 + 中转"
+            hasLan -> "局域网"
+            else -> "中转"
+        }
+
+    val subtitleText: String
+        get() {
+            val online = "${peerCount.coerceAtLeast(1)} 台在线"
+            return when {
+                isCurrentRoom && isLanConnected -> "$online · 当前所在房间（局域网已直连）"
+                isCurrentRoom -> "$online · 当前所在房间"
+                hasLan && !lanDeviceName.isNullOrBlank() -> "$online · 房主 $lanDeviceName"
+                else -> "$online · 需输入房间密码进入"
+            }
+        }
+
+    val canDirectConnectLan: Boolean
+        get() = isCurrentRoom && hasLan && !isLanConnected && lanWsPort > 0 && !lanHost.isNullOrBlank()
+
+    val canRequestLanPair: Boolean
+        get() = !isCurrentRoom && hasLan && lanWsPort > 0 && !lanHost.isNullOrBlank()
 }
 
 data class SyncStatusSnapshot(
@@ -141,10 +187,18 @@ class HybridSyncEngine(
     private val _discoveredLanDevices = MutableStateFlow<List<ScannedLanDevice>>(emptyList())
     val discoveredLanDevices: StateFlow<List<ScannedLanDevice>> = _discoveredLanDevices.asStateFlow()
 
+    private val _lobbyRooms = MutableStateFlow<List<LobbyRoomItem>>(emptyList())
+    val lobbyRooms: StateFlow<List<LobbyRoomItem>> = _lobbyRooms.asStateFlow()
+
+    private val _relayLobbyNotice = MutableStateFlow<String?>(null)
+    val relayLobbyNotice: StateFlow<String?> = _relayLobbyNotice.asStateFlow()
+
     private val _isScanningLan = MutableStateFlow(false)
     val isScanningLan: StateFlow<Boolean> = _isScanningLan.asStateFlow()
 
     private val rawScannedDevices = ConcurrentHashMap<String, ScannedLanDevice>()
+    private val lobbyGate = Any()
+    private var relayLobbyRooms: List<LobbyRoomInfo> = emptyList()
 
     private val connectivityManager: ConnectivityManager
         get() = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -219,6 +273,10 @@ class HybridSyncEngine(
     }
 
     fun scanLanDevices() {
+        refreshLobbyRooms()
+    }
+
+    fun refreshLobbyRooms() {
         scope.launch {
             if (_isScanningLan.value) return@launch
             _isScanningLan.value = true
@@ -226,22 +284,102 @@ class HybridSyncEngine(
             try {
                 val config = configStore.current
                 val localGroupId = keys?.groupId ?: ""
-                val scanned = lanDiscovery.scanOpenLanDevices(
-                    deviceId = config.deviceId,
-                    deviceName = config.deviceName,
-                    localGroupId = localGroupId,
-                    udpPort = config.lanUdpPort
-                )
+                val lanJob = async {
+                    lanDiscovery.scanOpenLanDevices(
+                        deviceId = config.deviceId,
+                        deviceName = config.deviceName,
+                        localGroupId = localGroupId,
+                        udpPort = config.lanUdpPort,
+                        keys = keys
+                    )
+                }
+                val relayJob = async { fetchRelayLobbyRoomsInternal(config) }
+
+                val scanned = lanJob.await()
+                relayJob.await()
+
                 rawScannedDevices.clear()
                 for (d in scanned) {
                     rawScannedDevices[d.deviceId] = d
                 }
                 emitDiscoveredDevices()
+                emitLobbyRooms()
             } finally {
                 _isScanningLan.value = false
                 emitStatus()
             }
         }
+    }
+
+    private suspend fun fetchRelayLobbyRoomsInternal(config: AppConfig) {
+        val effectiveUrl = config.effectiveRelayUrl
+        if (effectiveUrl.isBlank() ||
+            (!effectiveUrl.startsWith("ws://", true) && !effectiveUrl.startsWith("wss://", true))
+        ) {
+            synchronized(lobbyGate) { relayLobbyRooms = emptyList() }
+            _relayLobbyNotice.value = null
+            return
+        }
+
+        val activeRelay = relayClient
+        if (activeRelay != null && activeRelay.isReady) {
+            val viaConn = activeRelay.requestRoomsList()
+            if (viaConn != null) {
+                synchronized(lobbyGate) { relayLobbyRooms = viaConn }
+                _relayLobbyNotice.value = null
+                return
+            }
+        }
+
+        val fetched = RoomLobbyClient.fetchRelayRooms(
+            relayUrl = effectiveUrl,
+            relayToken = config.effectiveRelayToken.ifBlank { null }
+        )
+        synchronized(lobbyGate) { relayLobbyRooms = fetched.rooms }
+        _relayLobbyNotice.value = fetched.errorMessage
+    }
+
+    fun updateRoomMeta(roomName: String, visibleInLobby: Boolean) {
+        val normalized = RoomNameGenerator.normalize(roomName, configStore.current.roomName)
+        relayClient?.sendRoomMeta(normalized, visibleInLobby)
+        emitLobbyRooms()
+    }
+
+    fun setSyncEnabled(enabled: Boolean) {
+        val cur = configStore.current
+        if (cur.syncEnabled != enabled) {
+            configStore.save(cur.copy(syncEnabled = enabled))
+        }
+        emitStatus()
+    }
+
+    suspend fun verifyLobbyRoomPassword(
+        room: LobbyRoomItem,
+        candidatePassword: String
+    ): RoomLobbyClient.PasswordVerifyResult {
+        val cfg = configStore.current
+        if (room.hasRelay && !room.publicRoomId.isNullOrBlank() && cfg.effectiveRelayUrl.isNotBlank()) {
+            return RoomLobbyClient.verifyRelayRoomPassword(
+                relayUrl = cfg.effectiveRelayUrl,
+                relayToken = cfg.effectiveRelayToken.ifBlank { null },
+                expectedPublicRoomId = room.publicRoomId,
+                candidatePassword = candidatePassword,
+                deviceId = cfg.deviceId,
+                deviceName = cfg.deviceName
+            )
+        }
+
+        if (room.hasLan && !room.lanHost.isNullOrBlank() && room.lanWsPort > 0) {
+            return RoomLobbyClient.verifyLanRoomPassword(
+                host = room.lanHost,
+                wsPort = room.lanWsPort,
+                candidatePassword = candidatePassword,
+                deviceId = cfg.deviceId,
+                deviceName = cfg.deviceName
+            )
+        }
+
+        return RoomLobbyClient.PasswordVerifyResult(false, "无法验证该房间的连接地址")
     }
 
     fun connectToLanDevice(device: ScannedLanDevice): String? {
@@ -312,13 +450,15 @@ class HybridSyncEngine(
                 onSasCodeReady = onSasCodeReady
             )
             val incomingRelayUrl = secrets.relayUrl.trim()
-            val updated = config.copy(
-                syncKey = secrets.syncKey.trim(),
-                relayEnabled = incomingRelayUrl.isNotBlank(),
-                relayUrl = incomingRelayUrl.ifBlank { config.relayUrl },
-                relayToken = secrets.relayToken.trim().ifBlank { config.relayToken },
-                lanHint = device.endpoint
-            )
+            val targetRoomName = secrets.roomName?.takeIf { it.isNotBlank() } ?: device.roomName
+            val updated = config.withUpsertedCurrentRoom()
+                .withPairingKey(secrets.syncKey.trim(), newRoomName = targetRoomName)
+                .copy(
+                    relayEnabled = incomingRelayUrl.isNotBlank(),
+                    relayUrl = incomingRelayUrl.ifBlank { config.relayUrl },
+                    relayToken = secrets.relayToken.trim().ifBlank { config.relayToken },
+                    lanHint = device.endpoint
+                )
             configStore.save(updated)
             configStore.saveLastLanEndpoint(device.endpoint)
             applyConfigAndRestart(updated)
@@ -330,7 +470,12 @@ class HybridSyncEngine(
         val cfg = configStore.current
         lanDiscovery.startForegroundResponder(scope, cfg.lanUdpPort) {
             val cur = configStore.current
-            Triple(cur.deviceId, cur.deviceName, keys?.groupId ?: "")
+            LanDiscoveryClient.QuadIdentity(
+                deviceId = cur.deviceId,
+                deviceName = cur.deviceName,
+                roomName = cur.roomName,
+                roomVisibleInLobby = cur.roomVisibleInLobby
+            )
         }
     }
 
@@ -655,6 +800,71 @@ class HybridSyncEngine(
                     .thenByDescending { it.isSameGroup }
                     .thenBy { it.deviceName.lowercase() }
             )
+        emitLobbyRooms()
+    }
+
+    private fun emitLobbyRooms() {
+        val currentRelayPublicId = relayClient?.publicRoomId
+        val relaySnapshot = synchronized(lobbyGate) { relayLobbyRooms.toList() }
+        val lanSnapshot = _discoveredLanDevices.value
+
+        val result = ArrayList<LobbyRoomItem>()
+        for (r in relaySnapshot) {
+            val isCurrent = !currentRelayPublicId.isNullOrBlank() &&
+                r.publicRoomId.equals(currentRelayPublicId, ignoreCase = true)
+            val matchedLan = if (isCurrent) {
+                lanSnapshot.firstOrNull { it.wsPort > 0 && (it.isSameGroup || it.isConnected) }
+            } else null
+
+            result.add(
+                LobbyRoomItem(
+                    roomKey = "relay:${r.publicRoomId}",
+                    roomName = r.roomName.ifBlank { "未命名房间" },
+                    publicRoomId = r.publicRoomId,
+                    peerCount = r.peerCount.coerceAtLeast(1),
+                    hasLan = matchedLan != null,
+                    hasRelay = true,
+                    isCurrentRoom = isCurrent,
+                    lanHost = matchedLan?.host,
+                    lanWsPort = matchedLan?.wsPort ?: 0,
+                    lanDeviceId = matchedLan?.deviceId,
+                    lanDeviceName = matchedLan?.deviceName,
+                    isLanConnected = matchedLan?.isConnected == true
+                )
+            )
+        }
+
+        val hasCurrentRelay = result.any { it.isCurrentRoom }
+        for (host in lanSnapshot) {
+            if (host.wsPort <= 0) continue
+            val isSameRoom = host.isConnected || host.isSameGroup
+            if (isSameRoom && hasCurrentRelay) continue
+
+            val name = host.roomName?.takeIf { it.isNotBlank() } ?: "${host.deviceName} 的房间"
+            result.add(
+                LobbyRoomItem(
+                    roomKey = "lan:${host.deviceId}",
+                    roomName = name,
+                    publicRoomId = host.publicRoomId,
+                    peerCount = host.peerCount.coerceAtLeast(1),
+                    hasLan = true,
+                    hasRelay = false,
+                    isCurrentRoom = isSameRoom,
+                    lanHost = host.host,
+                    lanWsPort = host.wsPort,
+                    lanDeviceId = host.deviceId,
+                    lanDeviceName = host.deviceName,
+                    isLanConnected = host.isConnected
+                )
+            )
+        }
+
+        _lobbyRooms.value = result.sortedWith(
+            compareByDescending<LobbyRoomItem> { it.isCurrentRoom }
+                .thenByDescending { it.hasLan }
+                .thenByDescending { it.peerCount }
+                .thenBy { it.roomName.lowercase() }
+        )
     }
 
     private fun ensureLanClient(hostPort: String, derived: DerivedKeys, config: AppConfig) {
@@ -718,7 +928,13 @@ class HybridSyncEngine(
             onFileChunkReceived = { frame -> fileStreamManager.handleIncomingChunk(frame) },
             onFileDoneReceived = { done -> fileStreamManager.handleIncomingDone(done) },
             onFileAckReceived = { ack -> fileStreamManager.handleIncomingAck(ack, channelId) },
-            onFileCancelReceived = { cancel -> fileStreamManager.handleIncomingCancel(cancel) }
+            onFileCancelReceived = { cancel -> fileStreamManager.handleIncomingCancel(cancel) },
+            getRoomMeta = if (isLanDirect) null else {
+                {
+                    val cur = configStore.current
+                    Pair(cur.roomName, cur.roomVisibleInLobby)
+                }
+            }
         )
         return client
     }
@@ -1006,7 +1222,7 @@ class HybridSyncEngine(
 
         if (!config.syncEnabled) {
             _status.value = SyncStatusSnapshot(
-                StatusLevel.Paused, "同步已暂停", "点击恢复即可继续同步", derived.groupId,
+                StatusLevel.Paused, "剪贴板已暂停", "仅传文件，点击恢复开启剪贴板", derived.groupId,
                 relayLevel, relayBadge, relayDetail, relayPeers, onlineTargets
             )
             return

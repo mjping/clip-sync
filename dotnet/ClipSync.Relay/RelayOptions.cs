@@ -9,6 +9,8 @@ public sealed class RelayOptions
     public int LatestCacheTtlMinutes { get; set; } = 24 * 60;
     public int ReadIdleTimeoutMs { get; set; } = 60_000;
     public int AuthTimeoutMs { get; set; } = 10_000;
+    public bool EnableRoomLobby { get; set; } = true;
+    public int MaxRoomPasswordFailuresPerMinute { get; set; } = 8;
 
     public HashSet<string> GetAllowedGroupSet()
     {
