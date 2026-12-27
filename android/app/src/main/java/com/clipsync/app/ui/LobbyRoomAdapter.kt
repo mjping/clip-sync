@@ -63,7 +63,7 @@ class LobbyRoomAdapter(
                 else -> {
                     tvLobbyRoomCurrentBadge.visibility = View.GONE
                     btnLobbyRoomAction.visibility = View.VISIBLE
-                    btnLobbyRoomAction.text = "输入密码"
+                    btnLobbyRoomAction.text = if (item.isRememberedRoom) "直接进入" else "输入密码"
                     btnLobbyRoomAction.setOnClickListener { onActionClick(item) }
                 }
             }

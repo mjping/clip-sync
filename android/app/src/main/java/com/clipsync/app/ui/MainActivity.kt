@@ -86,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     private var selectedRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
     private var advancedSettingsExpanded: Boolean = false
     private var loadingSettingsUi: Boolean = false
+    private var autoJoiningLobbyRoom: Boolean = false
     private val historySearchQuery = MutableStateFlow("")
     private val historyFilter = MutableStateFlow(HistoryFilter.ALL)
     private val historyPageSize = 100
@@ -1375,10 +1376,49 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val remembered = app.syncEngine.findMatchingSavedRoom(room)
+        if (remembered != null && remembered.syncKey.trim().length >= 8) {
+            if (autoJoiningLobbyRoom) return
+            autoJoiningLobbyRoom = true
+            Toast.makeText(this, "正在直接进入已记住的房间「${room.roomName}」...", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch {
+                try {
+                    val res = app.syncEngine.verifyLobbyRoomPassword(room, remembered.syncKey)
+                    if (res.success) {
+                        val cur = app.configStore.current
+                        val lanEndpoint = if (room.hasLan && !room.lanHost.isNullOrBlank() && room.lanWsPort > 0) {
+                            "${room.lanHost}:${room.lanWsPort}"
+                        } else cur.lanHint
+
+                        val updated = cur.withUpsertedCurrentRoom()
+                            .withPairingKey(
+                                remembered.syncKey,
+                                newRoomName = room.roomName,
+                                visibleInLobby = remembered.visibleInLobby
+                            )
+                            .withCurrentRoomPublicId(room.publicRoomId)
+                            .copy(lanHint = lanEndpoint)
+                        if (lanEndpoint.isNotBlank()) app.configStore.saveLastLanEndpoint(lanEndpoint)
+                        savePairing(updated, toastMsg = "已直接进入房间「${room.roomName}」")
+                    } else {
+                        val err = res.errorMessage ?: "房间密码错误"
+                        if (err.contains("密码错误") || err.contains("不匹配")) {
+                            showJoinLobbyRoomDialog(room, initialError = "本地记住的密码已不匹配，请输入新密码")
+                        } else {
+                            Toast.makeText(this@MainActivity, "直接进入「${room.roomName}」失败：$err", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } finally {
+                    autoJoiningLobbyRoom = false
+                }
+            }
+            return
+        }
+
         showJoinLobbyRoomDialog(room)
     }
 
-    private fun showJoinLobbyRoomDialog(room: LobbyRoomItem) {
+    private fun showJoinLobbyRoomDialog(room: LobbyRoomItem, initialError: String? = null) {
         val dp = resources.displayMetrics.density
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1403,7 +1443,8 @@ class MainActivity : AppCompatActivity() {
         val tvError = TextView(this).apply {
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.rose_text))
             textSize = 12f
-            visibility = View.GONE
+            text = initialError.orEmpty()
+            visibility = if (initialError.isNullOrBlank()) View.GONE else View.VISIBLE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1479,8 +1520,14 @@ class MainActivity : AppCompatActivity() {
                         "${room.lanHost}:${room.lanWsPort}"
                     } else cur.lanHint
 
+                    val targetGid = runCatching { SyncCrypto.deriveKeys(pwd).groupId }.getOrDefault("")
+                    val existingSaved = cur.savedRooms.firstOrNull {
+                        targetGid.isNotBlank() && it.groupId.equals(targetGid, ignoreCase = true)
+                    }
+                    val visible = existingSaved?.visibleInLobby ?: true
                     val updated = cur.withUpsertedCurrentRoom()
-                        .withPairingKey(pwd, newRoomName = room.roomName, visibleInLobby = true)
+                        .withPairingKey(pwd, newRoomName = room.roomName, visibleInLobby = visible)
+                        .withCurrentRoomPublicId(room.publicRoomId)
                         .copy(
                             syncEnabled = !filesOnly,
                             lanHint = lanEndpoint
@@ -1555,6 +1602,7 @@ class MainActivity : AppCompatActivity() {
                                 val next = app.configStore.current.withoutSavedRoom(saved.groupId)
                                 app.configStore.save(next)
                                 loadRoomUi(next)
+                                app.syncEngine.notifySavedRoomsChanged()
                                 Toast.makeText(this@MainActivity, "已移除", Toast.LENGTH_SHORT).show()
                             }
                             .setNegativeButton("取消", null)

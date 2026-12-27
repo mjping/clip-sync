@@ -121,7 +121,8 @@ public sealed record LobbyRoomDisplayItem(
     int LanWsPort = 0,
     string? LanDeviceId = null,
     string? LanDeviceName = null,
-    bool IsLanConnected = false)
+    bool IsLanConnected = false,
+    bool IsRememberedRoom = false)
 {
     public string SourceBadgeText => HasLan && HasRelay
         ? "局域网 + 中转"
@@ -136,6 +137,12 @@ public sealed record LobbyRoomDisplayItem(
             var online = $"{Math.Max(1, PeerCount)} 台在线";
             if (IsCurrentRoom)
                 return IsLanConnected ? $"{online} · 当前所在房间（局域网已直连）" : $"{online} · 当前所在房间";
+            if (IsRememberedRoom)
+            {
+                return HasLan && !string.IsNullOrWhiteSpace(LanDeviceName)
+                    ? $"{online} · 房主 {LanDeviceName} · 已记住"
+                    : $"{online} · 已记住，点击直接进入";
+            }
             if (HasLan && !string.IsNullOrWhiteSpace(LanDeviceName))
                 return $"{online} · 房主 {LanDeviceName}";
             return $"{online} · 需输入房间密码进入";
@@ -146,7 +153,7 @@ public sealed record LobbyRoomDisplayItem(
     public bool CanDirectConnectLan => IsCurrentRoom && HasLan && !IsLanConnected && LanWsPort > 0;
     public bool ShowCurrentBadge => IsCurrentRoom && !CanDirectConnectLan;
     public bool CanRequestLanPair => !IsCurrentRoom && HasLan && LanWsPort > 0 && !string.IsNullOrWhiteSpace(LanHost);
-    public string ActionButtonText => CanDirectConnectLan ? "局域网直连" : "输入密码进入";
+    public string ActionButtonText => CanDirectConnectLan ? "局域网直连" : IsRememberedRoom ? "直接进入" : "输入密码进入";
 }
 
 public sealed class HybridSyncEngine : IAsyncDisposable
@@ -162,6 +169,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private readonly Lock _latestGate = new();
     private readonly Lock _lobbyGate = new();
     private readonly Func<PairApprovalRequest, CancellationToken, Task<bool>>? _pairApprovalHandler;
+    private readonly Func<IReadOnlyList<SavedRoom>>? _getSavedRooms;
+    private int _refreshingLobby;
+    private int _pendingLobbyRefresh;
 
     private LanWsServer? _lanServer;
     private LanUdpDiscovery? _udpDiscovery;
@@ -189,6 +199,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<IReadOnlyList<DiscoveredLanDevice>>? DiscoveredDevicesChanged;
     public event Action<IReadOnlyList<LobbyRoomDisplayItem>, string?>? LobbyRoomsChanged;
     public event Action<string, bool>? RoomMetaSynced;
+    public event Action<string>? RelayPublicRoomIdAssigned;
 
     /// <summary>
     /// 在线更新当前房间名与大厅可见性的校验结果。
@@ -202,11 +213,13 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public HybridSyncEngine(
         AppSettings settings,
         HistoryDatabase historyDb,
-        Func<PairApprovalRequest, CancellationToken, Task<bool>>? pairApprovalHandler = null)
+        Func<PairApprovalRequest, CancellationToken, Task<bool>>? pairApprovalHandler = null,
+        Func<IReadOnlyList<SavedRoom>>? getSavedRooms = null)
     {
         _settings = settings;
         _historyDb = historyDb;
         _pairApprovalHandler = pairApprovalHandler;
+        _getSavedRooms = getSavedRooms;
         _keys = SyncCrypto.DeriveKeys(settings.SyncKey);
         _roomName = RoomNameGenerator.Normalize(settings.RoomName);
         _roomVisibleInLobby = settings.RoomVisibleInLobby;
@@ -300,6 +313,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _relayClient.AckReceived += ack => HandleAck(ack, "中转");
             _relayClient.Authenticated += authOk =>
             {
+                if (!string.IsNullOrWhiteSpace(authOk.PublicRoomId))
+                    RelayPublicRoomIdAssigned?.Invoke(authOk.PublicRoomId);
                 if (!string.IsNullOrWhiteSpace(authOk.RoomName) &&
                     !string.Equals(authOk.RoomName.Trim(), _roomName, StringComparison.Ordinal))
                 {
@@ -308,6 +323,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                     EmitLobbyRooms();
                 }
                 _ = HandleAuthenticatedAsync(_relayClient, authOk, isLanDirect: false, transportLabel: "中转");
+                _ = RefreshLobbyRoomsAsync();
             };
             _relayClient.RoomMetaSynced += (syncedName, syncedVisible) =>
             {
@@ -315,6 +331,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 _roomVisibleInLobby = syncedVisible;
                 RoomMetaSynced?.Invoke(_roomName, _roomVisibleInLobby);
                 EmitLobbyRooms();
+                _ = RefreshLobbyRoomsAsync();
             };
             _relayClient.EnvelopeReceived += env =>
                 _ = HandleIncomingEnvelopeAsync(env, "中转", (ack, ct) => _relayClient.SendControlAsync(ack, ct));
@@ -375,6 +392,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         if (_udpDiscovery is not null && visibleInLobby)
             _ = _udpDiscovery.BroadcastAnnounceNowAsync(ct);
         EmitLobbyRooms();
+        _ = RefreshLobbyRoomsAsync();
         return new RoomMetaUpdateResult(true, _roomName, _roomVisibleInLobby, null);
     }
 
@@ -469,11 +487,67 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     public async Task RefreshLobbyRoomsAsync(CancellationToken ct = default)
     {
-        var lanTask = ScanLanDevicesAsync(ct);
-        var relayTask = RefreshRelayLobbyRoomsAsync(ct);
-        await Task.WhenAll(lanTask, relayTask).ConfigureAwait(false);
-        EmitLobbyRooms();
+        if (_disposed) return;
+        if (Interlocked.CompareExchange(ref _refreshingLobby, 1, 0) != 0)
+        {
+            Volatile.Write(ref _pendingLobbyRefresh, 1);
+            return;
+        }
+
+        try
+        {
+            while (!_disposed && !ct.IsCancellationRequested)
+            {
+                Volatile.Write(ref _pendingLobbyRefresh, 0);
+                var lanTask = ScanLanDevicesAsync(ct);
+                var relayTask = RefreshRelayLobbyRoomsAsync(ct);
+                await Task.WhenAll(lanTask, relayTask).ConfigureAwait(false);
+                if (!_disposed) EmitLobbyRooms();
+                if (Interlocked.Exchange(ref _pendingLobbyRefresh, 0) == 0)
+                    break;
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _refreshingLobby, 0);
+            if (!_disposed && Interlocked.Exchange(ref _pendingLobbyRefresh, 0) != 0)
+                _ = RefreshLobbyRoomsAsync(CancellationToken.None);
+        }
     }
+
+    public SavedRoom? FindMatchingSavedRoom(LobbyRoomDisplayItem room, IReadOnlyList<SavedRoom>? savedRooms = null)
+    {
+        if (room.IsCurrentRoom) return null;
+        var list = savedRooms ?? _getSavedRooms?.Invoke() ?? _settings.SavedRooms;
+        if (list is null || list.Count == 0) return null;
+
+        var currentGid = _keys.GroupId;
+        var candidates = list
+            .Where(s => !string.IsNullOrWhiteSpace(s.SyncKey) &&
+                        !string.Equals(s.GroupId, currentGid, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (candidates.Count == 0) return null;
+
+        if (!string.IsNullOrWhiteSpace(room.PublicRoomId))
+        {
+            var byPublicId = candidates.FirstOrDefault(s =>
+                !string.IsNullOrWhiteSpace(s.LastPublicRoomId) &&
+                string.Equals(s.LastPublicRoomId.Trim(), room.PublicRoomId.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (byPublicId is not null) return byPublicId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(room.RoomName))
+        {
+            var byName = candidates.FirstOrDefault(s =>
+                !string.IsNullOrWhiteSpace(s.RoomName) &&
+                string.Equals(s.RoomName.Trim(), room.RoomName.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (byName is not null) return byName;
+        }
+
+        return null;
+    }
+
+    public void NotifySavedRoomsChanged() => EmitLobbyRooms();
 
     private async Task RefreshRelayLobbyRoomsAsync(CancellationToken ct)
     {
@@ -559,6 +633,25 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var result = new List<LobbyRoomDisplayItem>();
         var matchedRelayIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        var savedRooms = _getSavedRooms?.Invoke() ?? _settings.SavedRooms ?? [];
+        var currentGid = _keys.GroupId;
+
+        bool IsRemembered(string? publicRoomId, string? roomName)
+        {
+            foreach (var s in savedRooms)
+            {
+                if (string.IsNullOrWhiteSpace(s.SyncKey)) continue;
+                if (string.Equals(s.GroupId, currentGid, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.IsNullOrWhiteSpace(publicRoomId) && !string.IsNullOrWhiteSpace(s.LastPublicRoomId) &&
+                    string.Equals(s.LastPublicRoomId.Trim(), publicRoomId.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (!string.IsNullOrWhiteSpace(roomName) && !string.IsNullOrWhiteSpace(s.RoomName) &&
+                    string.Equals(s.RoomName.Trim(), roomName.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         // 1. Add Relay lobby rooms first (already cleanly grouped by GroupRoom)
         foreach (var r in relayRooms)
         {
@@ -575,9 +668,10 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                     .FirstOrDefault();
             }
 
+            var displayName = string.IsNullOrWhiteSpace(r.RoomName) ? "未命名房间" : r.RoomName;
             result.Add(new LobbyRoomDisplayItem(
                 RoomKey: $"relay:{r.PublicRoomId}",
-                RoomName: string.IsNullOrWhiteSpace(r.RoomName) ? "未命名房间" : r.RoomName,
+                RoomName: displayName,
                 PublicRoomId: r.PublicRoomId,
                 PeerCount: Math.Max(1, r.PeerCount),
                 HasLan: matchedLan is not null,
@@ -587,7 +681,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 LanWsPort: matchedLan?.WsPort ?? 0,
                 LanDeviceId: matchedLan?.DeviceId,
                 LanDeviceName: matchedLan?.DeviceName,
-                IsLanConnected: matchedLan is not null && connectedIds.Contains(matchedLan.DeviceId)));
+                IsLanConnected: matchedLan is not null && connectedIds.Contains(matchedLan.DeviceId),
+                IsRememberedRoom: !isCurrent && IsRemembered(r.PublicRoomId, displayName)));
             matchedRelayIds.Add(r.PublicRoomId);
         }
 
@@ -627,7 +722,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 LanWsPort: host.WsPort,
                 LanDeviceId: host.DeviceId,
                 LanDeviceName: host.DeviceName,
-                IsLanConnected: isConnected));
+                IsLanConnected: isConnected,
+                IsRememberedRoom: !isSameRoom && IsRemembered(host.PublicRoomId, roomName)));
         }
 
         return result

@@ -38,7 +38,8 @@ object RoomLobbyClient {
     )
 
     private val okHttp = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
@@ -100,7 +101,7 @@ object RoomLobbyClient {
             }
         })
 
-        val res = withTimeoutOrNull(5_500L) { result.await() }
+        val res = withTimeoutOrNull(12_000L) { result.await() }
         ws.cancel()
         res ?: LobbyFetchResult(emptyList(), false, "拉取中转房间列表超时")
     }
@@ -184,7 +185,7 @@ object RoomLobbyClient {
             }
         })
 
-        val res = withTimeoutOrNull(6_000L) { result.await() }
+        val res = withTimeoutOrNull(12_000L) { result.await() }
         ws.cancel()
         res ?: PasswordVerifyResult(false, "连接中转站超时，请重试")
     }

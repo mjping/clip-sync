@@ -23,7 +23,8 @@ public partial class JoinRoomWindow : Window
 
     public JoinRoomWindow(
         LobbyRoomDisplayItem room,
-        Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>> verifyAsync)
+        Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>> verifyAsync,
+        string? initialError = null)
     {
         InitializeComponent();
         _room = room;
@@ -39,6 +40,8 @@ public partial class JoinRoomWindow : Window
 
         RoomMetaText.Text = $"{Math.Max(1, room.PeerCount)} 台在线 · 输入该房间的密码即可加入";
         RequestPairButton.Visibility = room.CanRequestLanPair ? Visibility.Visible : Visibility.Collapsed;
+        if (!string.IsNullOrWhiteSpace(initialError))
+            ShowError(initialError);
 
         Loaded += (_, _) =>
         {

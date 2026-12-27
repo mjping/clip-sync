@@ -28,12 +28,12 @@ public static class RoomLobbyClient
         {
             using var ws = new ClientWebSocket();
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
 
             await ws.ConnectAsync(relayUri, timeoutCts.Token).ConfigureAwait(false);
             await using var conn = new WebSocketConnection(ws);
 
-            var challengeRaw = await conn.ReceiveMessageAsync(4_000, timeoutCts.Token).ConfigureAwait(false);
+            var challengeRaw = await conn.ReceiveMessageAsync(8_000, timeoutCts.Token).ConfigureAwait(false);
             if (challengeRaw is null || challengeRaw.Value.MessageType != WebSocketMessageType.Text)
                 return new LobbyFetchResult([], false, "中转站握手异常");
 
@@ -44,7 +44,7 @@ public static class RoomLobbyClient
 
             await conn.SendControlAsync(ListRoomsMessage.Create(relaySig), timeoutCts.Token).ConfigureAwait(false);
 
-            var respRaw = await conn.ReceiveMessageAsync(4_000, timeoutCts.Token).ConfigureAwait(false);
+            var respRaw = await conn.ReceiveMessageAsync(8_000, timeoutCts.Token).ConfigureAwait(false);
             if (respRaw is null || respRaw.Value.MessageType != WebSocketMessageType.Text)
                 return new LobbyFetchResult([], false, "当前中转站版本暂不支持房间大厅");
 
@@ -97,12 +97,12 @@ public static class RoomLobbyClient
         {
             using var ws = new ClientWebSocket();
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(6));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
 
             await ws.ConnectAsync(relayUri, timeoutCts.Token).ConfigureAwait(false);
             await using var conn = new WebSocketConnection(ws);
 
-            var challengeRaw = await conn.ReceiveMessageAsync(4_000, timeoutCts.Token).ConfigureAwait(false);
+            var challengeRaw = await conn.ReceiveMessageAsync(8_000, timeoutCts.Token).ConfigureAwait(false);
             if (challengeRaw is null || challengeRaw.Value.MessageType != WebSocketMessageType.Text)
                 return new PasswordVerifyResult(false, "中转站握手失败");
 
@@ -126,7 +126,7 @@ public static class RoomLobbyClient
                     expectedPublicRoomId: expectedPublicRoomId),
                 timeoutCts.Token).ConfigureAwait(false);
 
-            var respRaw = await conn.ReceiveMessageAsync(4_000, timeoutCts.Token).ConfigureAwait(false);
+            var respRaw = await conn.ReceiveMessageAsync(8_000, timeoutCts.Token).ConfigureAwait(false);
             if (respRaw is null || respRaw.Value.MessageType != WebSocketMessageType.Text)
                 return new PasswordVerifyResult(false, "未收到中转站校验响应");
 

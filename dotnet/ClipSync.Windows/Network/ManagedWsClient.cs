@@ -43,6 +43,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
     private volatile string _lastError = string.Empty;
     private volatile string? _publicRoomId;
     private CancellationTokenSource? _reconnectWakeCts;
+    private CancellationTokenSource? _attemptCts;
     private List<PeerInfo> _peers = [];
     private Task? _runTask;
     private long _pingSeq;
@@ -93,6 +94,11 @@ public sealed class ManagedWsClient : IAsyncDisposable
 
     public void TriggerImmediateReconnect()
     {
+        if (_state is WsClientState.Connecting or WsClientState.Authenticating or WsClientState.AuthFailed)
+        {
+            var attemptCts = Interlocked.Exchange(ref _attemptCts, null);
+            try { attemptCts?.Cancel(); } catch { }
+        }
         var wake = Interlocked.Exchange(ref _reconnectWakeCts, null);
         try { wake?.Cancel(); } catch { }
         try { wake?.Dispose(); } catch { }
@@ -141,7 +147,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
         {
             await conn.SendControlAsync(RoomMetaMessage.Create(roomName, visibleInLobby), ct).ConfigureAwait(false);
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
             return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
         catch
@@ -167,7 +173,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
         {
             await conn.SendControlAsync(CheckRoomNameMessage.Create(roomName), ct).ConfigureAwait(false);
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
             return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
         catch
@@ -193,7 +199,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
         {
             await conn.SendControlAsync(ListRoomsMessage.Create(), ct).ConfigureAwait(false);
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(6));
             return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
         catch
@@ -260,12 +266,13 @@ public sealed class ManagedWsClient : IAsyncDisposable
             if (_isLanDirect)
                 ws.Options.KeepAliveTimeout = TimeSpan.FromSeconds(4);
             using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Interlocked.Exchange(ref _attemptCts, sessionCts);
 
             try
             {
-                using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token))
                 {
-                    connectCts.CancelAfter(ProtocolConstants.ConnectTimeoutMs);
+                    connectCts.CancelAfter(_isLanDirect ? ProtocolConstants.ConnectTimeoutMs : 12_000);
                     await ws.ConnectAsync(_endpoint, connectCts.Token).ConfigureAwait(false);
                 }
 
@@ -361,6 +368,10 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 AppLogger.Warn("WsClient", $"Connection ({(_isLanDirect ? "LAN" : "Relay")}) to {_endpoint.Host}:{_endpoint.Port} lost; retrying in {delaySec}s: {errSummary}");
                 SetState(WsClientState.Reconnecting, errSummary);
                 await WaitReconnectSignalAsync(TimeSpan.FromSeconds(delaySec) + TimeSpan.FromMilliseconds(jitterMs), ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _attemptCts, null, sessionCts);
             }
         }
 

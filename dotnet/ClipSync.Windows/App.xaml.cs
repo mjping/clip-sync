@@ -111,6 +111,8 @@ public partial class App : System.Windows.Application
             _syncEngine is not null
                 ? _syncEngine.VerifyLobbyRoomPasswordAsync(room, pwd, ct)
                 : Task.FromResult(new RoomLobbyClient.PasswordVerifyResult(false, "同步引擎未就绪"));
+        _mainWindow.FindMatchingSavedRoomHandler = room =>
+            _syncEngine?.FindMatchingSavedRoom(room, _settings.SavedRooms);
         _mainWindow.CopyPairingTextRequested += CopyPairingTextLocally;
         _mainWindow.AutoStartChanged += OnAutoStartChanged;
         _mainWindow.QuickPopupConfigChanged += OnQuickPopupConfigChanged;
@@ -173,7 +175,7 @@ public partial class App : System.Windows.Application
 
     private void StartSyncEngine(AppSettings settings)
     {
-        var engine = new HybridSyncEngine(settings, _historyDb, HandlePairApprovalAsync);
+        var engine = new HybridSyncEngine(settings, _historyDb, HandlePairApprovalAsync, () => _settings.SavedRooms);
         engine.StatusChanged += snapshot =>
         {
             Dispatcher.Invoke(() =>
@@ -184,6 +186,14 @@ public partial class App : System.Windows.Application
         };
         engine.DiscoveredDevicesChanged += devices => _mainWindow?.UpdateLanDevices(devices);
         engine.LobbyRoomsChanged += (rooms, notice) => _mainWindow?.UpdateLobbyRooms(rooms, notice);
+        engine.RelayPublicRoomIdAssigned += pubId =>
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (_settings.UpdateCurrentRoomPublicId(pubId))
+                    AppSettingsStore.Save(_settings);
+            });
+        };
         engine.RoomMetaSynced += (syncedName, syncedVisible) =>
         {
             Dispatcher.Invoke(() =>
@@ -546,13 +556,23 @@ public partial class App : System.Windows.Application
         if (!_settings.RemoveSavedRoom(groupId)) return;
         AppSettingsStore.Save(_settings);
         _mainWindow?.LoadPairingSettings(_settings);
+        _syncEngine?.NotifySavedRoomsChanged();
         _mainWindow?.ShowNotice("已从常用房间列表移除");
     }
 
     private async void OnJoinLobbyRoomRequested(LobbyRoomDisplayItem room, string verifiedPassword, bool filesOnly)
     {
         _settings.UpsertCurrentRoomIntoSaved();
-        _settings = _settings.WithSyncKey(verifiedPassword, room.RoomName, visibleInLobby: true);
+        string targetGid = string.Empty;
+        try { targetGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(verifiedPassword).GroupId; } catch { }
+        var existingSaved = string.IsNullOrWhiteSpace(targetGid)
+            ? null
+            : _settings.SavedRooms.FirstOrDefault(r => string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
+        var visible = existingSaved?.VisibleInLobby ?? true;
+
+        _settings = _settings.WithSyncKey(verifiedPassword, room.RoomName, visibleInLobby: visible);
+        if (!string.IsNullOrWhiteSpace(room.PublicRoomId))
+            _settings.UpdateCurrentRoomPublicId(room.PublicRoomId);
         _settings.SyncEnabled = !filesOnly;
         AppSettingsStore.Save(_settings);
         _mainWindow?.LoadPairingSettings(_settings);
@@ -575,6 +595,7 @@ public partial class App : System.Windows.Application
         }
 
         StartSyncEngine(_settings);
+        _ = RefreshLobbyRoomsAsync();
     }
 
     private void TogglePause() => SetSyncEnabled(!_settings.SyncEnabled);

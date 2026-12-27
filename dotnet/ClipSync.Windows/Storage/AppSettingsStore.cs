@@ -16,6 +16,7 @@ public sealed class SavedRoom
     public string SyncKey { get; set; } = string.Empty;
     public bool VisibleInLobby { get; set; } = true;
     public long LastUsedUnixMs { get; set; }
+    public string? LastPublicRoomId { get; set; }
 
     [JsonIgnore]
     public string GroupId
@@ -89,13 +90,14 @@ public sealed class AppSettings
                 RoomName = r.RoomName,
                 SyncKey = r.SyncKey,
                 VisibleInLobby = r.VisibleInLobby,
-                LastUsedUnixMs = r.LastUsedUnixMs
+                LastUsedUnixMs = r.LastUsedUnixMs,
+                LastPublicRoomId = r.LastPublicRoomId
             })
             .ToList();
         return copy;
     }
 
-    public void UpsertCurrentRoomIntoSaved()
+    public void UpsertCurrentRoomIntoSaved(string? publicRoomId = null)
     {
         if (string.IsNullOrWhiteSpace(SyncKey)) return;
         string groupId;
@@ -105,6 +107,13 @@ public sealed class AppSettings
         RoomName = RoomNameGenerator.Normalize(RoomName);
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         SavedRooms ??= [];
+        var existingPublicId = SavedRooms
+            .FirstOrDefault(r => string.Equals(r.GroupId, groupId, StringComparison.OrdinalIgnoreCase))
+            ?.LastPublicRoomId;
+        var resolvedPublicId = !string.IsNullOrWhiteSpace(publicRoomId)
+            ? publicRoomId.Trim()
+            : existingPublicId;
+
         SavedRooms.RemoveAll(r =>
             string.IsNullOrWhiteSpace(r.SyncKey) ||
             string.Equals(r.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
@@ -114,11 +123,30 @@ public sealed class AppSettings
             RoomName = RoomName,
             SyncKey = SyncKey.Trim(),
             VisibleInLobby = RoomVisibleInLobby,
-            LastUsedUnixMs = now
+            LastUsedUnixMs = now,
+            LastPublicRoomId = resolvedPublicId
         });
 
         if (SavedRooms.Count > MaxSavedRooms)
             SavedRooms = SavedRooms.Take(MaxSavedRooms).ToList();
+    }
+
+    public bool UpdateCurrentRoomPublicId(string? publicRoomId)
+    {
+        if (string.IsNullOrWhiteSpace(publicRoomId) || string.IsNullOrWhiteSpace(SyncKey))
+            return false;
+        string groupId;
+        try { groupId = SyncCrypto.DeriveKeys(SyncKey).GroupId; }
+        catch { return false; }
+
+        var trimmed = publicRoomId.Trim();
+        var existing = SavedRooms?.FirstOrDefault(r =>
+            string.Equals(r.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+        if (existing is not null && string.Equals(existing.LastPublicRoomId, trimmed, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        UpsertCurrentRoomIntoSaved(trimmed);
+        return true;
     }
 
     public bool RemoveSavedRoom(string groupId)

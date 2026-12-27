@@ -103,9 +103,10 @@ class ManagedWsClient(
         private set
 
     private val okHttp = OkHttpClient.Builder()
-        .connectTimeout(ProtocolConstants.CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .connectTimeout(if (isLanDirect) 5_000L else 12_000L, TimeUnit.MILLISECONDS)
+        .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(if (isLanDirect) 10L else 25L, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -124,6 +125,12 @@ class ManagedWsClient(
     private var activeSocket: WebSocket? = null
 
     @Volatile
+    private var currentSocket: WebSocket? = null
+
+    @Volatile
+    private var currentSessionDone: CompletableDeferred<String>? = null
+
+    @Volatile
     private var wakeSignal: CompletableDeferred<Unit>? = null
 
     private var runJob: Job? = null
@@ -135,12 +142,26 @@ class ManagedWsClient(
         runJob = scope.launch { runLoop() }
     }
 
-    fun triggerImmediateReconnect() {
+    fun triggerImmediateReconnect(abortInFlightHandshake: Boolean = false) {
+        if (state == WsClientState.AuthFailed) {
+            setState(WsClientState.Reconnecting, "")
+        }
+        if (abortInFlightHandshake &&
+            (state == WsClientState.Connecting || state == WsClientState.Authenticating)
+        ) {
+            currentSocket?.cancel()
+            currentSessionDone?.complete(REASON_MANUAL_RECONNECT)
+        }
         wakeSignal?.complete(Unit)
     }
 
     fun forceResetConnection() {
+        if (state == WsClientState.AuthFailed) {
+            setState(WsClientState.Reconnecting, "")
+        }
         activeSocket?.cancel()
+        currentSocket?.cancel()
+        currentSessionDone?.complete(REASON_NETWORK_RESET)
         wakeSignal?.complete(Unit)
     }
 
@@ -180,7 +201,7 @@ class ManagedWsClient(
             pendingRoomMetaResult = null
             return null
         }
-        return withTimeoutOrNull(2_500L) { deferred.await() }.also {
+        return withTimeoutOrNull(5_000L) { deferred.await() }.also {
             if (pendingRoomMetaResult === deferred) pendingRoomMetaResult = null
         }
     }
@@ -198,7 +219,7 @@ class ManagedWsClient(
             pendingRoomNameCheck = null
             return null
         }
-        return withTimeoutOrNull(2_500L) { deferred.await() }.also {
+        return withTimeoutOrNull(5_000L) { deferred.await() }.also {
             if (pendingRoomNameCheck === deferred) pendingRoomNameCheck = null
         }
     }
@@ -214,7 +235,7 @@ class ManagedWsClient(
             pendingRoomsList = null
             return null
         }
-        return withTimeoutOrNull(3_000L) { deferred.await() }.also {
+        return withTimeoutOrNull(6_000L) { deferred.await() }.also {
             if (pendingRoomsList === deferred) pendingRoomsList = null
         }
     }
@@ -235,7 +256,11 @@ class ManagedWsClient(
 
     fun stop() {
         activeSocket?.close(1000, "stop")
+        currentSocket?.cancel()
+        currentSessionDone?.complete(REASON_STOP)
         activeSocket = null
+        currentSocket = null
+        currentSessionDone = null
         scope.cancel()
         okHttp.dispatcher.executorService.shutdown()
         okHttp.connectionPool.evictAll()
@@ -243,6 +268,7 @@ class ManagedWsClient(
 
     private suspend fun runLoop() {
         var attempt = 0
+        val handshakeTimeoutMs = if (isLanDirect) 8_000L else 15_000L
         while (scope.isActive) {
             if (state == WsClientState.AuthFailed) {
                 awaitWake(Long.MAX_VALUE)
@@ -252,12 +278,17 @@ class ManagedWsClient(
 
             setState(WsClientState.Connecting, if (attempt == 0) "" else lastError)
             val sessionDone = CompletableDeferred<String>()
+            val authCompleted = CompletableDeferred<Boolean>()
+            currentSessionDone = sessionDone
             var heartbeatJob: Job? = null
             var expectedNonce: String? = null
 
+            val transportTag = if (isLanDirect) "LAN" else "Relay"
+            AppLogger.info("WsClient", "Connecting ($transportTag) to $endpointUrl (attempt=$attempt)")
             val request = Request.Builder().url(endpointUrl).build()
             val ws = okHttp.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    AppLogger.info("WsClient", "WebSocket opened ($transportTag) to $endpointUrl; awaiting challenge")
                     setState(WsClientState.Authenticating, "")
                 }
 
@@ -302,6 +333,7 @@ class ManagedWsClient(
                             val err = runCatching { ProtocolJson.decode<AuthErrorMessage>(text) }.getOrNull()
                             val msg = if (err != null) "${err.code}: ${err.message}" else "认证失败"
                             AppLogger.error("WsClient", "Auth rejected by $endpointUrl -> $msg")
+                            authCompleted.complete(false)
                             setState(WsClientState.AuthFailed, msg)
                             webSocket.close(1008, "auth_err")
                             sessionDone.complete(msg)
@@ -316,6 +348,7 @@ class ManagedWsClient(
                                     val srvSig = ok.serverSig ?: error("missing serverSig")
                                     val expected = SyncCrypto.computeServerAuthSignature(keys.authKey, nonce, keys.groupId, srvId)
                                     if (!SyncCrypto.verifyHexSignature(expected, srvSig)) {
+                                        authCompleted.complete(false)
                                         setState(WsClientState.AuthFailed, "局域网对端密钥不匹配")
                                         webSocket.close(1008, "bad_srv_sig")
                                         sessionDone.complete("局域网对端密钥不匹配")
@@ -324,17 +357,19 @@ class ManagedWsClient(
                                 }
 
                                 activeSocket = webSocket
+                                authCompleted.complete(true)
                                 reassembler.clear()
                                 attempt = 0
                                 publicRoomId = ok.publicRoomId
                                 peers = ok.peers
-                                AppLogger.info("WsClient", "Connected (${if (isLanDirect) "LAN" else "Relay"}) to $endpointUrl, peers=${peers.size}")
+                                AppLogger.info("WsClient", "Connected ($transportTag) to $endpointUrl, peers=${peers.size}")
                                 setState(WsClientState.Ready, "")
                                 onPeersChanged(peers)
                                 onAuthenticated(ok)
 
                                 heartbeatJob = scope.launch { heartbeatLoop(webSocket, sessionDone) }
                             }.onFailure {
+                                authCompleted.complete(false)
                                 webSocket.close(1002, "auth_ok_err")
                                 sessionDone.complete(it.message ?: "认证响应异常")
                             }
@@ -446,38 +481,64 @@ class ManagedWsClient(
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    authCompleted.complete(false)
                     webSocket.close(code, reason)
                     sessionDone.complete(reason.ifBlank { "连接已关闭 ($code)" })
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    authCompleted.complete(false)
                     sessionDone.complete(reason.ifBlank { "连接已断开 ($code)" })
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    authCompleted.complete(false)
                     sessionDone.complete(t.message ?: t.javaClass.simpleName)
                 }
             })
+            currentSocket = ws
+
+            val handshakeTimeoutJob = scope.launch {
+                val ok = withTimeoutOrNull(handshakeTimeoutMs) { authCompleted.await() }
+                if (ok == null && !sessionDone.isCompleted) {
+                    AppLogger.warn("WsClient", "Handshake/auth timeout (${handshakeTimeoutMs}ms) ($transportTag) to $endpointUrl")
+                    ws.cancel()
+                    sessionDone.complete("连接握手超时")
+                }
+            }
 
             val reason = sessionDone.await()
+            handshakeTimeoutJob.cancel()
             heartbeatJob?.cancel()
             activeSocket = null
+            if (currentSocket === ws) currentSocket = null
+            if (currentSessionDone === sessionDone) currentSessionDone = null
             peers = emptyList()
             onPeersChanged(peers)
             clearPendingPongs()
             onSessionDisconnected()
             ws.cancel()
 
-            if (!scope.isActive) break
+            if (!scope.isActive || reason == REASON_STOP) break
             if (state == WsClientState.AuthFailed) continue
+            if (reason == REASON_MANUAL_RECONNECT || reason == REASON_NETWORK_RESET) {
+                attempt = 0
+                continue
+            }
 
             val delaySec = backoffSec[minOf(attempt, backoffSec.lastIndex)]
             attempt++
-            AppLogger.warn("WsClient", "Connection (${if (isLanDirect) "LAN" else "Relay"}) to $endpointUrl lost ($reason); retrying in ${delaySec}s")
+            AppLogger.warn("WsClient", "Connection ($transportTag) to $endpointUrl lost ($reason); retrying in ${delaySec}s")
             setState(WsClientState.Reconnecting, reason)
             awaitWake(delaySec * 1000L + Random.nextLong(50, 450))
         }
         setState(WsClientState.Disconnected, "")
+    }
+
+    companion object {
+        private const val REASON_MANUAL_RECONNECT = "__manual_reconnect__"
+        private const val REASON_NETWORK_RESET = "__network_reset__"
+        private const val REASON_STOP = "__stop__"
     }
 
     private suspend fun heartbeatLoop(ws: WebSocket, sessionDone: CompletableDeferred<String>) {

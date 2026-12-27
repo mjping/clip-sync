@@ -54,6 +54,7 @@ public partial class MainWindow : Window
     private RelayStatusLevel _lastRelayLevel = RelayStatusLevel.Disabled;
     private bool _allowClose;
     private bool _loadingSettingsForm;
+    private bool _autoJoiningLobbyRoom;
 
     public event Action? ReconnectClicked;
     public event Action? TogglePauseClicked;
@@ -78,6 +79,7 @@ public partial class MainWindow : Window
     public event Action? CancelOutboundPairRequested;
 
     public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
+    public Func<LobbyRoomDisplayItem, SavedRoom?>? FindMatchingSavedRoomHandler { get; set; }
     public Func<string, bool, CancellationToken, Task<HybridSyncEngine.RoomMetaUpdateResult>>? UpdateRoomMetaHandler { get; set; }
     public Func<string, CancellationToken, Task<(bool Available, string? ErrorMessage)>>? CheckNewRoomNameAvailableHandler { get; set; }
     public Func<string>? PickRandomRoomNameHandler { get; set; }
@@ -1472,7 +1474,7 @@ public partial class MainWindow : Window
             DirectJoinRoomRequested?.Invoke(dialog.RoomPassword, dialog.FilesOnly);
     }
 
-    private void OnLobbyRoomActionClick(object sender, RoutedEventArgs e)
+    private async void OnLobbyRoomActionClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: LobbyRoomDisplayItem room }) return;
 
@@ -1495,7 +1497,48 @@ public partial class MainWindow : Window
         }
 
         if (VerifyLobbyRoomPasswordHandler is null) return;
-        var dialog = new JoinRoomWindow(room, VerifyLobbyRoomPasswordHandler) { Owner = this };
+
+        // If this lobby room is already saved locally, silently verify the remembered password and enter directly.
+        var remembered = FindMatchingSavedRoomHandler?.Invoke(room);
+        string? fallbackError = null;
+        if (remembered is not null && !string.IsNullOrWhiteSpace(remembered.SyncKey))
+        {
+            if (_autoJoiningLobbyRoom) return;
+            _autoJoiningLobbyRoom = true;
+            ShowNotice($"正在直接进入已记住的房间「{room.RoomName}」...");
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(13));
+                var verify = await VerifyLobbyRoomPasswordHandler(room, remembered.SyncKey, cts.Token).ConfigureAwait(true);
+                if (verify.Success)
+                {
+                    JoinLobbyRoomRequested?.Invoke(room, remembered.SyncKey, false);
+                    return;
+                }
+
+                var err = verify.ErrorMessage ?? "房间密码错误";
+                if (err.Contains("密码错误", StringComparison.Ordinal) || err.Contains("不匹配", StringComparison.Ordinal))
+                {
+                    fallbackError = "本地记住的密码已不匹配，请输入新密码";
+                }
+                else
+                {
+                    ShowNotice($"直接进入「{room.RoomName}」失败：{err}");
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowNotice($"直接进入「{room.RoomName}」失败：{ex.Message}");
+                return;
+            }
+            finally
+            {
+                _autoJoiningLobbyRoom = false;
+            }
+        }
+
+        var dialog = new JoinRoomWindow(room, VerifyLobbyRoomPasswordHandler, fallbackError) { Owner = this };
         if (dialog.ShowDialog() != true) return;
 
         if (dialog.RequestedLanPairing)

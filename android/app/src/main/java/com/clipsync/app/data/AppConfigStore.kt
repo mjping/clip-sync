@@ -24,7 +24,8 @@ data class SavedRoom(
     val roomName: String,
     val syncKey: String,
     val visibleInLobby: Boolean = true,
-    val lastUsedMillis: Long = 0L
+    val lastUsedMillis: Long = 0L,
+    val lastPublicRoomId: String? = null
 ) {
     val groupId: String
         get() = if (syncKey.isBlank()) "" else runCatching { SyncCrypto.deriveKeys(syncKey).groupId }.getOrDefault("")
@@ -95,10 +96,14 @@ data class AppConfig(
         return copy(savedRooms = savedRooms.filterNot { it.groupId.equals(groupId, ignoreCase = true) })
     }
 
-    fun withUpsertedCurrentRoom(): AppConfig {
+    fun withUpsertedCurrentRoom(publicRoomId: String? = null): AppConfig {
         if (syncKey.isBlank()) return this
         val gid = runCatching { SyncCrypto.deriveKeys(syncKey).groupId }.getOrNull() ?: return this
         val resolvedName = RoomNameGenerator.normalize(roomName)
+        val existingPublicId = savedRooms
+            .firstOrNull { it.groupId.equals(gid, ignoreCase = true) }
+            ?.lastPublicRoomId
+        val resolvedPublicId = publicRoomId?.trim()?.takeIf { it.isNotBlank() } ?: existingPublicId
         val filtered = savedRooms.filterNot {
             it.syncKey.isBlank() || it.groupId.equals(gid, ignoreCase = true)
         }
@@ -106,12 +111,24 @@ data class AppConfig(
             roomName = resolvedName,
             syncKey = syncKey.trim(),
             visibleInLobby = roomVisibleInLobby,
-            lastUsedMillis = System.currentTimeMillis()
+            lastUsedMillis = System.currentTimeMillis(),
+            lastPublicRoomId = resolvedPublicId
         )
         return copy(
             roomName = resolvedName,
             savedRooms = (listOf(entry) + filtered).take(MAX_SAVED_ROOMS)
         )
+    }
+
+    fun withCurrentRoomPublicId(publicRoomId: String?): AppConfig {
+        val trimmed = publicRoomId?.trim().orEmpty()
+        if (trimmed.isBlank() || syncKey.isBlank()) return this
+        val gid = runCatching { SyncCrypto.deriveKeys(syncKey).groupId }.getOrNull() ?: return this
+        val existing = savedRooms.firstOrNull { it.groupId.equals(gid, ignoreCase = true) }
+        if (existing != null && existing.lastPublicRoomId.equals(trimmed, ignoreCase = true)) {
+            return this
+        }
+        return withUpsertedCurrentRoom(publicRoomId = trimmed)
     }
 
     fun withScannedPairing(info: PairingInfo): AppConfig {
