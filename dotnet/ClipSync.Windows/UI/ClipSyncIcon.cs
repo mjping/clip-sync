@@ -15,8 +15,7 @@ internal static class ClipSyncIcon
     {
         var (top, bottom) = level switch
         {
-            TrayStatusLevel.LanDirect => ("#10CE9E", "#008C6A"),
-            TrayStatusLevel.RelayOnline => ("#19B8B4", "#0C7C85"),
+            TrayStatusLevel.LanDirect or TrayStatusLevel.RelayOnline => ("#10CE9E", "#008C6A"),
             TrayStatusLevel.Connecting => ("#FFB833", "#D96B08"),
             TrayStatusLevel.Error => ("#FF6B6B", "#C92A43"),
             TrayStatusLevel.Paused => ("#94A3B8", "#5B6B82"),
