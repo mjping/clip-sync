@@ -41,6 +41,7 @@ data class AppConfig(
     val relayEnabled: Boolean = false,
     val relayUrl: String,
     val relayToken: String,
+    val relayBypassSystemProxy: Boolean = false,
     val lanHint: String,
     val lanUdpPort: Int,
     val autoStartOnBoot: Boolean,
@@ -134,7 +135,11 @@ data class AppConfig(
     fun withScannedPairing(info: PairingInfo): AppConfig {
         val relay = info.relayUrl.orEmpty()
         if (relay.isNotBlank()) RelayUrlNormalizer.normalize(relay).getOrThrow()
-        return withUpsertedCurrentRoom().withPairingKey(info.syncKey, info.roomName).copy(
+        return withUpsertedCurrentRoom().withPairingKey(
+            input = info.syncKey,
+            newRoomName = info.roomName,
+            visibleInLobby = info.roomVisible
+        ).copy(
             relayEnabled = relay.isNotBlank(),
             relayUrl = relay,
             relayToken = info.relayToken.orEmpty(),
@@ -197,6 +202,7 @@ class AppConfigStore(context: Context) {
             relayUrl.isNotBlank()
         }
         val relayToken = prefs.getString("relay_token", "") ?: ""
+        val relayBypassSystemProxy = prefs.getBoolean("relay_bypass_system_proxy", false)
         val lanHint = prefs.getString("lan_hint", "") ?: ""
         val lanUdpPort = prefs.getInt("lan_udp_port", ProtocolConstants.DEFAULT_LAN_UDP_PORT)
         val autoStart = prefs.getBoolean("auto_start", true)
@@ -216,6 +222,7 @@ class AppConfigStore(context: Context) {
             relayEnabled = relayEnabled,
             relayUrl = relayUrl,
             relayToken = relayToken,
+            relayBypassSystemProxy = relayBypassSystemProxy,
             lanHint = lanHint,
             lanUdpPort = lanUdpPort,
             autoStartOnBoot = autoStart,
@@ -251,6 +258,7 @@ class AppConfigStore(context: Context) {
             .putBoolean("relay_enabled", normalized.relayEnabled)
             .putString("relay_url", normalized.relayUrl.trim())
             .putString("relay_token", normalized.relayToken.trim())
+            .putBoolean("relay_bypass_system_proxy", normalized.relayBypassSystemProxy)
             .putString("lan_hint", normalized.lanHint.trim())
             .putInt("lan_udp_port", normalized.lanUdpPort)
             .putBoolean("auto_start", normalized.autoStartOnBoot)

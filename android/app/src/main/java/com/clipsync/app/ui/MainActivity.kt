@@ -397,28 +397,6 @@ class MainActivity : AppCompatActivity() {
             showDirectJoinRoomDialog()
         }
 
-        binding.etRoomName.doAfterTextChanged {
-            binding.tilRoomName.error = null
-            updateRoomNameActions()
-        }
-        binding.btnRandomRoomName.setOnClickListener {
-            val generated = app.syncEngine.pickUniqueRandomRoomName()
-            binding.etRoomName.setText(generated)
-            applyRoomMetaChange(generated, binding.switchRoomVisibleInLobby.isChecked)
-        }
-        binding.btnSaveRoomName.setOnClickListener {
-            val name = binding.etRoomName.text?.toString()?.trim().orEmpty()
-            if (name.isBlank()) {
-                binding.tilRoomName.error = "房间名不能为空"
-                return@setOnClickListener
-            }
-            applyRoomMetaChange(name, binding.switchRoomVisibleInLobby.isChecked)
-            finishEditingKey()
-        }
-        binding.switchRoomVisibleInLobby.setOnCheckedChangeListener { _, isChecked ->
-            if (loadingSettingsUi) return@setOnCheckedChangeListener
-            applyRoomMetaChange(app.configStore.current.roomName, isChecked)
-        }
         binding.switchRoomClipboardSync.setOnCheckedChangeListener { _, isChecked ->
             if (loadingSettingsUi) return@setOnCheckedChangeListener
             setClipboardSyncEnabled(isChecked)
@@ -1052,46 +1030,6 @@ class MainActivity : AppCompatActivity() {
         applyFilterChipStyle(binding.chipRetentionForever, selectedRetentionHours == 0)
     }
 
-    private fun updateRoomNameActions() {
-        val current = binding.etRoomName.text?.toString()?.trim().orEmpty()
-        val changed = current.isNotEmpty() && current != app.configStore.current.roomName
-        binding.btnSaveRoomName.visibility = if (changed) View.VISIBLE else View.GONE
-    }
-
-    private fun applyRoomMetaChange(roomName: String, visibleInLobby: Boolean) {
-        val prevName = app.configStore.current.roomName
-        binding.btnSaveRoomName.isEnabled = false
-        binding.btnRandomRoomName.isEnabled = false
-        binding.switchRoomVisibleInLobby.isEnabled = false
-        lifecycleScope.launch {
-            try {
-                val res = app.syncEngine.updateRoomMetaSuspend(roomName, visibleInLobby)
-                if (!res.ok) {
-                    binding.tilRoomName.error = res.errorMessage ?: "房间名已被占用"
-                    loadingSettingsUi = true
-                    binding.switchRoomVisibleInLobby.isChecked = res.visibleInLobby
-                    loadingSettingsUi = false
-                    Toast.makeText(this@MainActivity, res.errorMessage ?: "房间名已被占用", Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
-                binding.tilRoomName.error = null
-                loadRoomUi(app.configStore.current)
-                val msg = if (res.roomName != prevName) {
-                    "房间名已改为「${res.roomName}」"
-                } else if (res.visibleInLobby) {
-                    "房间「${res.roomName}」已在大厅公开显示"
-                } else {
-                    "房间「${res.roomName}」已设为隐藏"
-                }
-                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-            } finally {
-                binding.btnSaveRoomName.isEnabled = true
-                binding.btnRandomRoomName.isEnabled = true
-                binding.switchRoomVisibleInLobby.isEnabled = true
-            }
-        }
-    }
-
     private fun showCreateRoomDialog() {
         val dp = resources.displayMetrics.density
         val container = LinearLayout(this).apply {
@@ -1099,6 +1037,15 @@ class MainActivity : AppCompatActivity() {
             setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
         }
 
+        val immutableHint = TextView(this).apply {
+            text = "房间名、密码及大厅可见性创建后不可修改"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+            textSize = 11.5f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (8 * dp).toInt() }
+        }
         val nameLabel = TextView(this).apply {
             text = "房间名（同一中转内不可重复）"
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
@@ -1201,6 +1148,7 @@ class MainActivity : AppCompatActivity() {
         etName.doAfterTextChanged { tvErr.visibility = View.GONE }
         etPwd.doAfterTextChanged { tvErr.visibility = View.GONE }
 
+        container.addView(immutableHint)
         container.addView(nameLabel)
         container.addView(nameRow)
         container.addView(pwdLabel)
@@ -1269,7 +1217,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvHint = TextView(this).apply {
-            text = "用于加入未在大厅公开的隐藏房间，连上后自动同步房间名"
+            text = "用于加入未在大厅公开的隐藏房间，连上后自动同步房间名与可见性"
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
             textSize = 12f
         }
@@ -1331,7 +1279,7 @@ class MainActivity : AppCompatActivity() {
             val existingSaved = cur.savedRooms.firstOrNull { it.groupId.equals(targetGid, ignoreCase = true) }
             val initialName = existingSaved?.roomName?.takeIf { it.isNotBlank() }
                 ?: app.syncEngine.pickUniqueRandomRoomName()
-            val visible = existingSaved?.visibleInLobby ?: true
+            val visible = existingSaved?.visibleInLobby ?: false
 
             val updated = cur.withUpsertedCurrentRoom()
                 .withPairingKey(pwd, newRoomName = initialName, visibleInLobby = visible)
@@ -1624,24 +1572,35 @@ class MainActivity : AppCompatActivity() {
     private fun loadRoomUi(config: AppConfig) {
         loadingSettingsUi = true
         try {
-            if (!binding.etRoomName.hasFocus() && binding.etRoomName.text?.toString() != config.roomName) {
-                binding.etRoomName.setText(config.roomName)
+            binding.tvRoomNameValue.text = config.roomName.ifBlank { "未命名房间" }
+            if (config.roomVisibleInLobby) {
+                binding.tvRoomVisibilityBadge.text = "大厅公开"
+                binding.tvRoomVisibilityBadge.backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(this, R.color.accent_emerald_soft)
+                )
+                binding.tvRoomVisibilityBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald_text))
+                binding.tvRoomMetaHint.text = "其他设备可在大厅看到房间名（仍需密码进入）· 创建后不可修改"
+            } else {
+                binding.tvRoomVisibilityBadge.text = "隐藏房间"
+                binding.tvRoomVisibilityBadge.backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(this, R.color.slate_soft)
+                )
+                binding.tvRoomVisibilityBadge.setTextColor(ContextCompat.getColor(this, R.color.slate_text))
+                binding.tvRoomMetaHint.text = "仅可扫码或密码进房 · 创建后不可修改"
             }
             binding.tvSyncKeyValue.text = config.syncKey.ifBlank { "尚未进入房间" }
             binding.btnCopySyncKey.visibility = if (config.syncKey.isNotBlank()) View.VISIBLE else View.GONE
-            binding.switchRoomVisibleInLobby.isChecked = config.roomVisibleInLobby
             binding.switchRoomClipboardSync.isChecked = config.syncEnabled
             binding.switchSyncEnabled.isChecked = config.syncEnabled
             binding.cardClipboardPausedBanner.visibility = if (config.syncEnabled) View.GONE else View.VISIBLE
         } finally {
             loadingSettingsUi = false
         }
-        updateRoomNameActions()
         rebuildSavedRoomsChips(config)
     }
 
     private fun finishEditingKey() {
-        binding.etRoomName.clearFocus()
+        currentFocus?.clearFocus()
         WindowCompat.getInsetsController(window, binding.root).hide(WindowInsetsCompat.Type.ime())
     }
 
@@ -1659,6 +1618,7 @@ class MainActivity : AppCompatActivity() {
         binding.etRelayUrl.setText(config.relayUrl)
         updateRelayUrlPreview(config.relayUrl)
         binding.etRelayToken.setText(config.relayToken)
+        binding.switchRelayBypassSystemProxy.isChecked = config.relayBypassSystemProxy
         binding.etLanHint.setText(config.lanHint)
     }
 
@@ -1693,6 +1653,7 @@ class MainActivity : AppCompatActivity() {
             relayEnabled = relayEnabled,
             relayUrl = relayUrl,
             relayToken = binding.etRelayToken.text.toString().trim(),
+            relayBypassSystemProxy = binding.switchRelayBypassSystemProxy.isChecked,
             lanHint = binding.etLanHint.text.toString().trim(),
             lanUdpPort = ProtocolConstants.DEFAULT_LAN_UDP_PORT,
             autoStartOnBoot = true,

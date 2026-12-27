@@ -27,16 +27,36 @@ class RoomLobbyTest {
     }
 
     @Test
-    fun pairingUri_roundTripsOptionalRoomName() {
+    fun pairingUri_roundTripsOptionalRoomNameAndVisibility() {
         val uri = PairingUri.encode(
             syncKey = "secret-room-pass-1234",
             relayUrl = "wss://clip.example.com/ws",
             lanEndpoint = "192.168.1.10:19527",
-            roomName = "薄荷工坊"
+            roomName = "薄荷工坊",
+            roomVisible = false
         )
         val parsed = PairingUri.parse(uri).getOrThrow()
         assertEquals("secret-room-pass-1234", parsed.syncKey)
         assertEquals("薄荷工坊", parsed.roomName)
+        assertEquals(false, parsed.roomVisible)
+
+        val base = AppConfig(
+            deviceId = "and-1",
+            deviceName = "Xiaomi",
+            syncKey = "old-key-12345678",
+            roomName = "旧房间",
+            roomVisibleInLobby = true,
+            relayEnabled = false,
+            relayUrl = "",
+            relayToken = "",
+            lanHint = "",
+            lanUdpPort = 19528,
+            autoStartOnBoot = true,
+            syncEnabled = true
+        )
+        val scanned = base.withScannedPairing(parsed)
+        assertEquals("薄荷工坊", scanned.roomName)
+        assertFalse(scanned.roomVisibleInLobby)
     }
 
     @Test

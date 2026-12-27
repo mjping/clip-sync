@@ -991,118 +991,87 @@
                                                VerticalAlignment="Center" Foreground="{StaticResource TextPrimaryBrush}"/>
                                 </DockPanel>
 
-                                <!-- Room Name Row -->
-                                <TextBlock Text="房间名" Style="{StaticResource FieldLabel}"/>
-                                <Grid Margin="0,0,0,4">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <TextBox x:Name="RoomNameBox"
-                                             Grid.Column="0"
-                                             Style="{StaticResource ModernTextBox}"
-                                             MaxLength="24"
-                                             Tag="输入房间名称"
-                                             TextChanged="OnRoomNameChanged"/>
-                                    <Button x:Name="RandomRoomNameButton"
-                                            Grid.Column="1"
-                                            Content="随机"
-                                            Style="{StaticResource SubtleActionButton}"
-                                            Height="38"
-                                            Padding="12,0"
-                                            Margin="8,0,0,0"
-                                            Click="OnRandomRoomNameClick"/>
-                                    <Button x:Name="SaveRoomNameButton"
-                                            Grid.Column="2"
-                                            Content="保存"
-                                            Style="{StaticResource PrimaryButton}"
-                                            Height="38"
-                                            FontSize="12"
-                                            Padding="14,0"
-                                            Margin="6,0,0,0"
-                                            Visibility="Collapsed"
-                                            Click="OnSaveRoomNameClick"/>
-                                </Grid>
-                                <TextBlock x:Name="RoomNameErrorText"
-                                           Visibility="Collapsed"
-                                           Foreground="#DC2626"
-                                           FontSize="11.5"
-                                           TextWrapping="Wrap"
-                                           Margin="2,2,0,8"/>
+                                <!-- Room Properties (Immutable After Creation) -->
+                                <Border Background="#F4F6FA" CornerRadius="10" Padding="13,11" Margin="0,0,0,10">
+                                    <StackPanel>
+                                        <DockPanel>
+                                            <Border x:Name="RoomVisibilityBadge"
+                                                    DockPanel.Dock="Right"
+                                                    Background="#E6F8F3"
+                                                    CornerRadius="8"
+                                                    Padding="8,2.5"
+                                                    VerticalAlignment="Center"
+                                                    Margin="8,0,0,0">
+                                                <TextBlock x:Name="RoomVisibilityText"
+                                                           Text="大厅公开"
+                                                           FontSize="11"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="#047857"/>
+                                            </Border>
+                                            <TextBlock x:Name="RoomNameText"
+                                                       Text="-"
+                                                       FontSize="15"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="#0F172A"
+                                                       VerticalAlignment="Center"
+                                                       TextTrimming="CharacterEllipsis"/>
+                                        </DockPanel>
+                                        <TextBlock x:Name="RoomMetaHintText"
+                                                   Text="其他设备可在大厅看到房间名（仍需密码进入）· 房间属性创建后不可修改"
+                                                   FontSize="11"
+                                                   Foreground="#8A94A6"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,4,0,0"/>
 
-                                <!-- Room Toggles: Visible in Lobby & Clipboard Sync -->
-                                <Grid Margin="0,8,0,14">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="10"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Grid.Column="0"
-                                            Background="#F8FAFC"
-                                            BorderBrush="#E8EDF5"
-                                            BorderThickness="1"
-                                            CornerRadius="10"
-                                            Padding="11,9">
-                                        <CheckBox x:Name="RoomVisibleCheck"
-                                                  Style="{StaticResource ToggleSwitch}"
-                                                  Checked="OnRoomVisibleChanged"
-                                                  Unchecked="OnRoomVisibleChanged">
-                                            <StackPanel>
-                                                <TextBlock Text="在大厅公开显示" FontSize="12" FontWeight="Medium" Foreground="#1E293B"/>
-                                                <TextBlock Text="关闭后仅可扫码或密码进房" FontSize="10.5" Foreground="#8A94A6" Margin="0,1,0,0"/>
-                                            </StackPanel>
-                                        </CheckBox>
-                                    </Border>
-                                    <Border Grid.Column="2"
-                                            Background="#F8FAFC"
-                                            BorderBrush="#E8EDF5"
-                                            BorderThickness="1"
-                                            CornerRadius="10"
-                                            Padding="11,9">
-                                        <CheckBox x:Name="RoomClipboardSyncCheck"
-                                                  Style="{StaticResource ToggleSwitch}"
-                                                  Checked="OnRoomClipboardSyncChanged"
-                                                  Unchecked="OnRoomClipboardSyncChanged">
-                                            <StackPanel>
-                                                <TextBlock Text="同步剪贴板" FontSize="12" FontWeight="Medium" Foreground="#1E293B"/>
-                                                <TextBlock Text="关闭后可临时仅传文件" FontSize="10.5" Foreground="#8A94A6" Margin="0,1,0,0"/>
-                                            </StackPanel>
-                                        </CheckBox>
-                                    </Border>
-                                </Grid>
+                                        <Border Height="1" Background="#E5EAF2" Margin="0,10,0,9"/>
 
-                                <!-- Room Password (Read-Only) -->
-                                <Border Background="#F4F6FA" CornerRadius="10" Padding="12,9">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                            <TextBlock Text="房间密码（如需更换请点上方「新建房间」）" FontSize="11" Foreground="#8A94A6"/>
-                                            <TextBox x:Name="SyncKeyBox"
-                                                     Text="-"
-                                                     IsReadOnly="True"
-                                                     BorderThickness="0"
-                                                     Background="Transparent"
-                                                     Padding="0"
-                                                     FontSize="12.5"
-                                                     Foreground="#1E293B"
-                                                     FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
-                                                     TextWrapping="Wrap"
-                                                     Margin="0,4,0,0"/>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                                <TextBlock Text="房间密码（如需更换请点上方「新建房间」）" FontSize="11" Foreground="#8A94A6"/>
+                                                <TextBox x:Name="SyncKeyBox"
+                                                         Text="-"
+                                                         IsReadOnly="True"
+                                                         BorderThickness="0"
+                                                         Background="Transparent"
+                                                         Padding="0"
+                                                         FontSize="12.5"
+                                                         Foreground="#1E293B"
+                                                         FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
+                                                         TextWrapping="Wrap"
+                                                         Margin="0,4,0,0"/>
+                                            </StackPanel>
+                                            <Button x:Name="CopySyncKeyButton"
+                                                    Grid.Column="1"
+                                                    Content="复制密码"
+                                                    Height="30"
+                                                    FontSize="11.5"
+                                                    Padding="12,0"
+                                                    VerticalAlignment="Center"
+                                                    Style="{StaticResource PrimaryButton}"
+                                                    Click="OnCopySyncKeyClick"/>
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Local Device Toggle: Clipboard Sync -->
+                                <Border Background="#F8FAFC"
+                                        BorderBrush="#E8EDF5"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="12,9">
+                                    <CheckBox x:Name="RoomClipboardSyncCheck"
+                                              Style="{StaticResource ToggleSwitch}"
+                                              Checked="OnRoomClipboardSyncChanged"
+                                              Unchecked="OnRoomClipboardSyncChanged">
+                                        <StackPanel>
+                                            <TextBlock Text="本机同步剪贴板" FontSize="12" FontWeight="Medium" Foreground="#1E293B"/>
+                                            <TextBlock Text="仅对本机生效，关闭后可临时仅传文件，不影响房间内其他设备" FontSize="10.5" Foreground="#8A94A6" Margin="0,1,0,0"/>
                                         </StackPanel>
-                                        <Button x:Name="CopySyncKeyButton"
-                                                Grid.Column="1"
-                                                Content="复制密码"
-                                                Height="30"
-                                                FontSize="11.5"
-                                                Padding="12,0"
-                                                VerticalAlignment="Center"
-                                                Style="{StaticResource PrimaryButton}"
-                                                Click="OnCopySyncKeyClick"/>
-                                    </Grid>
+                                    </CheckBox>
                                 </Border>
 
                                 <!-- Saved Rooms Quick Switch -->
@@ -1215,7 +1184,7 @@
                                         BorderThickness="1"
                                         CornerRadius="10"
                                         Padding="16,14">
-                                    <TextBlock Text="暂未发现公开房间，可点击右上角刷新，或等待其他设备开启「在大厅公开显示」"
+                                    <TextBlock Text="暂未发现公开房间，可点击右上角刷新，或新建房间时勾选「在大厅公开显示」"
                                                FontSize="12"
                                                Foreground="{StaticResource TextMutedBrush}"
                                                TextWrapping="Wrap"
@@ -1959,6 +1928,21 @@
                                         <TextBox x:Name="RelayTokenBox"
                                                  Style="{StaticResource ModernTextBox}"
                                                  Tag="仅私有中转站设置了服务器门禁时填写"/>
+
+                                        <Border Background="#F8FAFC"
+                                                BorderBrush="#E8EDF5"
+                                                BorderThickness="1"
+                                                CornerRadius="11"
+                                                Padding="12,10"
+                                                Margin="0,12,0,0">
+                                            <CheckBox x:Name="RelayBypassSystemProxyCheck"
+                                                      Style="{StaticResource ToggleSwitch}">
+                                                <StackPanel>
+                                                    <TextBlock Text="忽略系统代理" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
+                                                    <TextBlock Text="直连中转站，避免被系统代理绕行导致连不上或延迟变高" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </CheckBox>
+                                        </Border>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>

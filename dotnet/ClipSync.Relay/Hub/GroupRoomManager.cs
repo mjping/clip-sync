@@ -220,70 +220,29 @@ public sealed class GroupRoomManager
         return (true, null);
     }
 
-    public async Task<RoomMetaResultMessage> TryUpdateRoomMetaAsync(
+    public Task<RoomMetaResultMessage> TryUpdateRoomMetaAsync(
         GroupRoom room,
         RelayPeerSession session,
         string? roomName,
         bool visibleInLobby,
         CancellationToken ct)
     {
-        List<RelayPeerSession> otherPeers = [];
-        string effectiveName;
-
-        lock (_globalGate)
+        string currentName;
+        bool currentVisible;
+        lock (room.Gate)
         {
-            lock (room.Gate)
-            {
-                var requested = string.IsNullOrWhiteSpace(roomName)
-                    ? room.RoomName
-                    : RoomNameGenerator.Normalize(roomName, room.RoomName);
-
-                if (!string.IsNullOrWhiteSpace(requested) &&
-                    IsRoomNameTakenLocked(requested, excludeGroupId: room.GroupId))
-                {
-                    return RoomMetaResultMessage.Create(
-                        ok: false,
-                        roomName: room.RoomName,
-                        roomVisible: room.VisibleInLobby,
-                        code: "ROOM_NAME_TAKEN",
-                        message: $"房间名「{requested}」已被其他房间占用，请换一个名称");
-                }
-
-                room.LastActivityUtc = DateTimeOffset.UtcNow;
-                if (!string.IsNullOrWhiteSpace(requested))
-                {
-                    session.RoomName = requested;
-                    room.RoomName = requested;
-                }
-                session.RoomVisible = visibleInLobby;
-                room.VisibleInLobby = visibleInLobby;
-                effectiveName = room.RoomName;
-
-                otherPeers = room.Peers.Values
-                    .Where(p => !string.Equals(p.DeviceId, session.DeviceId, StringComparison.Ordinal))
-                    .ToList();
-            }
+            currentName = room.RoomName;
+            currentVisible = room.VisibleInLobby;
         }
 
-        // Notify other online devices in the same room so their room name / visibility stays in sync.
-        if (!string.IsNullOrWhiteSpace(effectiveName) && otherPeers.Count > 0)
-        {
-            var syncMsg = RoomMetaMessage.Create(effectiveName, visibleInLobby);
-            foreach (var peer in otherPeers)
-            {
-                try
-                {
-                    if (peer.Connection.IsOpen)
-                        await peer.Connection.SendControlAsync(syncMsg, ct).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Handled by peer receive loop.
-                }
-            }
-        }
-
-        return RoomMetaResultMessage.Create(ok: true, roomName: effectiveName, roomVisible: visibleInLobby);
+        // Room attributes are fixed upon creation; reject live mutation from legacy clients
+        // and return the room's authoritative metadata so they can restore UI state cleanly.
+        return Task.FromResult(RoomMetaResultMessage.Create(
+            ok: false,
+            roomName: currentName,
+            roomVisible: currentVisible,
+            code: "ROOM_META_IMMUTABLE",
+            message: "房间属性创建后不可修改，如需调整请新建房间"));
     }
 
     private bool IsRoomNameTakenLocked(string normalizedName, string? excludeGroupId)
@@ -386,16 +345,15 @@ public sealed class GroupRoomManager
                 }
                 else
                 {
-                    // Same room already has active peers: adopt its authoritative name if set,
-                    // otherwise assign a unique name from the incoming peer.
+                    // Same room already has active peers: room name and lobby visibility are immutable
+                    // and authoritative; incoming peers adopt them and must never flip a hidden room public.
                     if (string.IsNullOrWhiteSpace(room.RoomName) && !string.IsNullOrWhiteSpace(session.RoomName))
                     {
                         var uniqueName = ResolveUniqueRoomNameLocked(session.RoomName!, room.GroupId);
                         room.RoomName = uniqueName;
                     }
                     session.RoomName = room.RoomName;
-                    if (session.RoomVisible.HasValue && !room.VisibleInLobby)
-                        room.VisibleInLobby = session.RoomVisible.Value;
+                    session.RoomVisible = room.VisibleInLobby;
                 }
 
                 if (room.Peers.TryGetValue(session.DeviceId, out var existing))

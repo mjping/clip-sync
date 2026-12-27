@@ -304,7 +304,7 @@ public class ProtocolTests
     [Fact]
     public void PairingUri_RoundTrip_PreservesFields()
     {
-        var uri = PairingUri.Encode("myKey_123-abc", "wss://relay.example.com/ws", "tok+123", "192.168.1.10:19527");
+        var uri = PairingUri.Encode("myKey_123-abc", "wss://relay.example.com/ws", "tok+123", "192.168.1.10:19527", "隐秘书房", false);
         Assert.True(PairingUri.TryParse(uri, out var info, out var error));
         Assert.Null(error);
         Assert.NotNull(info);
@@ -312,6 +312,12 @@ public class ProtocolTests
         Assert.Equal("wss://relay.example.com/ws", info.RelayUrl);
         Assert.Equal("tok+123", info.RelayToken);
         Assert.Equal("192.168.1.10:19527", info.LanEndpoint);
+        Assert.Equal("隐秘书房", info.RoomName);
+        Assert.False(info.RoomVisible);
+
+        var legacyUri = PairingUri.Encode("myKey_123-abc", "wss://relay.example.com/ws");
+        Assert.True(PairingUri.TryParse(legacyUri, out var legacyInfo, out _));
+        Assert.Null(legacyInfo!.RoomVisible);
     }
 
     [Fact]
@@ -355,7 +361,7 @@ public class ProtocolTests
         Assert.Equal(6, clientSas.Length);
         Assert.Equal(clientSas, serverSas);
 
-        var secrets = new PairSecretsPayload("sync-key-secret-value-123", "wss://clip.example.com/ws", "tok-99");
+        var secrets = new PairSecretsPayload("sync-key-secret-value-123", "wss://clip.example.com/ws", "tok-99", "私密房", false);
         var (nonce, cipher) = SyncCrypto.EncryptPairSecrets(
             serverSecret, challengeNonce, clientPub, serverPub, "and-1", "win-1", secrets);
         var decrypted = SyncCrypto.DecryptPairSecrets(
@@ -364,6 +370,8 @@ public class ProtocolTests
         Assert.Equal(secrets.SyncKey, decrypted.SyncKey);
         Assert.Equal(secrets.RelayUrl, decrypted.RelayUrl);
         Assert.Equal(secrets.RelayToken, decrypted.RelayToken);
+        Assert.Equal("私密房", decrypted.RoomName);
+        Assert.False(decrypted.RoomVisible);
 
         // Wrong serverDeviceId in AAD must fail
         Assert.ThrowsAny<CryptographicException>(() =>

@@ -10,7 +10,8 @@ data class PairingInfo(
     val relayUrl: String?,
     val relayToken: String?,
     val lanEndpoint: String?,
-    val roomName: String? = null
+    val roomName: String? = null,
+    val roomVisible: Boolean? = null
 )
 
 object PairingUri {
@@ -19,13 +20,15 @@ object PairingUri {
         relayUrl: String? = null,
         relayToken: String? = null,
         lanEndpoint: String? = null,
-        roomName: String? = null
+        roomName: String? = null,
+        roomVisible: Boolean? = null
     ): String {
         val sb = StringBuilder("clipsync://pair?v=1&k=").append(enc(syncKey.trim()))
         if (!relayUrl.isNullOrBlank()) sb.append("&r=").append(enc(relayUrl.trim()))
         if (!relayToken.isNullOrBlank()) sb.append("&rt=").append(enc(relayToken.trim()))
         if (!lanEndpoint.isNullOrBlank()) sb.append("&lan=").append(enc(lanEndpoint.trim()))
         if (!roomName.isNullOrBlank()) sb.append("&rn=").append(enc(roomName.trim()))
+        if (roomVisible != null) sb.append("&rv=").append(if (roomVisible) "1" else "0")
         return sb.toString()
     }
 
@@ -48,13 +51,19 @@ object PairingUri {
             if (syncKey.isNullOrEmpty()) {
                 return Result.failure(IllegalArgumentException("二维码缺少配对口令"))
             }
+            val roomVisible = when (params["rv"]?.trim()?.lowercase()) {
+                "1", "true" -> true
+                "0", "false" -> false
+                else -> null
+            }
             Result.success(
                 PairingInfo(
                     syncKey = syncKey,
                     relayUrl = params["r"]?.trim()?.takeIf { it.isNotEmpty() },
                     relayToken = params["rt"]?.trim()?.takeIf { it.isNotEmpty() },
                     lanEndpoint = params["lan"]?.trim()?.takeIf { it.isNotEmpty() },
-                    roomName = params["rn"]?.trim()?.takeIf { it.isNotEmpty() }
+                    roomName = params["rn"]?.trim()?.takeIf { it.isNotEmpty() },
+                    roomVisible = roomVisible
                 )
             )
         } catch (e: Exception) {

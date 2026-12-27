@@ -956,89 +956,121 @@
                                 android:textStyle="bold" />
                         </LinearLayout>
 
-                        <!-- Room Name Row -->
+                        <!-- Room Properties (Immutable After Creation) -->
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginBottom="10dp"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                            <com.google.android.material.textfield.TextInputLayout
-                                android:id="@+id/tilRoomName"
-                                style="@style/Widget.ClipSync.TextInputLayout"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:hint="房间名">
-
-                                <com.google.android.material.textfield.TextInputEditText
-                                    android:id="@+id/etRoomName"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:imeOptions="actionDone"
-                                    android:maxLength="24"
-                                    android:singleLine="true"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="13.5sp" />
-                            </com.google.android.material.textfield.TextInputLayout>
-
-                            <TextView
-                                android:id="@+id/btnRandomRoomName"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_marginStart="8dp"
-                                android:background="@drawable/bg_pill_badge"
-                                android:backgroundTint="@color/canvas_bg"
-                                android:clickable="true"
-                                android:focusable="true"
-                                android:paddingHorizontal="10dp"
-                                android:paddingVertical="7dp"
-                                android:text="随机"
-                                android:textColor="@color/text_secondary"
-                                android:textSize="12sp"
-                                android:textStyle="bold" />
-
-                            <TextView
-                                android:id="@+id/btnSaveRoomName"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_marginStart="6dp"
-                                android:background="@drawable/bg_pill_badge"
-                                android:backgroundTint="@color/accent_emerald"
-                                android:clickable="true"
-                                android:focusable="true"
-                                android:paddingHorizontal="11dp"
-                                android:paddingVertical="7dp"
-                                android:text="保存"
-                                android:textColor="#FFFFFF"
-                                android:textSize="12sp"
-                                android:textStyle="bold"
-                                android:visibility="gone" />
-                        </LinearLayout>
-
-                        <!-- Room Switches: Visible in Lobby + Clipboard Sync -->
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginBottom="12dp"
                             android:background="@drawable/bg_soft_container"
                             android:orientation="vertical"
-                            android:paddingHorizontal="14dp"
-                            android:paddingVertical="4dp">
+                            android:paddingHorizontal="13dp"
+                            android:paddingVertical="11dp">
 
-                            <com.google.android.material.materialswitch.MaterialSwitch
-                                android:id="@+id/switchRoomVisibleInLobby"
-                                style="@style/Widget.ClipSync.Switch"
+                            <LinearLayout
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:checked="true"
-                                android:text="在大厅公开显示" />
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:id="@+id/tvRoomNameValue"
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginEnd="8dp"
+                                    android:layout_weight="1"
+                                    android:ellipsize="end"
+                                    android:maxLines="1"
+                                    android:text="-"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="15sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:id="@+id/tvRoomVisibilityBadge"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:background="@drawable/bg_pill_badge"
+                                    android:backgroundTint="@color/accent_emerald_soft"
+                                    android:paddingHorizontal="8dp"
+                                    android:paddingVertical="3dp"
+                                    android:text="大厅公开"
+                                    android:textColor="@color/accent_emerald_text"
+                                    android:textSize="11sp"
+                                    android:textStyle="bold" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:id="@+id/tvRoomMetaHint"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:text="其他设备可在大厅看到房间名（仍需密码进入）· 创建后不可修改"
+                                android:textColor="@color/text_muted"
+                                android:textSize="11sp" />
 
                             <View
                                 android:layout_width="match_parent"
                                 android:layout_height="1dp"
+                                android:layout_marginVertical="10dp"
                                 android:background="@color/border_subtle" />
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginEnd="10dp"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical">
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="房间密码（如需更换请新建房间）"
+                                        android:textColor="@color/text_muted"
+                                        android:textSize="11sp" />
+
+                                    <TextView
+                                        android:id="@+id/tvSyncKeyValue"
+                                        android:layout_width="match_parent"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="4dp"
+                                        android:fontFamily="monospace"
+                                        android:text="尚未进入房间"
+                                        android:textColor="@color/text_primary"
+                                        android:textIsSelectable="true"
+                                        android:textSize="12.5sp" />
+                                </LinearLayout>
+
+                                <TextView
+                                    android:id="@+id/btnCopySyncKey"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:background="@drawable/bg_pill_badge"
+                                    android:backgroundTint="@color/accent_emerald_soft"
+                                    android:clickable="true"
+                                    android:focusable="true"
+                                    android:paddingHorizontal="10dp"
+                                    android:paddingVertical="6dp"
+                                    android:text="复制密码"
+                                    android:textColor="@color/accent_emerald_text"
+                                    android:textSize="11.5sp"
+                                    android:textStyle="bold" />
+                            </LinearLayout>
+                        </LinearLayout>
+
+                        <!-- Local Device Toggle: Clipboard Sync -->
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:background="@drawable/bg_soft_container"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="14dp"
+                            android:paddingVertical="4dp">
 
                             <com.google.android.material.materialswitch.MaterialSwitch
                                 android:id="@+id/switchRoomClipboardSync"
@@ -1046,59 +1078,7 @@
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:checked="true"
-                                android:text="同步剪贴板（关闭后仅传文件）" />
-                        </LinearLayout>
-
-                        <!-- Room Password (Read-Only) -->
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:background="@drawable/bg_soft_container"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal"
-                            android:paddingHorizontal="12dp"
-                            android:paddingVertical="10dp">
-
-                            <LinearLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_marginEnd="10dp"
-                                android:layout_weight="1"
-                                android:orientation="vertical">
-
-                                <TextView
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:text="房间密码（如需更换请新建房间）"
-                                    android:textColor="@color/text_muted"
-                                    android:textSize="11sp" />
-
-                                <TextView
-                                    android:id="@+id/tvSyncKeyValue"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="4dp"
-                                    android:fontFamily="monospace"
-                                    android:text="尚未进入房间"
-                                    android:textColor="@color/text_primary"
-                                    android:textIsSelectable="true"
-                                    android:textSize="12.5sp" />
-                            </LinearLayout>
-
-                            <TextView
-                                android:id="@+id/btnCopySyncKey"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:background="@drawable/bg_pill_badge"
-                                android:backgroundTint="@color/accent_emerald_soft"
-                                android:clickable="true"
-                                android:focusable="true"
-                                android:paddingHorizontal="10dp"
-                                android:paddingVertical="6dp"
-                                android:text="复制密码"
-                                android:textColor="@color/accent_emerald_text"
-                                android:textSize="11.5sp"
-                                android:textStyle="bold" />
+                                android:text="本机同步剪贴板（关闭后仅传文件）" />
                         </LinearLayout>
 
                         <!-- Saved Rooms Quick Switch -->
@@ -1996,6 +1976,32 @@
                                     android:textColor="@color/text_primary"
                                     android:textSize="13.5sp" />
                             </com.google.android.material.textfield.TextInputLayout>
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp"
+                                android:background="@drawable/bg_soft_container"
+                                android:orientation="vertical"
+                                android:paddingHorizontal="14dp"
+                                android:paddingVertical="4dp">
+
+                                <com.google.android.material.materialswitch.MaterialSwitch
+                                    android:id="@+id/switchRelayBypassSystemProxy"
+                                    style="@style/Widget.ClipSync.Switch"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:checked="false"
+                                    android:text="忽略系统代理" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:text="直连中转站，避免被系统 HTTP 代理绕行导致连不上或延迟变高"
+                                android:textColor="@color/text_muted"
+                                android:textSize="11.5sp" />
                         </LinearLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>

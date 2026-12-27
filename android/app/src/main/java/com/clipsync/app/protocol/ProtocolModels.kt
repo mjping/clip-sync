@@ -83,7 +83,8 @@ data class AuthOkMessage(
     val peers: List<PeerInfo> = emptyList(),
     val latestMeta: LatestItemMeta? = null,
     val publicRoomId: String? = null,
-    val roomName: String? = null
+    val roomName: String? = null,
+    val roomVisible: Boolean? = null
 )
 
 /**
@@ -239,7 +240,8 @@ data class PairSecretsPayload(
     val syncKey: String,
     val relayUrl: String = "",
     val relayToken: String = "",
-    val roomName: String? = null
+    val roomName: String? = null,
+    val roomVisible: Boolean? = null
 )
 
 @Serializable

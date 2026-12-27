@@ -120,7 +120,8 @@ public sealed class RelayConnectionHandler
                     otherPeers,
                     latestMeta,
                     publicRoomId: room.PublicRoomId,
-                    roomName: string.IsNullOrWhiteSpace(room.RoomName) ? null : room.RoomName),
+                    roomName: string.IsNullOrWhiteSpace(room.RoomName) ? null : room.RoomName,
+                    roomVisible: room.VisibleInLobby),
                 ct).ConfigureAwait(false);
 
             _logger.LogInformation("Peer connected: device={Device} platform={Platform} group={Group} peers={Count}",

@@ -47,6 +47,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -81,7 +82,8 @@ class ManagedWsClient(
     private val onFileAckReceived: (FileAckMessage) -> Unit = {},
     private val onFileCancelReceived: (FileCancelMessage) -> Unit = {},
     private val getRoomMeta: (() -> Pair<String, Boolean>)? = null,
-    private val onRoomMetaSynced: (String, Boolean) -> Unit = { _, _ -> }
+    private val onRoomMetaSynced: (String, Boolean) -> Unit = { _, _ -> },
+    private val bypassSystemProxy: Boolean = false
 ) {
     private val backoffSec = intArrayOf(1, 2, 4, 8, 15, 30)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -107,6 +109,7 @@ class ManagedWsClient(
         .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(if (isLanDirect) 10L else 25L, TimeUnit.SECONDS)
+        .apply { if (!isLanDirect && bypassSystemProxy) proxy(Proxy.NO_PROXY) }
         .build()
 
     @Volatile

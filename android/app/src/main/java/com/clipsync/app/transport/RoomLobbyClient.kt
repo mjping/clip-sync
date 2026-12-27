@@ -19,6 +19,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 /**
@@ -43,16 +44,24 @@ object RoomLobbyClient {
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
+    private val okHttpDirect = okHttp.newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .build()
+
+    private fun relayClient(bypassSystemProxy: Boolean): OkHttpClient =
+        if (bypassSystemProxy) okHttpDirect else okHttp
+
     suspend fun fetchRelayRooms(
         relayUrl: String,
-        relayToken: String?
+        relayToken: String?,
+        bypassSystemProxy: Boolean = false
     ): LobbyFetchResult = withContext(Dispatchers.IO) {
         val result = CompletableDeferred<LobbyFetchResult>()
         val req = runCatching { Request.Builder().url(relayUrl).build() }.getOrElse {
             return@withContext LobbyFetchResult(emptyList(), false, "中转站地址无效")
         }
 
-        val ws = okHttp.newWebSocket(req, object : WebSocketListener() {
+        val ws = relayClient(bypassSystemProxy).newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 when (ProtocolJson.peekType(text)) {
                     "challenge" -> {
@@ -112,7 +121,8 @@ object RoomLobbyClient {
         expectedPublicRoomId: String,
         candidatePassword: String,
         deviceId: String,
-        deviceName: String
+        deviceName: String,
+        bypassSystemProxy: Boolean = false
     ): PasswordVerifyResult = withContext(Dispatchers.IO) {
         val key = candidatePassword.trim()
         if (key.length < 8) return@withContext PasswordVerifyResult(false, "房间密码至少需要 8 位")
@@ -125,7 +135,7 @@ object RoomLobbyClient {
             return@withContext PasswordVerifyResult(false, "中转站地址无效")
         }
 
-        val ws = okHttp.newWebSocket(req, object : WebSocketListener() {
+        val ws = relayClient(bypassSystemProxy).newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 when (ProtocolJson.peekType(text)) {
                     "challenge" -> {

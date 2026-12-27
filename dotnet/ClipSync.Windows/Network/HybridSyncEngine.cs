@@ -201,15 +201,6 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<string, bool>? RoomMetaSynced;
     public event Action<string>? RelayPublicRoomIdAssigned;
 
-    /// <summary>
-    /// 在线更新当前房间名与大厅可见性的校验结果。
-    /// </summary>
-    public sealed record RoomMetaUpdateResult(
-        bool Ok,
-        string RoomName,
-        bool VisibleInLobby,
-        string? ErrorMessage);
-
     public HybridSyncEngine(
         AppSettings settings,
         HistoryDatabase historyDb,
@@ -245,7 +236,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _settings.DeviceName,
             _keys,
             GetLatestEnvelope,
-            () => new PairSecretsPayload(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken, _roomName),
+            () => new PairSecretsPayload(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken, _roomName, _roomVisibleInLobby),
             _pairApprovalHandler);
         _lanServer.PeersChanged += () =>
         {
@@ -300,7 +291,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 isLanDirect: false,
                 _settings.EffectiveRelayToken,
                 GetLatestMetaTuple,
-                () => (_roomName, _roomVisibleInLobby));
+                () => (_roomName, _roomVisibleInLobby),
+                bypassSystemProxy: _settings.RelayBypassSystemProxy);
             _relayClient.StateChanged += (_, _) => EmitStatus();
             _relayClient.PeersChanged += peers =>
             {
@@ -315,11 +307,18 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             {
                 if (!string.IsNullOrWhiteSpace(authOk.PublicRoomId))
                     RelayPublicRoomIdAssigned?.Invoke(authOk.PublicRoomId);
-                if (!string.IsNullOrWhiteSpace(authOk.RoomName) &&
-                    !string.Equals(authOk.RoomName.Trim(), _roomName, StringComparison.Ordinal))
+                var targetName = !string.IsNullOrWhiteSpace(authOk.RoomName)
+                    ? RoomNameGenerator.Normalize(authOk.RoomName, _roomName)
+                    : _roomName;
+                var targetVisible = authOk.RoomVisible ?? _roomVisibleInLobby;
+                if (!string.Equals(targetName, _roomName, StringComparison.Ordinal) ||
+                    targetVisible != _roomVisibleInLobby)
                 {
-                    _roomName = RoomNameGenerator.Normalize(authOk.RoomName, _roomName);
+                    _roomName = targetName;
+                    _roomVisibleInLobby = targetVisible;
                     RoomMetaSynced?.Invoke(_roomName, _roomVisibleInLobby);
+                    if (_udpDiscovery is not null && _roomVisibleInLobby)
+                        _ = _udpDiscovery.BroadcastAnnounceNowAsync();
                     EmitLobbyRooms();
                 }
                 _ = HandleAuthenticatedAsync(_relayClient, authOk, isLanDirect: false, transportLabel: "中转");
@@ -360,42 +359,6 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         EmitStatus();
     }
 
-    public async Task<RoomMetaUpdateResult> UpdateRoomMetaAsync(string roomName, bool visibleInLobby, CancellationToken ct = default)
-    {
-        var normalized = RoomNameGenerator.Normalize(roomName, string.Empty);
-        if (string.IsNullOrWhiteSpace(normalized))
-            return new RoomMetaUpdateResult(false, _roomName, _roomVisibleInLobby, "房间名不能为空");
-
-        if (IsRoomNameTakenInKnownOtherRooms(normalized))
-            return new RoomMetaUpdateResult(false, _roomName, _roomVisibleInLobby, $"房间名「{normalized}」已被其他房间占用，请换一个名称");
-
-        if (_relayClient is { IsReady: true })
-        {
-            var resp = await _relayClient.SendRoomMetaAsync(normalized, visibleInLobby, ct).ConfigureAwait(false);
-            if (resp is not null)
-            {
-                if (!resp.Ok)
-                {
-                    return new RoomMetaUpdateResult(
-                        false,
-                        string.IsNullOrWhiteSpace(resp.RoomName) ? _roomName : resp.RoomName,
-                        resp.RoomVisible,
-                        resp.Message ?? $"房间名「{normalized}」已被其他房间占用，请换一个名称");
-                }
-                normalized = string.IsNullOrWhiteSpace(resp.RoomName) ? normalized : resp.RoomName;
-                visibleInLobby = resp.RoomVisible;
-            }
-        }
-
-        _roomName = normalized;
-        _roomVisibleInLobby = visibleInLobby;
-        if (_udpDiscovery is not null && visibleInLobby)
-            _ = _udpDiscovery.BroadcastAnnounceNowAsync(ct);
-        EmitLobbyRooms();
-        _ = RefreshLobbyRoomsAsync();
-        return new RoomMetaUpdateResult(true, _roomName, _roomVisibleInLobby, null);
-    }
-
     public async Task<(bool Available, string? ErrorMessage)> CheckNewRoomNameAvailableAsync(
         string rawName,
         IReadOnlyList<SavedRoom>? savedRooms,
@@ -424,7 +387,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         else if (!string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl) &&
                  Uri.TryCreate(_settings.EffectiveRelayUrl, UriKind.Absolute, out var relayUri))
         {
-            var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct).ConfigureAwait(false);
+            var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct, _settings.RelayBypassSystemProxy).ConfigureAwait(false);
             if (fetched.Rooms.Any(r => string.Equals(r.RoomName?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)))
                 return (false, $"房间名「{normalized}」已被其他房间占用，请换一个名称");
         }
@@ -578,7 +541,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             }
         }
 
-        var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct).ConfigureAwait(false);
+        var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct, _settings.RelayBypassSystemProxy).ConfigureAwait(false);
         lock (_lobbyGate)
         {
             _relayLobbyRooms = fetched.Rooms;
@@ -601,7 +564,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 candidatePassword,
                 _settings.DeviceId,
                 _settings.DeviceName,
-                ct).ConfigureAwait(false);
+                ct,
+                _settings.RelayBypassSystemProxy).ConfigureAwait(false);
         }
 
         if (room.HasLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0)

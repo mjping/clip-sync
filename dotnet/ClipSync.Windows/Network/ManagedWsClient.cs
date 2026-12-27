@@ -28,6 +28,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
     private readonly string _deviceName;
     private readonly string? _relayToken;
     private readonly bool _isLanDirect;
+    private readonly bool _bypassSystemProxy;
     private readonly Func<(string? EventId, long Ts)> _getLatestLocalInfo;
     private readonly Func<(string RoomName, bool VisibleInLobby)>? _getRoomMeta;
 
@@ -75,7 +76,8 @@ public sealed class ManagedWsClient : IAsyncDisposable
         bool isLanDirect,
         string? relayToken,
         Func<(string? EventId, long Ts)> getLatestLocalInfo,
-        Func<(string RoomName, bool VisibleInLobby)>? getRoomMeta = null)
+        Func<(string RoomName, bool VisibleInLobby)>? getRoomMeta = null,
+        bool bypassSystemProxy = false)
     {
         _endpoint = endpoint;
         _keys = keys;
@@ -83,6 +85,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
         _deviceName = deviceName;
         _isLanDirect = isLanDirect;
         _relayToken = relayToken;
+        _bypassSystemProxy = bypassSystemProxy;
         _getLatestLocalInfo = getLatestLocalInfo;
         _getRoomMeta = getRoomMeta;
     }
@@ -262,6 +265,8 @@ public sealed class ManagedWsClient : IAsyncDisposable
             SetState(WsClientState.Connecting, attempt == 0 ? string.Empty : _lastError);
 
             using var ws = new ClientWebSocket();
+            if (!_isLanDirect && _bypassSystemProxy)
+                ws.Options.Proxy = null;
             ws.Options.KeepAliveInterval = _isLanDirect ? TimeSpan.FromSeconds(6) : TimeSpan.FromSeconds(25);
             if (_isLanDirect)
                 ws.Options.KeepAliveTimeout = TimeSpan.FromSeconds(4);

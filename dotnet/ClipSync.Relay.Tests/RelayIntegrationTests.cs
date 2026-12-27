@@ -401,7 +401,7 @@ public class RelayIntegrationTests
     }
 
     [Fact]
-    public async Task RoomLobby_ListsOnlyPublicRooms_AndSupportsLiveMetaUpdates()
+    public async Task RoomLobby_ListsOnlyPublicRooms_AndEnforcesImmutableRoomMeta()
     {
         await using var factory = new WebApplicationFactory<Program>();
         var pubKeys = SyncCrypto.DeriveKeys("public-room-secret-key");
@@ -416,25 +416,36 @@ public class RelayIntegrationTests
 
         Assert.False(string.IsNullOrWhiteSpace(pubPeer.AuthOk.PublicRoomId));
         Assert.NotEqual(pubKeys.GroupId, pubPeer.AuthOk.PublicRoomId);
+        Assert.True(pubPeer.AuthOk.RoomVisible);
+        Assert.False(privPeer.AuthOk.RoomVisible);
 
-        // Standalone lobby list over /ws should only show the public room and never leak GroupId
+        // A second peer joining the hidden room with roomVisible=true must NOT expose it,
+        // and must receive the room's authoritative name & hidden visibility in auth_ok.
+        await using var privGuest = await ConnectAndAuthAsync(
+            factory, privKeys, "and-priv-guest", "Phone", ProtocolConstants.PlatformAndroid,
+            roomName: "随便起的名字", roomVisible: true);
+        Assert.Equal("隐身房", privGuest.AuthOk.RoomName);
+        Assert.False(privGuest.AuthOk.RoomVisible);
+
+        // Standalone lobby list over /ws should still only show the public room and never leak GroupId
         var rooms = await FetchRoomsUnauthenticatedAsync(factory);
         Assert.Single(rooms);
         Assert.Equal("薄荷工坊", rooms[0].RoomName);
         Assert.Equal(pubPeer.AuthOk.PublicRoomId, rooms[0].PublicRoomId);
         Assert.Equal(1, rooms[0].PeerCount);
 
-        // Live rename + hide via room_meta
-        await pubPeer.Conn.SendControlAsync(RoomMetaMessage.Create("翡翠书房", roomVisible: true), CancellationToken.None);
-        await pubPeer.Conn.SendControlAsync(ListRoomsMessage.Create(), CancellationToken.None);
-        var updatedList = await ExpectControlAsync<RoomsListMessage>(pubPeer.Conn, "rooms_list");
-        Assert.Single(updatedList.Rooms);
-        Assert.Equal("翡翠书房", updatedList.Rooms[0].RoomName);
-
+        // Live rename / visibility change from legacy clients must be rejected with ROOM_META_IMMUTABLE
         await pubPeer.Conn.SendControlAsync(RoomMetaMessage.Create("翡翠书房", roomVisible: false), CancellationToken.None);
+        var metaRes = await ExpectControlAsync<RoomMetaResultMessage>(pubPeer.Conn, "room_meta_res");
+        Assert.False(metaRes.Ok);
+        Assert.Equal("ROOM_META_IMMUTABLE", metaRes.Code);
+        Assert.Equal("薄荷工坊", metaRes.RoomName);
+        Assert.True(metaRes.RoomVisible);
+
         await pubPeer.Conn.SendControlAsync(ListRoomsMessage.Create(), CancellationToken.None);
-        var hiddenList = await ExpectControlAsync<RoomsListMessage>(pubPeer.Conn, "rooms_list");
-        Assert.Empty(hiddenList.Rooms);
+        var stillPublicList = await ExpectControlAsync<RoomsListMessage>(pubPeer.Conn, "rooms_list");
+        Assert.Single(stillPublicList.Rooms);
+        Assert.Equal("薄荷工坊", stillPublicList.Rooms[0].RoomName);
     }
 
     [Fact]
@@ -553,21 +564,19 @@ public class RelayIntegrationTests
         var checkFree = await ExpectControlAsync<CheckRoomNameResultMessage>(roomB.Conn, "check_room_name_res");
         Assert.True(checkFree.Available);
 
-        // Explicit rename to Room A's name must be rejected with ROOM_NAME_TAKEN
-        await roomB.Conn.SendControlAsync(RoomMetaMessage.Create("薄荷工坊", roomVisible: true), CancellationToken.None);
-        var renameErr = await ExpectControlAsync<RoomMetaResultMessage>(roomB.Conn, "room_meta_res");
-        Assert.False(renameErr.Ok);
-        Assert.Equal("ROOM_NAME_TAKEN", renameErr.Code);
-        Assert.Equal("薄荷工坊-2", renameErr.RoomName);
-
-        // Once Room A leaves completely, "薄荷工坊" becomes available again and Room B can rename to it
+        // Once Room A leaves completely, "薄荷工坊" becomes available again for newly created rooms
         await roomA.Conn.DisposeAsync();
         await Task.Delay(50);
 
-        await roomB.Conn.SendControlAsync(RoomMetaMessage.Create("薄荷工坊", roomVisible: true), CancellationToken.None);
-        var renameOk = await ExpectControlAsync<RoomMetaResultMessage>(roomB.Conn, "room_meta_res");
-        Assert.True(renameOk.Ok);
-        Assert.Equal("薄荷工坊", renameOk.RoomName);
+        await roomB.Conn.SendControlAsync(CheckRoomNameMessage.Create("薄荷工坊"), CancellationToken.None);
+        var checkReleased = await ExpectControlAsync<CheckRoomNameResultMessage>(roomB.Conn, "check_room_name_res");
+        Assert.True(checkReleased.Available);
+
+        var roomCKeys = SyncCrypto.DeriveKeys("room-c-unique-name-key");
+        await using var roomC = await ConnectAndAuthAsync(
+            factory, roomCKeys, "win-c", "PC-C", ProtocolConstants.PlatformWindows,
+            roomName: "薄荷工坊", roomVisible: true);
+        Assert.Equal("薄荷工坊", roomC.AuthOk.RoomName);
     }
 
     [Fact]

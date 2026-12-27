@@ -78,7 +78,8 @@ public sealed record AuthOkMessage(
     List<PeerInfo> Peers,
     LatestItemMeta? LatestMeta,
     string? PublicRoomId = null,
-    string? RoomName = null)
+    string? RoomName = null,
+    bool? RoomVisible = null)
 {
     public static AuthOkMessage Create(
         string sessionId,
@@ -87,8 +88,9 @@ public sealed record AuthOkMessage(
         string? serverDeviceId = null,
         string? serverSig = null,
         string? publicRoomId = null,
-        string? roomName = null) =>
-        new("auth_ok", ProtocolConstants.ProtocolVersion, sessionId, serverDeviceId, serverSig, peers, latestMeta, publicRoomId, roomName);
+        string? roomName = null,
+        bool? roomVisible = null) =>
+        new("auth_ok", ProtocolConstants.ProtocolVersion, sessionId, serverDeviceId, serverSig, peers, latestMeta, publicRoomId, roomName, roomVisible);
 }
 
 /// <summary>
@@ -274,7 +276,8 @@ public sealed record PairSecretsPayload(
     string SyncKey,
     string RelayUrl,
     string RelayToken,
-    string? RoomName = null);
+    string? RoomName = null,
+    bool? RoomVisible = null);
 
 public sealed record FileStreamMeta(
     string TransferId,

@@ -385,76 +385,11 @@ class HybridSyncEngine(
 
         val fetched = RoomLobbyClient.fetchRelayRooms(
             relayUrl = effectiveUrl,
-            relayToken = config.effectiveRelayToken.ifBlank { null }
+            relayToken = config.effectiveRelayToken.ifBlank { null },
+            bypassSystemProxy = config.relayBypassSystemProxy
         )
         synchronized(lobbyGate) { relayLobbyRooms = fetched.rooms }
         _relayLobbyNotice.value = fetched.errorMessage
-    }
-
-    /**
-     * 在线更新当前房间名与大厅可见性的校验结果。
-     */
-    data class RoomMetaUpdateResult(
-        val ok: Boolean,
-        val roomName: String,
-        val visibleInLobby: Boolean,
-        val errorMessage: String? = null
-    )
-
-    suspend fun updateRoomMetaSuspend(roomName: String, visibleInLobby: Boolean): RoomMetaUpdateResult {
-        val cur = configStore.current
-        val normalized = RoomNameGenerator.normalize(roomName, "")
-        if (normalized.isBlank()) {
-            return RoomMetaUpdateResult(false, cur.roomName, cur.roomVisibleInLobby, "房间名不能为空")
-        }
-
-        val currentGid = keys?.groupId ?: ""
-        if (cur.savedRooms.any {
-                !it.groupId.equals(currentGid, ignoreCase = true) &&
-                    it.roomName.trim().equals(normalized, ignoreCase = true)
-            }
-        ) {
-            return RoomMetaUpdateResult(
-                false,
-                cur.roomName,
-                cur.roomVisibleInLobby,
-                "「我的房间」中已存在同名房间「$normalized」，请换一个名称"
-            )
-        }
-
-        if (isRoomNameTakenInKnownOtherRooms(normalized)) {
-            return RoomMetaUpdateResult(
-                false,
-                cur.roomName,
-                cur.roomVisibleInLobby,
-                "房间名「$normalized」已被其他房间占用，请换一个名称"
-            )
-        }
-
-        var finalName = normalized
-        var finalVisible = visibleInLobby
-        val activeRelay = relayClient
-        if (activeRelay != null && activeRelay.isReady) {
-            val resp = activeRelay.sendRoomMetaAndAwait(normalized, visibleInLobby)
-            if (resp != null) {
-                if (!resp.ok) {
-                    return RoomMetaUpdateResult(
-                        false,
-                        resp.roomName.ifBlank { cur.roomName },
-                        resp.roomVisible,
-                        resp.message ?: "房间名「$normalized」已被其他房间占用，请换一个名称"
-                    )
-                }
-                if (resp.roomName.isNotBlank()) finalName = resp.roomName
-                finalVisible = resp.roomVisible
-            }
-        }
-
-        val updated = cur.withRoomMeta(finalName, finalVisible)
-        configStore.save(updated)
-        emitLobbyRooms()
-        refreshLobbyRooms()
-        return RoomMetaUpdateResult(true, updated.roomName, updated.roomVisibleInLobby, null)
     }
 
     suspend fun checkNewRoomNameAvailable(rawName: String): Pair<Boolean, String?> {
@@ -481,7 +416,11 @@ class HybridSyncEngine(
                 return Pair(false, res.message ?: "房间名「$normalized」已被其他房间占用，请换一个名称")
             }
         } else if (cur.effectiveRelayUrl.isNotBlank()) {
-            val fetched = RoomLobbyClient.fetchRelayRooms(cur.effectiveRelayUrl, cur.effectiveRelayToken.ifBlank { null })
+            val fetched = RoomLobbyClient.fetchRelayRooms(
+                cur.effectiveRelayUrl,
+                cur.effectiveRelayToken.ifBlank { null },
+                bypassSystemProxy = cur.relayBypassSystemProxy
+            )
             if (fetched.rooms.any { it.roomName.trim().equals(normalized, ignoreCase = true) }) {
                 return Pair(false, "房间名「$normalized」已被其他房间占用，请换一个名称")
             }
@@ -559,7 +498,8 @@ class HybridSyncEngine(
                 expectedPublicRoomId = room.publicRoomId,
                 candidatePassword = candidatePassword,
                 deviceId = cfg.deviceId,
-                deviceName = cfg.deviceName
+                deviceName = cfg.deviceName,
+                bypassSystemProxy = cfg.relayBypassSystemProxy
             )
         }
 
@@ -646,7 +586,11 @@ class HybridSyncEngine(
             val incomingRelayUrl = secrets.relayUrl.trim()
             val targetRoomName = secrets.roomName?.takeIf { it.isNotBlank() } ?: device.roomName
             val updated = config.withUpsertedCurrentRoom()
-                .withPairingKey(secrets.syncKey.trim(), newRoomName = targetRoomName)
+                .withPairingKey(
+                    input = secrets.syncKey.trim(),
+                    newRoomName = targetRoomName,
+                    visibleInLobby = secrets.roomVisible
+                )
                 .copy(
                     relayEnabled = incomingRelayUrl.isNotBlank(),
                     relayUrl = incomingRelayUrl.ifBlank { config.relayUrl },
@@ -1112,6 +1056,7 @@ class HybridSyncEngine(
             deviceName = config.deviceName,
             isLanDirect = isLanDirect,
             relayToken = if (isLanDirect) null else config.effectiveRelayToken.ifBlank { null },
+            bypassSystemProxy = !isLanDirect && config.relayBypassSystemProxy,
             getLatestLocalMeta = {
                 synchronized(latestGate) { Pair(latestEnvelope?.eventId, latestEnvelope?.ts ?: 0L) }
             },
@@ -1131,8 +1076,11 @@ class HybridSyncEngine(
                         val next = cur.withCurrentRoomPublicId(authOk.publicRoomId)
                         if (next !== cur) configStore.save(next)
                     }
-                    if (!authOk.roomName.isNullOrBlank()) {
-                        syncAuthoritativeRoomMeta(authOk.roomName, null)
+                    if (!authOk.roomName.isNullOrBlank() || authOk.roomVisible != null) {
+                        syncAuthoritativeRoomMeta(
+                            authOk.roomName?.takeIf { it.isNotBlank() } ?: configStore.current.roomName,
+                            authOk.roomVisible
+                        )
                     }
                     refreshLobbyRooms()
                 }

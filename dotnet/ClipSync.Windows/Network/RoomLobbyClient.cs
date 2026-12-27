@@ -22,11 +22,14 @@ public static class RoomLobbyClient
     public static async Task<LobbyFetchResult> FetchRelayRoomsAsync(
         Uri relayUri,
         string? relayToken,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool bypassSystemProxy = false)
     {
         try
         {
             using var ws = new ClientWebSocket();
+            if (bypassSystemProxy)
+                ws.Options.Proxy = null;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
 
@@ -83,7 +86,8 @@ public static class RoomLobbyClient
         string candidatePassword,
         string deviceId,
         string deviceName,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool bypassSystemProxy = false)
     {
         var key = candidatePassword.Trim();
         if (key.Length < 8)
@@ -96,6 +100,8 @@ public static class RoomLobbyClient
         try
         {
             using var ws = new ClientWebSocket();
+            if (bypassSystemProxy)
+                ws.Options.Proxy = null;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
 

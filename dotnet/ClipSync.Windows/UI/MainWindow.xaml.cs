@@ -80,7 +80,6 @@ public partial class MainWindow : Window
 
     public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
     public Func<LobbyRoomDisplayItem, SavedRoom?>? FindMatchingSavedRoomHandler { get; set; }
-    public Func<string, bool, CancellationToken, Task<HybridSyncEngine.RoomMetaUpdateResult>>? UpdateRoomMetaHandler { get; set; }
     public Func<string, CancellationToken, Task<(bool Available, string? ErrorMessage)>>? CheckNewRoomNameAvailableHandler { get; set; }
     public Func<string>? PickRandomRoomNameHandler { get; set; }
 
@@ -637,7 +636,6 @@ public partial class MainWindow : Window
     public void LoadPairingSettings(AppSettings settings)
     {
         var keyChanged = _settings.SyncKey != settings.SyncKey;
-        var nameChanged = _settings.RoomName != settings.RoomName;
         _settings = settings;
         var prevLoading = _loadingSettingsForm;
         _loadingSettingsForm = true;
@@ -645,10 +643,21 @@ public partial class MainWindow : Window
         {
             if (keyChanged || string.IsNullOrWhiteSpace(SyncKeyBox.Text))
                 SyncKeyBox.Text = settings.SyncKey;
-            if (nameChanged || string.IsNullOrWhiteSpace(RoomNameBox.Text))
-                RoomNameBox.Text = settings.RoomName;
-            RoomNameErrorText.Visibility = Visibility.Collapsed;
-            RoomVisibleCheck.IsChecked = settings.RoomVisibleInLobby;
+            RoomNameText.Text = string.IsNullOrWhiteSpace(settings.RoomName) ? "未命名房间" : settings.RoomName;
+            if (settings.RoomVisibleInLobby)
+            {
+                RoomVisibilityBadge.Background = new SolidColorBrush(MediaColor.FromRgb(0xE6, 0xF8, 0xF3));
+                RoomVisibilityText.Foreground = new SolidColorBrush(MediaColor.FromRgb(0x04, 0x78, 0x57));
+                RoomVisibilityText.Text = "大厅公开";
+                RoomMetaHintText.Text = "其他设备可在大厅看到房间名（仍需密码进入）· 房间属性创建后不可修改";
+            }
+            else
+            {
+                RoomVisibilityBadge.Background = new SolidColorBrush(MediaColor.FromRgb(0xE8, 0xED, 0xF5));
+                RoomVisibilityText.Foreground = new SolidColorBrush(MediaColor.FromRgb(0x47, 0x55, 0x69));
+                RoomVisibilityText.Text = "隐藏房间";
+                RoomMetaHintText.Text = "仅可扫码或密码进房 · 房间属性创建后不可修改";
+            }
             RoomClipboardSyncCheck.IsChecked = settings.SyncEnabled;
             ClipboardPausedBanner.Visibility = settings.SyncEnabled ? Visibility.Collapsed : Visibility.Visible;
             CopySyncKeyButton.IsEnabled = !string.IsNullOrWhiteSpace(settings.SyncKey);
@@ -657,7 +666,6 @@ public partial class MainWindow : Window
         {
             _loadingSettingsForm = prevLoading;
         }
-        UpdateRoomNameActions();
         RebuildSavedRoomsPanel();
         RefreshQrCode(LanUdpDiscovery.GetPrimaryLanIp() is { } ip ? $"{ip}:{settings.LanWsPort}" : null);
     }
@@ -678,6 +686,7 @@ public partial class MainWindow : Window
                 RelayUrlBox.Text = settings.RelayUrl;
                 UpdateRelayUrlPreview();
                 RelayTokenBox.Text = settings.RelayToken;
+                RelayBypassSystemProxyCheck.IsChecked = settings.RelayBypassSystemProxy;
                 LanWsPortBox.Text = settings.LanWsPort.ToString();
                 LanUdpPortBox.Text = settings.LanUdpPort.ToString();
                 FileDownloadDirBox.Text = settings.FileDownloadDir;
@@ -1278,7 +1287,7 @@ public partial class MainWindow : Window
         try
         {
             if (string.IsNullOrWhiteSpace(_settings.SyncKey)) return;
-            var nextUri = PairingUri.Encode(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken, lanEndpoint, _settings.RoomName);
+            var nextUri = PairingUri.Encode(_settings.SyncKey, _settings.EffectiveRelayUrl, _settings.EffectiveRelayToken, lanEndpoint, _settings.RoomName, _settings.RoomVisibleInLobby);
             if (string.Equals(nextUri, _currentPairingUri, StringComparison.Ordinal) && QrCodeImage.Source is not null)
                 return;
             _currentPairingUri = nextUri;
@@ -1456,81 +1465,6 @@ public partial class MainWindow : Window
     {
         if (!IsInitialized || _loadingSettingsForm || RoomClipboardSyncCheck is null) return;
         SyncEnabledChanged?.Invoke(RoomClipboardSyncCheck.IsChecked == true);
-    }
-
-    private void OnRoomNameChanged(object sender, TextChangedEventArgs e)
-    {
-        if (RoomNameErrorText is not null)
-            RoomNameErrorText.Visibility = Visibility.Collapsed;
-        UpdateRoomNameActions();
-    }
-
-    private void UpdateRoomNameActions()
-    {
-        if (RoomNameBox is null || SaveRoomNameButton is null) return;
-        var current = RoomNameBox.Text.Trim();
-        var changed = !string.IsNullOrEmpty(current) && !string.Equals(current, _settings.RoomName, StringComparison.Ordinal);
-        SaveRoomNameButton.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    private async void OnRandomRoomNameClick(object sender, RoutedEventArgs e)
-    {
-        var generated = PickRandomRoomNameHandler?.Invoke() ?? RoomNameGenerator.Generate();
-        RoomNameBox.Text = generated;
-        await SubmitRoomMetaChangeAsync(generated, RoomVisibleCheck.IsChecked == true).ConfigureAwait(true);
-    }
-
-    private async void OnSaveRoomNameClick(object sender, RoutedEventArgs e)
-    {
-        var name = RoomNameBox.Text.Trim();
-        if (string.IsNullOrEmpty(name))
-        {
-            ShowRoomNameError("房间名不能为空");
-            RoomNameBox.Focus();
-            return;
-        }
-        await SubmitRoomMetaChangeAsync(name, RoomVisibleCheck.IsChecked == true).ConfigureAwait(true);
-    }
-
-    private async void OnRoomVisibleChanged(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || _loadingSettingsForm || RoomVisibleCheck is null) return;
-        await SubmitRoomMetaChangeAsync(_settings.RoomName, RoomVisibleCheck.IsChecked == true).ConfigureAwait(true);
-    }
-
-    private async Task SubmitRoomMetaChangeAsync(string name, bool visibleInLobby)
-    {
-        if (UpdateRoomMetaHandler is null) return;
-        SaveRoomNameButton.IsEnabled = false;
-        RandomRoomNameButton.IsEnabled = false;
-        RoomVisibleCheck.IsEnabled = false;
-        try
-        {
-            var res = await UpdateRoomMetaHandler(name, visibleInLobby, CancellationToken.None).ConfigureAwait(true);
-            if (!res.Ok)
-            {
-                ShowRoomNameError(res.ErrorMessage ?? "房间名已被其他房间占用，请换一个名称");
-                var prev = _loadingSettingsForm;
-                _loadingSettingsForm = true;
-                RoomVisibleCheck.IsChecked = res.VisibleInLobby;
-                _loadingSettingsForm = prev;
-                ShowNotice(res.ErrorMessage ?? "房间名重复");
-                return;
-            }
-            RoomNameErrorText.Visibility = Visibility.Collapsed;
-        }
-        finally
-        {
-            SaveRoomNameButton.IsEnabled = true;
-            RandomRoomNameButton.IsEnabled = true;
-            RoomVisibleCheck.IsEnabled = true;
-        }
-    }
-
-    private void ShowRoomNameError(string msg)
-    {
-        RoomNameErrorText.Text = msg;
-        RoomNameErrorText.Visibility = Visibility.Visible;
     }
 
     private void OnCreateNewRoomClick(object sender, RoutedEventArgs e)
@@ -1915,6 +1849,7 @@ public partial class MainWindow : Window
         updated.RelayEnabled = relayEnabled;
         updated.RelayUrl = relayUrl;
         updated.RelayToken = RelayTokenBox.Text.Trim();
+        updated.RelayBypassSystemProxy = RelayBypassSystemProxyCheck.IsChecked == true;
         updated.LanWsPort = wsPort;
         updated.LanUdpPort = udpPort;
         updated.FileDownloadDir = downloadDir;

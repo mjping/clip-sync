@@ -82,7 +82,6 @@ public partial class App : System.Windows.Application
         _mainWindow.SwitchSavedRoomRequested += OnSwitchSavedRoomRequested;
         _mainWindow.DeleteSavedRoomRequested += OnDeleteSavedRoomRequested;
         _mainWindow.JoinLobbyRoomRequested += OnJoinLobbyRoomRequested;
-        _mainWindow.UpdateRoomMetaHandler = HandleUpdateRoomMetaAsync;
         _mainWindow.CheckNewRoomNameAvailableHandler = (name, ct) =>
             _syncEngine is not null
                 ? _syncEngine.CheckNewRoomNameAvailableAsync(name, _settings.SavedRooms, ct)
@@ -308,7 +307,8 @@ public partial class App : System.Windows.Application
             var incomingRelayUrl = secrets.RelayUrl?.Trim() ?? string.Empty;
             var updated = _settings.WithSyncKey(
                 secrets.SyncKey,
-                roomName: string.IsNullOrWhiteSpace(secrets.RoomName) ? device.RoomName : secrets.RoomName);
+                roomName: string.IsNullOrWhiteSpace(secrets.RoomName) ? device.RoomName : secrets.RoomName,
+                visibleInLobby: secrets.RoomVisible);
             updated.RelayEnabled = !string.IsNullOrWhiteSpace(incomingRelayUrl);
             updated.RelayUrl = string.IsNullOrWhiteSpace(incomingRelayUrl) ? _settings.RelayUrl : incomingRelayUrl;
             updated.RelayToken = string.IsNullOrWhiteSpace(secrets.RelayToken) ? _settings.RelayToken : secrets.RelayToken;
@@ -446,7 +446,7 @@ public partial class App : System.Windows.Application
             updated.TakeOverSystemWinV != _settings.TakeOverSystemWinV ||
             !string.Equals(updated.AlternatePopupShortcut, _settings.AlternatePopupShortcut, StringComparison.OrdinalIgnoreCase);
 
-        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, takeOverWinV={updated.TakeOverSystemWinV}, altShortcut={updated.AlternatePopupShortcut}");
+        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, relayBypassProxy={updated.RelayBypassSystemProxy}, takeOverWinV={updated.TakeOverSystemWinV}, altShortcut={updated.AlternatePopupShortcut}");
         _settings = updated;
         AutoStartHelper.SetEnabled(_settings.AutoStart);
         AppSettingsStore.Save(_settings);
@@ -465,50 +465,6 @@ public partial class App : System.Windows.Application
         }
 
         await RestartSyncEngineAsync().ConfigureAwait(true);
-    }
-
-    private async Task<HybridSyncEngine.RoomMetaUpdateResult> HandleUpdateRoomMetaAsync(
-        string roomName,
-        bool visibleInLobby,
-        CancellationToken ct)
-    {
-        var normalized = RoomNameGenerator.Normalize(roomName, string.Empty);
-        if (string.IsNullOrWhiteSpace(normalized))
-            return new HybridSyncEngine.RoomMetaUpdateResult(false, _settings.RoomName, _settings.RoomVisibleInLobby, "房间名不能为空");
-
-        // Prevent duplicate names inside local SavedRooms (excluding current room)
-        var currentGid = string.Empty;
-        try { currentGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(_settings.SyncKey).GroupId; } catch { }
-        if (_settings.SavedRooms.Any(r =>
-                !string.Equals(r.GroupId, currentGid, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(r.RoomName?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)))
-        {
-            return new HybridSyncEngine.RoomMetaUpdateResult(
-                false,
-                _settings.RoomName,
-                _settings.RoomVisibleInLobby,
-                $"「我的房间」中已存在同名房间「{normalized}」，请换一个名称");
-        }
-
-        if (_syncEngine is not null)
-        {
-            var res = await _syncEngine.UpdateRoomMetaAsync(normalized, visibleInLobby, ct).ConfigureAwait(true);
-            if (!res.Ok)
-                return res;
-            normalized = res.RoomName;
-            visibleInLobby = res.VisibleInLobby;
-        }
-
-        var nameChanged = !string.Equals(_settings.RoomName, normalized, StringComparison.Ordinal);
-        _settings.RoomName = normalized;
-        _settings.RoomVisibleInLobby = visibleInLobby;
-        _settings.UpsertCurrentRoomIntoSaved();
-        AppSettingsStore.Save(_settings);
-        _mainWindow?.LoadPairingSettings(_settings);
-        _mainWindow?.ShowNotice(nameChanged
-            ? $"房间名已改为「{_settings.RoomName}」"
-            : (visibleInLobby ? $"房间「{_settings.RoomName}」已在大厅公开显示" : $"房间「{_settings.RoomName}」已设为隐藏"));
-        return new HybridSyncEngine.RoomMetaUpdateResult(true, _settings.RoomName, _settings.RoomVisibleInLobby, null);
     }
 
     private async void OnCreateRoomCompleted(string roomName, string password, bool visibleInLobby)
@@ -536,7 +492,7 @@ public partial class App : System.Windows.Application
         var initialName = existingSaved is not null && !string.IsNullOrWhiteSpace(existingSaved.RoomName)
             ? existingSaved.RoomName
             : (_syncEngine?.PickUniqueRandomRoomName(_settings.SavedRooms) ?? RoomNameGenerator.Generate());
-        var visible = existingSaved?.VisibleInLobby ?? true;
+        var visible = existingSaved?.VisibleInLobby ?? false;
 
         _settings = _settings.WithSyncKey(key, initialName, visible);
         _settings.SyncEnabled = !filesOnly;

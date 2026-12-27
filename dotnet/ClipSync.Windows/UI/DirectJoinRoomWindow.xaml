@@ -42,7 +42,7 @@
                                FontSize="15.5"
                                FontWeight="SemiBold"
                                Foreground="#0F172A"/>
-                    <TextBlock Text="用于加入未在大厅公开的隐藏房间，连上后自动同步房间名"
+                    <TextBlock Text="用于加入未在大厅公开的隐藏房间，连上后自动同步房间名与可见性"
                                FontSize="11.5"
                                Foreground="#64748B"
                                Margin="0,3,0,0"
