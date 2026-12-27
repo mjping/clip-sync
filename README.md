@@ -2,6 +2,23 @@
 
 轻量、高可靠的 **Android ↔ Windows** 剪贴板与文件跨端加密同步工具。
 
+## AI 一键部署
+
+如果你正在使用具备终端操作能力的 AI 助手（如 Claude Code、Codex、Cursor、Antigravity 等），直接复制下方提示词发给 AI，即可自动完成自建中转站部署与客户端引导（仅局域网同步可直接前往 [GitHub Releases](https://github.com/mjping/clip-sync/releases/latest) 下载 Windows 与 Android 客户端，无需服务器）：
+
+```text
+请帮我部署并配置 ClipSync（仓库地址：https://github.com/mjping/clip-sync）：
+
+1. 先向我确认本次需要的范围以及必要信息：
+   - 仅同局域网使用：无需服务器，直接帮我从 GitHub Releases 最新版下载并安装 Windows（ClipSync-Windows-win-x64.zip）和 Android（ClipSync-Android.apk）客户端。
+   - 需要跨网/5G 同步（部署自建中转站）：请向我询问 Linux VPS 的 SSH 连接信息、用于中转的域名（如 clip.example.com），以及偏好部署方式（推荐：从 Releases 下载 ClipSync-Relay-linux-x64.tar.gz 配合 deploy/clipsync-relay.service 运行；或使用 deploy/docker-compose.yml）。
+2. 部署中转站时请自动完成以下步骤：
+   - 将服务监听在 127.0.0.1:8787，自动生成一个高强度随机的 CLIPSYNC_ACCESS_TOKEN（如我只想私用且关闭公开房间大厅，再设置 CLIPSYNC_ENABLE_ROOM_LOBBY=false）。
+   - 参考仓库 deploy/Caddyfile 或 deploy/nginx-ws.conf 配置 HTTPS 反向代理（正确转发 /ws 的 WebSocket 升级头与 /healthz）。
+   - 启动服务并执行健康检查，确认 https://<我的域名>/healthz 返回 {"status":"ok",...}。
+3. 全部完成后，输出可直接复制到客户端的中转地址（wss://<我的域名>/ws）、生成的访问令牌，以及客户端下载链接与后续「扫码进房 / 授权 Shizuku」的简明步骤。
+```
+
 ## 核心特性
 
 - **双通道无缝协同**：同局域网走直连（零外网流量，HMAC 认证 UDP 自动发现 + 上次 IP 快速直连）；跨网或 5G 自动回退自建轻量中转站，局域网 ACK 超时（文本 2s / 图片 8s）瞬时补发中转。
