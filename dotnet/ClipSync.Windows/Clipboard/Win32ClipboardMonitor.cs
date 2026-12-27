@@ -25,11 +25,16 @@ public sealed class Win32ClipboardMonitor : IDisposable
 {
     private const int WmClipboardUpdate = 0x031D;
     private const string OriginEventFormatName = "ClipSync.OriginEventId";
+    private static readonly TimeSpan RapidDuplicateWindow = TimeSpan.FromMilliseconds(1500);
 
     private readonly Dispatcher _dispatcher;
     private readonly LoopGuard _loopGuard;
     private readonly DispatcherTimer _debounceTimer;
     private HwndSource? _hwndSource;
+    private uint _lastSelfWriteSeq;
+    private uint _lastCapturedSeq;
+    private string? _lastCapturedContentSha;
+    private DateTimeOffset _lastCapturedAtUtc = DateTimeOffset.MinValue;
     private bool _disposed;
 
     public event Action<LocalClipboardCaptured>? ClipboardCaptured;
@@ -104,6 +109,7 @@ public sealed class Win32ClipboardMonitor : IDisposable
                     }
 
                     System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
+                    _lastSelfWriteSeq = GetClipboardSequenceNumber();
                     return;
                 }
                 catch (COMException) when (attempt < 5)
@@ -134,9 +140,9 @@ public sealed class Win32ClipboardMonitor : IDisposable
                 {
                     if (kind == ProtocolConstants.KindText && text is not null)
                     {
-                        var encoded = ClipboardPayload.EncodeTextContent(text, html, rtf);
-                        _loopGuard.RecordRemoteApply(fakeId, SyncCrypto.Sha256Hex(encoded.Data));
-                        _loopGuard.RecordRemoteApply(fakeId, SyncCrypto.Sha256Hex(text));
+                        // Only tag OriginEventId + clipboard sequence number (do NOT add SHA to LoopGuard)
+                        // so a manual Ctrl+C of the same text immediately afterwards is never suppressed.
+                        _loopGuard.RecordRemoteApply(fakeId, string.Empty);
 
                         var dataObj = new System.Windows.DataObject();
                         dataObj.SetData(OriginEventFormatName, fakeId);
@@ -146,20 +152,21 @@ public sealed class Win32ClipboardMonitor : IDisposable
                         if (!string.IsNullOrWhiteSpace(rtf))
                             dataObj.SetText(rtf, System.Windows.TextDataFormat.Rtf);
                         System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
+                        _lastSelfWriteSeq = GetClipboardSequenceNumber();
                         return true;
                     }
 
                     if (kind == ProtocolConstants.KindImage && !string.IsNullOrEmpty(imagePath) && File.Exists(imagePath))
                     {
                         var bytes = File.ReadAllBytes(imagePath);
-                        var sha = SyncCrypto.Sha256Hex(bytes);
-                        _loopGuard.RecordRemoteApply(fakeId, sha);
+                        _loopGuard.RecordRemoteApply(fakeId, string.Empty);
                         var bmp = DecodeBitmap(bytes);
                         var dataObj = new System.Windows.DataObject();
                         dataObj.SetData(OriginEventFormatName, fakeId);
                         dataObj.SetImage(bmp);
                         dataObj.SetData("PNG", new MemoryStream(mime == ProtocolConstants.MimeImagePng ? bytes : EncodePng(bmp), writable: false));
                         System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
+                        _lastSelfWriteSeq = GetClipboardSequenceNumber();
                         return true;
                     }
 
@@ -199,6 +206,10 @@ public sealed class Win32ClipboardMonitor : IDisposable
 
     private void TryReadCurrentClipboard()
     {
+        var seq = GetClipboardSequenceNumber();
+        if (seq != 0 && (seq == _lastSelfWriteSeq || seq == _lastCapturedSeq))
+            return;
+
         for (var attempt = 0; attempt < 6; attempt++)
         {
             try
@@ -207,7 +218,10 @@ public sealed class Win32ClipboardMonitor : IDisposable
                 {
                     var originId = System.Windows.Clipboard.GetData(OriginEventFormatName) as string;
                     if (_loopGuard.ShouldSuppress(originId, null))
+                    {
+                        _lastCapturedSeq = seq;
                         return;
+                    }
                 }
 
                 // Prefer text / HTML / RTF when present (avoids Excel cells duplicating as images)
@@ -266,8 +280,24 @@ public sealed class Win32ClipboardMonitor : IDisposable
 
                     var (textMime, payloadBytes, finalHtml, finalRtf) = ClipboardPayload.EncodeTextContent(text, html, rtf);
                     var sha = SyncCrypto.Sha256Hex(payloadBytes);
-                    if (_loopGuard.ShouldSuppress(null, sha))
+                    var contentSha = SyncCrypto.Sha256Hex(text);
+                    if (_loopGuard.ShouldSuppress(null, sha) || _loopGuard.ShouldSuppress(null, contentSha))
+                    {
+                        _lastCapturedSeq = seq;
                         return;
+                    }
+
+                    var nowUtc = DateTimeOffset.UtcNow;
+                    if (string.Equals(_lastCapturedContentSha, contentSha, StringComparison.OrdinalIgnoreCase) &&
+                        nowUtc - _lastCapturedAtUtc < RapidDuplicateWindow)
+                    {
+                        _lastCapturedSeq = seq;
+                        return;
+                    }
+
+                    _lastCapturedSeq = seq;
+                    _lastCapturedContentSha = contentSha;
+                    _lastCapturedAtUtc = nowUtc;
 
                     ClipboardCaptured?.Invoke(new LocalClipboardCaptured(
                         ProtocolConstants.KindText,
@@ -319,7 +349,22 @@ public sealed class Win32ClipboardMonitor : IDisposable
 
                 var imgSha = SyncCrypto.Sha256Hex(imgBytes);
                 if (_loopGuard.ShouldSuppress(null, imgSha))
+                {
+                    _lastCapturedSeq = seq;
                     return;
+                }
+
+                var imgNowUtc = DateTimeOffset.UtcNow;
+                if (string.Equals(_lastCapturedContentSha, imgSha, StringComparison.OrdinalIgnoreCase) &&
+                    imgNowUtc - _lastCapturedAtUtc < RapidDuplicateWindow)
+                {
+                    _lastCapturedSeq = seq;
+                    return;
+                }
+
+                _lastCapturedSeq = seq;
+                _lastCapturedContentSha = imgSha;
+                _lastCapturedAtUtc = imgNowUtc;
 
                 ClipboardCaptured?.Invoke(new LocalClipboardCaptured(
                     ProtocolConstants.KindImage,
@@ -395,4 +440,7 @@ public sealed class Win32ClipboardMonitor : IDisposable
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
 }

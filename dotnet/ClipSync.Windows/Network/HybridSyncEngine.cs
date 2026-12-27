@@ -192,7 +192,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     public event Action<SyncStatusSnapshot>? StatusChanged;
     public event Action<ClipboardPayload, string>? RemoteClipboardArrived;
-    public event Action<SyncHistoryItem>? HistoryAdded;
+    public event Action<SyncHistoryItem, IReadOnlyList<string>>? HistoryAdded;
     public event Action<string, string, string, bool, bool>? HistoryStatusUpdated;
     public event Action<FileTransferItem>? FileTransferAdded;
     public event Action<FileTransferItem>? RemoteFileReceived;
@@ -896,8 +896,11 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var preview = payload.Kind == ProtocolConstants.KindImage
             ? $"[图片 {payload.Data.Length / 1024.0:F0} KB]"
             : HistoryDatabase.TruncatePreview(rich?.Text);
+        var contentSha = payload.Kind == ProtocolConstants.KindImage
+            ? payload.Sha256Hex
+            : SyncCrypto.Sha256Hex(rich?.Text ?? string.Empty);
 
-        _historyDb.Insert(
+        var insertRes = _historyDb.InsertOrPromote(
             eventId: eventId,
             timeMs: nowMs,
             isIncoming: false,
@@ -911,7 +914,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             imageFilePath: cachedImgPath,
             byteSize: payload.Data.Length,
             transportLabel: "发送中",
-            statusLabel: "发送中");
+            statusLabel: "发送中",
+            contentSha: contentSha);
 
         var historyItem = new SyncHistoryItem(
             eventId,
@@ -929,7 +933,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             isPendingBackfill: false,
             hasHtml: !string.IsNullOrWhiteSpace(rich?.Html),
             hasRtf: !string.IsNullOrWhiteSpace(rich?.Rtf));
-        HistoryAdded?.Invoke(historyItem);
+        HistoryAdded?.Invoke(historyItem, insertRes.ReplacedEventIds);
 
         // 1~3. Deliver over LAN with fast Relay failover
         var delivery = await DeliverEnvelopeAsync(envelope, payload.Kind).ConfigureAwait(false);
@@ -1181,8 +1185,11 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             var preview = payload.Kind == ProtocolConstants.KindImage
                 ? $"[图片 {payload.Data.Length / 1024.0:F0} KB]"
                 : HistoryDatabase.TruncatePreview(rich?.Text);
+            var contentSha = payload.Kind == ProtocolConstants.KindImage
+                ? payload.Sha256Hex
+                : SyncCrypto.Sha256Hex(rich?.Text ?? string.Empty);
 
-            _historyDb.Insert(
+            var insertRes = _historyDb.InsertOrPromote(
                 eventId: payload.EventId,
                 timeMs: receivedMs,
                 isIncoming: true,
@@ -1196,7 +1203,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 imageFilePath: cachedImgPath,
                 byteSize: payload.Data.Length,
                 transportLabel: transportLabel,
-                statusLabel: "已同步");
+                statusLabel: "已同步",
+                contentSha: contentSha);
 
             HistoryAdded?.Invoke(new SyncHistoryItem(
                 payload.EventId,
@@ -1213,7 +1221,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 isError: false,
                 isPendingBackfill: false,
                 hasHtml: !string.IsNullOrWhiteSpace(rich?.Html),
-                hasRtf: !string.IsNullOrWhiteSpace(rich?.Rtf)));
+                hasRtf: !string.IsNullOrWhiteSpace(rich?.Rtf)), insertRes.ReplacedEventIds);
 
             RemoteClipboardArrived?.Invoke(payload, transportLabel);
         }
@@ -1254,7 +1262,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 byteSize: envelope.CiphertextAndTag.Length,
                 transportLabel: transportLabel,
                 statusLabel: "失败",
-                isError: true);
+                isError: true,
+                deduplicateUnpinned: false);
 
             HistoryAdded?.Invoke(new SyncHistoryItem(
                 envelope.EventId,
@@ -1268,7 +1277,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 envelope.CiphertextAndTag.Length,
                 transportLabel,
                 "失败",
-                isError: true));
+                isError: true), Array.Empty<string>());
         }
     }
 

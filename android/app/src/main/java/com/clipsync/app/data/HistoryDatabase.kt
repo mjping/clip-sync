@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.protocol.ProtocolJson
 import java.io.File
 
@@ -133,6 +134,7 @@ class HistoryDatabaseHelper(
 
     init {
         val db = writableDatabase
+        ensureContentShaColumn(db)
         ftsMode = ensureFtsTable(db)
         normalizeStalePending(db)
         AppLogger.info("HistoryDb", "SQLite history database ready (fts=$ftsMode).")
@@ -165,7 +167,8 @@ class HistoryDatabaseHelper(
                 has_html            INTEGER NOT NULL DEFAULT 0,
                 has_rtf             INTEGER NOT NULL DEFAULT 0,
                 is_pinned           INTEGER NOT NULL DEFAULT 0,
-                pinned_at_ms        INTEGER NOT NULL DEFAULT 0
+                pinned_at_ms        INTEGER NOT NULL DEFAULT 0,
+                content_sha         TEXT
             )
             """.trimIndent()
         )
@@ -237,12 +240,38 @@ class HistoryDatabaseHelper(
         }
     }
 
+    private fun ensureContentShaColumn(db: SQLiteDatabase) {
+        var hasColumn = false
+        db.rawQuery("PRAGMA table_info(clipboard_history)", null).use { c ->
+            while (c.moveToNext()) {
+                if (c.getString(1).equals("content_sha", ignoreCase = true)) {
+                    hasColumn = true
+                    break
+                }
+            }
+        }
+        if (!hasColumn) {
+            db.execSQL("ALTER TABLE clipboard_history ADD COLUMN content_sha TEXT")
+        }
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_history_content_sha ON clipboard_history(content_sha)")
+    }
+
+    private fun computeContentSha(item: SyncHistoryItem): String? {
+        val explicit = item.contentSha?.trim()?.lowercase()
+        if (!explicit.isNullOrBlank()) return explicit
+        if (item.kind.equals("text", ignoreCase = true)) {
+            val text = item.fullText ?: item.previewText
+            if (text.isNotEmpty()) return SyncCrypto.sha256Hex(text)
+        }
+        return null
+    }
+
     fun insert(item: SyncHistoryItem) {
         synchronized(writeGate) {
             val db = writableDatabase
             db.beginTransactionNonExclusive()
             try {
-                insertInsideTx(db, item)
+                insertInsideTx(db, item, deduplicateUnpinned = true)
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
@@ -250,10 +279,76 @@ class HistoryDatabaseHelper(
         }
     }
 
-    private fun insertInsideTx(db: SQLiteDatabase, item: SyncHistoryItem): Long {
+    fun touchToTop(eventId: String, nowMs: Long): Boolean {
+        if (eventId.isBlank()) return false
+        synchronized(writeGate) {
+            val db = writableDatabase
+            val cv = ContentValues().apply { put("time_ms", nowMs) }
+            val updated = db.update("clipboard_history", cv, "event_id = ? AND is_pinned = 0", arrayOf(eventId))
+            return updated > 0
+        }
+    }
+
+    private fun removeDuplicateUnpinnedInsideTx(
+        db: SQLiteDatabase,
+        kind: String,
+        contentSha: String?,
+        truncatedPreview: String,
+        matchText: String?,
+        incomingEventId: String
+    ) {
+        val ids = LinkedHashSet<Long>()
+        if (!contentSha.isNullOrBlank()) {
+            db.rawQuery(
+                "SELECT id FROM clipboard_history WHERE is_pinned = 0 AND kind = ? AND content_sha = ? AND event_id != ?",
+                arrayOf(kind, contentSha, incomingEventId)
+            ).use { c ->
+                while (c.moveToNext()) ids.add(c.getLong(0))
+            }
+        }
+
+        if (kind.equals("text", ignoreCase = true) && !matchText.isNullOrEmpty()) {
+            db.rawQuery(
+                """
+                SELECT h.id, COALESCE(b.full_text, h.preview_text)
+                FROM clipboard_history h
+                LEFT JOIN clipboard_history_body b ON b.history_id = h.id
+                WHERE h.is_pinned = 0 AND h.content_sha IS NULL AND h.kind = 'text'
+                  AND h.preview_text = ? AND h.event_id != ?
+                """.trimIndent(),
+                arrayOf(truncatedPreview, incomingEventId)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val existing = if (c.isNull(1)) "" else c.getString(1)
+                    if (existing == matchText) ids.add(c.getLong(0))
+                }
+            }
+        }
+
+        for (id in ids) {
+            if (ftsMode != HistoryFtsMode.NONE) {
+                db.execSQL("DELETE FROM clipboard_history_fts WHERE rowid = ?", arrayOf(id.toString()))
+            }
+            db.delete("clipboard_history", "id = ?", arrayOf(id.toString()))
+        }
+    }
+
+    private fun insertInsideTx(db: SQLiteDatabase, item: SyncHistoryItem, deduplicateUnpinned: Boolean = false): Long {
         val cleanHtml = item.htmlContent?.takeIf { it.isNotBlank() }
         val cleanRtf = item.rtfContent?.takeIf { it.isNotBlank() }
         val preview = HistoryQueryPlanner.truncatePreview(item.previewText)
+        val resolvedSha = computeContentSha(item)
+
+        if (deduplicateUnpinned && !item.isPinned) {
+            removeDuplicateUnpinnedInsideTx(
+                db = db,
+                kind = item.kind,
+                contentSha = resolvedSha,
+                truncatedPreview = preview,
+                matchText = item.fullText ?: item.previewText,
+                incomingEventId = item.eventId
+            )
+        }
 
         val cv = ContentValues().apply {
             put("event_id", item.eventId)
@@ -273,6 +368,7 @@ class HistoryDatabaseHelper(
             put("has_rtf", if (cleanRtf != null || item.hasRtfFlag) 1 else 0)
             put("is_pinned", if (item.isPinned) 1 else 0)
             put("pinned_at_ms", item.pinnedAtMillis)
+            if (resolvedSha != null) put("content_sha", resolvedSha) else putNull("content_sha")
         }
 
         val rowId = db.insertWithOnConflict("clipboard_history", null, cv, SQLiteDatabase.CONFLICT_IGNORE)

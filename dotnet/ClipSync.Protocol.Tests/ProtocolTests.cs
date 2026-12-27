@@ -596,6 +596,67 @@ public class ProtocolTests
         }
     }
 
+    [Fact]
+    public void HistoryDatabase_DeduplicatesConsecutiveCopies_PromotesRecopiedItems_AndPreservesPinned()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"clipsync-dedup-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var dbPath = Path.Combine(tempDir, "history.db");
+
+        try
+        {
+            var t0 = 1_800_000_000_000L;
+            using var db = new HistoryDatabase(dbPath);
+
+            // 1. Copy "alpha" 3 times consecutively -> only 1 row exists with latest eventId & time
+            var r1 = db.InsertOrPromote("evt-a1", t0 + 1000, false, "text", ProtocolConstants.MimeTextPlain, "PC", "alpha", "alpha", null, null, null, 5, "局域网", "已同步");
+            Assert.Empty(r1.ReplacedEventIds);
+
+            var r2 = db.InsertOrPromote("evt-a2", t0 + 2000, false, "text", ProtocolConstants.MimeTextPlain, "PC", "alpha", "alpha", null, null, null, 5, "局域网", "已同步");
+            Assert.Equal(["evt-a1"], r2.ReplacedEventIds);
+
+            var r3 = db.InsertOrPromote("evt-a3", t0 + 3000, false, "text", ProtocolConstants.MimeTextPlain, "PC", "alpha", "alpha", null, null, null, 5, "局域网", "已同步");
+            Assert.Equal(["evt-a2"], r3.ReplacedEventIds);
+
+            var afterConsecutive = db.QueryPage(null, "all", 20, 0);
+            Assert.Equal(1, afterConsecutive.TotalCount);
+            Assert.Equal("evt-a3", afterConsecutive.Items[0].EventId);
+
+            // 2. Copy "beta", then re-copy "alpha" -> "alpha" jumps back to top #1 without leaving duplicates
+            db.InsertOrPromote("evt-b1", t0 + 4000, false, "text", ProtocolConstants.MimeTextPlain, "PC", "beta", "beta", null, null, null, 4, "局域网", "已同步");
+            var rAlphaAgain = db.InsertOrPromote("evt-a4", t0 + 5000, false, "text", ProtocolConstants.MimeTextPlain, "PC", "alpha", "alpha", null, null, null, 5, "局域网", "已同步");
+            Assert.Equal(["evt-a3"], rAlphaAgain.ReplacedEventIds);
+
+            var afterPromote = db.QueryPage(null, "all", 20, 0);
+            Assert.Equal(2, afterPromote.TotalCount);
+            Assert.Equal("evt-a4", afterPromote.Items[0].EventId);
+            Assert.Equal("evt-b1", afterPromote.Items[1].EventId);
+
+            // 3. TouchToTop promotes an older unpinned item to #1 without affecting pinned items
+            db.UpdatePin("evt-a4", true, t0 + 6000);
+            db.InsertOrPromote("evt-c1", t0 + 7000, false, "text", ProtocolConstants.MimeTextPlain, "PC", "gamma", "gamma", null, null, null, 5, "局域网", "已同步");
+            Assert.True(db.TouchToTop("evt-b1", t0 + 8000));
+
+            var afterTouch = db.QueryPage(null, "all", 20, 0);
+            Assert.Equal(3, afterTouch.TotalCount);
+            Assert.Equal("evt-a4", afterTouch.Items[0].EventId); // pinned stays #1
+            Assert.Equal("evt-b1", afterTouch.Items[1].EventId); // touched unpinned jumps above gamma
+            Assert.Equal("evt-c1", afterTouch.Items[2].EventId);
+
+            // 4. Re-copying a pinned text never deletes the pinned row
+            db.InsertOrPromote("evt-a5", t0 + 9000, false, "text", ProtocolConstants.MimeTextPlain, "PC", "alpha", "alpha", null, null, null, 5, "局域网", "已同步");
+            var afterPinnedRecopy = db.QueryPage(null, "all", 20, 0);
+            Assert.True(afterPinnedRecopy.Items[0].IsPinned);
+            Assert.Equal("evt-a4", afterPinnedRecopy.Items[0].EventId);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private static string FindRepoFile(string relativePath)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

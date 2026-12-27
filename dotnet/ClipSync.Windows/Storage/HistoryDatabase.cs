@@ -1,9 +1,15 @@
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace ClipSync.Windows.Storage;
+
+/// <summary>
+/// 写入或置顶历史记录的返回结果（含被去重替换的旧记录事件 ID 列表，供 UI 同步移除旧项）。
+/// </summary>
+public sealed record HistoryInsertResult(long RowId, List<string> ReplacedEventIds);
 
 public sealed record HistoryRowRecord(
     long Id,
@@ -126,7 +132,8 @@ public sealed class HistoryDatabase : IDisposable
                         has_html            INTEGER NOT NULL DEFAULT 0,
                         has_rtf             INTEGER NOT NULL DEFAULT 0,
                         is_pinned           INTEGER NOT NULL DEFAULT 0,
-                        pinned_at_ms        INTEGER NOT NULL DEFAULT 0
+                        pinned_at_ms        INTEGER NOT NULL DEFAULT 0,
+                        content_sha         TEXT
                     );
 
                     CREATE INDEX IF NOT EXISTS idx_history_order
@@ -144,6 +151,8 @@ public sealed class HistoryDatabase : IDisposable
                     """;
                 ddl.ExecuteNonQuery();
             }
+
+            EnsureContentShaColumn(conn);
 
             FtsMode = EnsureFtsTable(conn);
 
@@ -197,6 +206,48 @@ public sealed class HistoryDatabase : IDisposable
         }
     }
 
+    private static void EnsureContentShaColumn(SqliteConnection conn)
+    {
+        var hasColumn = false;
+        using (var info = conn.CreateCommand())
+        {
+            info.CommandText = "PRAGMA table_info(clipboard_history);";
+            using var reader = info.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), "content_sha", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasColumn = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasColumn)
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE clipboard_history ADD COLUMN content_sha TEXT;";
+            alter.ExecuteNonQuery();
+        }
+
+        using var idx = conn.CreateCommand();
+        idx.CommandText = "CREATE INDEX IF NOT EXISTS idx_history_content_sha ON clipboard_history(content_sha);";
+        idx.ExecuteNonQuery();
+    }
+
+    public static string? ComputeContentSha(string kind, string? fullText, string? previewText, string? explicitSha = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitSha))
+            return explicitSha.Trim().ToLowerInvariant();
+        if (string.Equals(kind, "text", StringComparison.OrdinalIgnoreCase))
+        {
+            var text = fullText ?? previewText;
+            if (!string.IsNullOrEmpty(text))
+                return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+        }
+        return null;
+    }
+
     public static string TruncatePreview(string? text)
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
@@ -222,12 +273,69 @@ public sealed class HistoryDatabase : IDisposable
         bool isError = false,
         bool isPendingBackfill = false,
         bool isPinned = false,
-        long pinnedAtMs = 0)
+        long pinnedAtMs = 0,
+        string? contentSha = null,
+        bool deduplicateUnpinned = true)
+    {
+        return InsertOrPromote(
+            eventId,
+            timeMs,
+            isIncoming,
+            kind,
+            mime,
+            senderName,
+            previewText,
+            fullText,
+            htmlContent,
+            rtfContent,
+            imageFilePath,
+            byteSize,
+            transportLabel,
+            statusLabel,
+            isError,
+            isPendingBackfill,
+            isPinned,
+            pinnedAtMs,
+            contentSha,
+            deduplicateUnpinned).RowId;
+    }
+
+    public HistoryInsertResult InsertOrPromote(
+        string eventId,
+        long timeMs,
+        bool isIncoming,
+        string kind,
+        string mime,
+        string senderName,
+        string previewText,
+        string? fullText,
+        string? htmlContent,
+        string? rtfContent,
+        string? imageFilePath,
+        int byteSize,
+        string transportLabel,
+        string statusLabel,
+        bool isError = false,
+        bool isPendingBackfill = false,
+        bool isPinned = false,
+        long pinnedAtMs = 0,
+        string? contentSha = null,
+        bool deduplicateUnpinned = true)
     {
         lock (_writeGate)
         {
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
+            var truncatedPreview = TruncatePreview(previewText);
+            var resolvedSha = ComputeContentSha(kind, fullText, previewText, contentSha);
+            var replacedEventIds = new List<string>();
+
+            if (deduplicateUnpinned && !isPinned)
+            {
+                replacedEventIds = RemoveDuplicateUnpinnedLocked(
+                    conn, tx, kind, resolvedSha, truncatedPreview, fullText ?? previewText, eventId);
+            }
+
             var id = InsertCore(
                 conn,
                 tx,
@@ -237,7 +345,7 @@ public sealed class HistoryDatabase : IDisposable
                 kind,
                 mime,
                 senderName,
-                TruncatePreview(previewText),
+                truncatedPreview,
                 fullText,
                 string.IsNullOrWhiteSpace(htmlContent) ? null : htmlContent,
                 string.IsNullOrWhiteSpace(rtfContent) ? null : rtfContent,
@@ -248,10 +356,108 @@ public sealed class HistoryDatabase : IDisposable
                 isError,
                 isPendingBackfill,
                 isPinned,
-                pinnedAtMs);
+                pinnedAtMs,
+                resolvedSha);
             tx.Commit();
-            return id;
+            return new HistoryInsertResult(id, replacedEventIds);
         }
+    }
+
+    public bool TouchToTop(string eventId, long nowUnixMs)
+    {
+        if (string.IsNullOrWhiteSpace(eventId)) return false;
+        lock (_writeGate)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE clipboard_history
+                SET time_ms = @nowMs
+                WHERE event_id = @eventId AND is_pinned = 0;
+                """;
+            cmd.Parameters.AddWithValue("@nowMs", nowUnixMs);
+            cmd.Parameters.AddWithValue("@eventId", eventId);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    private List<string> RemoveDuplicateUnpinnedLocked(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string kind,
+        string? contentSha,
+        string truncatedPreview,
+        string? matchText,
+        string incomingEventId)
+    {
+        var matches = new List<(long Id, string EventId)>();
+        var seenIds = new HashSet<long>();
+
+        if (!string.IsNullOrWhiteSpace(contentSha))
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                SELECT id, event_id FROM clipboard_history
+                WHERE is_pinned = 0 AND kind = @kind AND content_sha = @sha AND event_id != @incomingEventId;
+                """;
+            cmd.Parameters.AddWithValue("@kind", kind);
+            cmd.Parameters.AddWithValue("@sha", contentSha);
+            cmd.Parameters.AddWithValue("@incomingEventId", incomingEventId);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var id = reader.GetInt64(0);
+                if (seenIds.Add(id))
+                    matches.Add((id, reader.GetString(1)));
+            }
+        }
+
+        // Also collapse pre-migration legacy unpinned text rows whose content_sha is NULL
+        if (string.Equals(kind, "text", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(matchText))
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                SELECT h.id, h.event_id, COALESCE(b.full_text, h.preview_text)
+                FROM clipboard_history h
+                LEFT JOIN clipboard_history_body b ON b.history_id = h.id
+                WHERE h.is_pinned = 0 AND h.content_sha IS NULL AND h.kind = 'text'
+                  AND h.preview_text = @preview AND h.event_id != @incomingEventId;
+                """;
+            cmd.Parameters.AddWithValue("@preview", truncatedPreview);
+            cmd.Parameters.AddWithValue("@incomingEventId", incomingEventId);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var id = reader.GetInt64(0);
+                var existingText = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+                if (string.Equals(existingText, matchText, StringComparison.Ordinal) && seenIds.Add(id))
+                    matches.Add((id, reader.GetString(1)));
+            }
+        }
+
+        var replacedEventIds = new List<string>(matches.Count);
+        foreach (var (id, evtId) in matches)
+        {
+            if (FtsMode != HistoryFtsMode.None)
+            {
+                using var ftsDel = conn.CreateCommand();
+                ftsDel.Transaction = tx;
+                ftsDel.CommandText = "DELETE FROM clipboard_history_fts WHERE rowid = @id;";
+                ftsDel.Parameters.AddWithValue("@id", id);
+                ftsDel.ExecuteNonQuery();
+            }
+
+            using var del = conn.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM clipboard_history WHERE id = @id;";
+            del.Parameters.AddWithValue("@id", id);
+            del.ExecuteNonQuery();
+            replacedEventIds.Add(evtId);
+        }
+
+        return replacedEventIds;
     }
 
     private long InsertCore(
@@ -274,7 +480,8 @@ public sealed class HistoryDatabase : IDisposable
         bool isError,
         bool isPendingBackfill,
         bool isPinned,
-        long pinnedAtMs)
+        long pinnedAtMs,
+        string? contentSha = null)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -282,11 +489,11 @@ public sealed class HistoryDatabase : IDisposable
             INSERT OR IGNORE INTO clipboard_history (
                 event_id, time_ms, is_incoming, kind, mime, sender_name, preview_text,
                 image_file_path, byte_size, transport_label, status_label,
-                is_error, is_pending_backfill, has_html, has_rtf, is_pinned, pinned_at_ms
+                is_error, is_pending_backfill, has_html, has_rtf, is_pinned, pinned_at_ms, content_sha
             ) VALUES (
                 @eventId, @timeMs, @isIncoming, @kind, @mime, @senderName, @previewText,
                 @imageFilePath, @byteSize, @transportLabel, @statusLabel,
-                @isError, @isPendingBackfill, @hasHtml, @hasRtf, @isPinned, @pinnedAtMs
+                @isError, @isPendingBackfill, @hasHtml, @hasRtf, @isPinned, @pinnedAtMs, @contentSha
             );
             """;
         cmd.Parameters.AddWithValue("@eventId", eventId);
@@ -306,6 +513,7 @@ public sealed class HistoryDatabase : IDisposable
         cmd.Parameters.AddWithValue("@hasRtf", !string.IsNullOrWhiteSpace(rtfContent) ? 1 : 0);
         cmd.Parameters.AddWithValue("@isPinned", isPinned ? 1 : 0);
         cmd.Parameters.AddWithValue("@pinnedAtMs", pinnedAtMs);
+        cmd.Parameters.AddWithValue("@contentSha", (object?)contentSha ?? DBNull.Value);
 
         var rows = cmd.ExecuteNonQuery();
         if (rows == 0)

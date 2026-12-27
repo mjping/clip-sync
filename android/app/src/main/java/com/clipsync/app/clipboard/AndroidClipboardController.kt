@@ -125,9 +125,8 @@ class AndroidClipboardController(
                 if (kind == ProtocolConstants.KIND_TEXT && text != null) {
                     val encoded = ClipboardPayload.encodeTextContent(text, html, null)
                     val encodedSha = SyncCrypto.sha256Hex(encoded.data)
-                    val plainSha = SyncCrypto.sha256Hex(text)
-                    loopGuard.recordRemoteApply(fakeId, encodedSha)
-                    loopGuard.recordRemoteApply(fakeId, plainSha)
+                    // Tag EXTRA_ORIGIN_EVENT_ID only (no SHA suppression) so manual re-copying the same text is never dropped.
+                    loopGuard.recordRemoteApply(fakeId, "")
                     recordHandledClipSha(encodedSha)
                     val clip = if (!html.isNullOrBlank()) {
                         ClipData.newHtmlText("ClipSync", text, html)
@@ -140,7 +139,7 @@ class AndroidClipboardController(
                     val file = File(imageFilePath)
                     if (file.exists()) {
                         val sha = SyncCrypto.sha256Hex(file.readBytes())
-                        loopGuard.recordRemoteApply(fakeId, sha)
+                        loopGuard.recordRemoteApply(fakeId, "")
                         recordHandledClipSha(sha)
                         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
                         val clip = ClipData.newUri(context.contentResolver, "ClipSync Image", uri)

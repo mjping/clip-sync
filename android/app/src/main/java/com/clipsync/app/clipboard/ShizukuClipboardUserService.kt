@@ -199,7 +199,7 @@ class ShizukuClipboardUserService(private val context: Context) : IClipboardMoni
 
             val sig = "txt|${text.hashCode()}|${text.length}|${html?.hashCode() ?: 0}"
             val now = System.currentTimeMillis()
-            if (!force && sig == lastDispatchedSignature && now - lastDispatchedAtMs < 800L) return
+            if (!force && sig == lastDispatchedSignature && now - lastDispatchedAtMs < 1500L) return
             lastDispatchedSignature = sig
             lastDispatchedAtMs = now
 

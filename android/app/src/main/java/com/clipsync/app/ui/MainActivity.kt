@@ -267,6 +267,9 @@ class MainActivity : AppCompatActivity() {
                         body?.htmlContent ?: item.htmlContent,
                         item.imageFilePath
                     )
+                    if (!item.isPinned) {
+                        withContext(Dispatchers.IO) { app.historyStore.touchToTop(item.eventId) }
+                    }
                     Toast.makeText(this@MainActivity, "已复制到本机剪贴板", Toast.LENGTH_SHORT).show()
                 }
             },

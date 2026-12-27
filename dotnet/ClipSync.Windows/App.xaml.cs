@@ -70,7 +70,7 @@ public partial class App : System.Windows.Application
         _historyDb.PruneExpired(_settings.HistoryRetentionHours);
         ImageCacheHelper.PruneExpiredImages(_settings.HistoryRetentionHours, _historyDb.GetAllActiveImagePaths());
 
-        _loopGuard = new LoopGuard(windowMs: 6_000);
+        _loopGuard = new LoopGuard(windowMs: 1_200);
 
         _mainWindow = new MainWindow(_settings, _historyDb);
         _mainWindow.ReconnectClicked += () => _syncEngine?.TriggerReconnectNow();
@@ -208,7 +208,7 @@ public partial class App : System.Windows.Application
                 _mainWindow?.LoadPairingSettings(_settings);
             });
         };
-        engine.HistoryAdded += item => _mainWindow?.AddHistoryItem(item);
+        engine.HistoryAdded += (item, replacedIds) => _mainWindow?.AddHistoryItem(item, replacedIds);
         engine.HistoryStatusUpdated += (id, transport, status, isError, isPending) =>
             _mainWindow?.ApplyHistoryStatusUpdate(id, transport, status, isError, isPending);
         engine.FileTransferAdded += item => _mainWindow?.AddFileTransferItem(item);
@@ -430,6 +430,13 @@ public partial class App : System.Windows.Application
             item.ImageFilePath).ConfigureAwait(false);
         if (!ok) return;
 
+        if (!item.IsPinned)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (await Task.Run(() => _historyDb.TouchToTop(item.EventId, now.ToUnixTimeMilliseconds())).ConfigureAwait(false))
+                _mainWindow?.PromoteHistoryItemToTop(item.EventId, now.LocalDateTime);
+        }
+
         await GlobalShortcutHost.PasteIntoWindowAsync(targetHwnd).ConfigureAwait(false);
     }
 
@@ -635,13 +642,19 @@ public partial class App : System.Windows.Application
     {
         if (_clipboardMonitor is null) return;
         var body = await Task.Run(() => _historyDb.GetBody(item.EventId)).ConfigureAwait(true);
-        await _clipboardMonitor.CopyLocalHistoryAsync(
+        var ok = await _clipboardMonitor.CopyLocalHistoryAsync(
             item.Kind,
             item.Mime,
             body?.FullText ?? item.PreviewText,
             body?.HtmlContent,
             body?.RtfContent,
             item.ImageFilePath).ConfigureAwait(true);
+        if (ok && !item.IsPinned)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (await Task.Run(() => _historyDb.TouchToTop(item.EventId, now.ToUnixTimeMilliseconds())).ConfigureAwait(true))
+                _mainWindow?.PromoteHistoryItemToTop(item.EventId, now.LocalDateTime);
+        }
         _mainWindow?.ShowNotice("已复制到本机剪贴板");
     }
 

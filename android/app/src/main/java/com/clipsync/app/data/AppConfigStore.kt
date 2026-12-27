@@ -309,7 +309,8 @@ data class SyncHistoryItem(
     val isPinned: Boolean = false,
     val pinnedAtMillis: Long = 0L,
     val hasHtmlFlag: Boolean = false,
-    val hasRtfFlag: Boolean = false
+    val hasRtfFlag: Boolean = false,
+    val contentSha: String? = null
 ) {
     val hasHtml: Boolean get() = hasHtmlFlag || !htmlContent.isNullOrBlank()
     val hasRtf: Boolean get() = hasRtfFlag || !rtfContent.isNullOrBlank()
@@ -446,14 +447,55 @@ class HistoryStore internal constructor(
                 bumpVersion()
                 return
             }
+            val resolvedSha = item.contentSha?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+                ?: if (item.kind.equals("text", ignoreCase = true)) {
+                    (item.fullText ?: item.previewText).takeIf { it.isNotEmpty() }?.let { SyncCrypto.sha256Hex(it) }
+                } else null
+            val enriched = if (resolvedSha != null && item.contentSha != resolvedSha) item.copy(contentSha = resolvedSha) else item
             val current = _items.value.toMutableList()
-            current.add(0, item)
+            if (!enriched.isPinned && resolvedSha != null) {
+                current.removeAll { existing ->
+                    if (existing.isPinned || existing.eventId == enriched.eventId) return@removeAll false
+                    if (!existing.kind.equals(enriched.kind, ignoreCase = true)) return@removeAll false
+                    val existingSha = existing.contentSha?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+                        ?: if (existing.kind.equals("text", ignoreCase = true)) {
+                            (existing.fullText ?: existing.previewText).takeIf { it.isNotEmpty() }?.let { SyncCrypto.sha256Hex(it) }
+                        } else null
+                    existingSha != null && existingSha.equals(resolvedSha, ignoreCase = true)
+                }
+            }
+            current.add(0, enriched)
             val pruned = sortDisplayOrder(filterRetained(current))
             _items.value = pruned
             persistSnapshot(pruned)
             if (pruned.size != current.size) {
                 pruneImages(pruned)
             }
+        }
+    }
+
+    fun touchToTop(eventId: String): Boolean {
+        synchronized(gate) {
+            val now = nowMillisProvider()
+            if (sqliteDb != null) {
+                val updated = sqliteDb.touchToTop(eventId, now)
+                if (updated) bumpVersion()
+                return updated
+            }
+            var changed = false
+            val updated = _items.value.map { item ->
+                if (item.eventId == eventId && !item.isPinned) {
+                    changed = true
+                    item.copy(timeMillis = now)
+                } else {
+                    item
+                }
+            }
+            if (!changed) return false
+            val sorted = sortDisplayOrder(updated)
+            _items.value = sorted
+            persistSnapshot(sorted)
+            return true
         }
     }
 

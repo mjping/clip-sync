@@ -907,6 +907,11 @@ class HybridSyncEngine(
         } else {
             collapsePreview(rich?.text.orEmpty())
         }
+        val contentSha = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
+            payload.sha256Hex
+        } else {
+            SyncCrypto.sha256Hex(rich?.text.orEmpty())
+        }
 
         historyStore.add(
             SyncHistoryItem(
@@ -923,7 +928,8 @@ class HybridSyncEngine(
                 transportLabel = "发送中",
                 statusLabel = "发送中",
                 htmlContent = rich?.html,
-                rtfContent = rich?.rtf
+                rtfContent = rich?.rtf,
+                contentSha = contentSha
             )
         )
 
@@ -1315,6 +1321,11 @@ class HybridSyncEngine(
             } else {
                 collapsePreview(rich?.text.orEmpty())
             }
+            val contentSha = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
+                payload.sha256Hex
+            } else {
+                SyncCrypto.sha256Hex(rich?.text.orEmpty())
+            }
 
             historyStore.add(
                 SyncHistoryItem(
@@ -1331,7 +1342,8 @@ class HybridSyncEngine(
                     transportLabel = transportLabel,
                     statusLabel = "已同步",
                     htmlContent = rich?.html,
-                    rtfContent = rich?.rtf
+                    rtfContent = rich?.rtf,
+                    contentSha = contentSha
                 )
             )
         } catch (t: Throwable) {

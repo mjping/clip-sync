@@ -283,11 +283,29 @@ public partial class MainWindow : Window
         }
     }
 
-    public void AddHistoryItem(SyncHistoryItem item)
+    public void AddHistoryItem(SyncHistoryItem item, IReadOnlyList<string>? replacedEventIds = null)
     {
         Dispatcher.Invoke(() =>
         {
-            _totalHistoryCount++;
+            var removedCount = 0;
+            if (replacedEventIds is { Count: > 0 })
+            {
+                var replacedSet = new HashSet<string>(replacedEventIds, StringComparer.Ordinal);
+                for (var i = _history.Count - 1; i >= 0; i--)
+                {
+                    if (replacedSet.Contains(_history[i].EventId))
+                    {
+                        _history.RemoveAt(i);
+                        removedCount++;
+                    }
+                }
+                _totalHistoryCount = Math.Max(0, _totalHistoryCount - replacedEventIds.Count) + 1;
+            }
+            else
+            {
+                _totalHistoryCount++;
+            }
+
             var isFiltering = !string.IsNullOrWhiteSpace(_historySearchQuery) || _historyKindFilter != "all";
             if (isFiltering)
             {
@@ -303,6 +321,63 @@ public partial class MainWindow : Window
             }
             _history.Insert(insertIdx, item);
             UpdateHistoryEmptyState();
+        });
+    }
+
+    public void PromoteHistoryItemToTop(string eventId, DateTime newLocalTime)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            var isFiltering = !string.IsNullOrWhiteSpace(_historySearchQuery) || _historyKindFilter != "all";
+            if (isFiltering)
+            {
+                _ = ReloadHistoryFromDbAsync();
+                return;
+            }
+
+            var existingIdx = -1;
+            for (var i = 0; i < _history.Count; i++)
+            {
+                if (string.Equals(_history[i].EventId, eventId, StringComparison.Ordinal))
+                {
+                    existingIdx = i;
+                    break;
+                }
+            }
+
+            if (existingIdx < 0)
+            {
+                _ = ReloadHistoryFromDbAsync();
+                return;
+            }
+
+            var old = _history[existingIdx];
+            if (old.IsPinned) return;
+
+            var promoted = new SyncHistoryItem(
+                old.EventId,
+                newLocalTime,
+                old.IsIncoming,
+                old.Kind,
+                old.Mime,
+                old.SenderName,
+                old.PreviewText,
+                old.ImageFilePath,
+                old.ByteSize,
+                old.TransportLabel,
+                old.StatusLabel,
+                old.IsError,
+                old.IsPendingBackfill,
+                old.HasHtml,
+                old.HasRtf,
+                old.IsPinned,
+                old.PinnedAtUnixMs);
+
+            _history.RemoveAt(existingIdx);
+            var insertIdx = 0;
+            while (insertIdx < _history.Count && _history[insertIdx].IsPinned)
+                insertIdx++;
+            _history.Insert(insertIdx, promoted);
         });
     }
 
