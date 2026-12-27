@@ -29,6 +29,13 @@ public partial class QuickClipboardWindow : Window
     private const int WmMButtonDown = 0x0207;
     private const int WmXButtonDown = 0x020B;
 
+    private const int GwlExStyle = -20;
+    private const long WsExToolWindow = 0x00000080L;
+    private const long WsExAppWindow = 0x00040000L;
+    private const uint EventSystemForeground = 0x0003;
+    private const uint EventSystemSwitchStart = 0x0014;
+    private const uint WinEventOutOfContext = 0x0000;
+
     private static readonly string[] FilterOrder = ["all", ProtocolConstants.KindText, ProtocolConstants.KindImage];
 
     private static readonly SolidColorBrush ActivePillBg = CreateFrozenBrush(230, 248, 243);     // #E6F8F3
@@ -46,6 +53,9 @@ public partial class QuickClipboardWindow : Window
     private IntPtr _popupHwnd;
     private IntPtr _mouseHook;
     private LowLevelMouseProc? _mouseHookProc;
+    private IntPtr _foregroundHook;
+    private IntPtr _switchStartHook;
+    private WinEventDelegate? _winEventProc;
     private volatile bool _hasCardRect;
     private int _cardLeft;
     private int _cardTop;
@@ -82,6 +92,22 @@ public partial class QuickClipboardWindow : Window
             _currentQuery = SearchBox.Text.Trim();
             _ = QueryResultsAsync(_currentQuery, _kindFilter, preserveEventId: null);
         };
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        ApplyToolWindowStyle();
+    }
+
+    private void ApplyToolWindowStyle()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        var exStyle = GetWindowLongPtrCompat(hwnd, GwlExStyle).ToInt64();
+        var updated = (exStyle | WsExToolWindow) & ~WsExAppWindow;
+        if (updated != exStyle)
+            _ = SetWindowLongPtrCompat(hwnd, GwlExStyle, new IntPtr(updated));
     }
 
     private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
@@ -127,6 +153,7 @@ public partial class QuickClipboardWindow : Window
             ShowAtFixedPosition();
 
             _popupHwnd = new WindowInteropHelper(this).Handle;
+            ApplyToolWindowStyle();
             GlobalShortcutHost.ForceFocusPopup(_popupHwnd, _previousForegroundHwnd);
             Activate();
             SearchBox.Focus();
@@ -140,9 +167,19 @@ public partial class QuickClipboardWindow : Window
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
             {
+                if (IsVisible && _popupHwnd != IntPtr.Zero && GlobalShortcutHost.CaptureForegroundWindow() != _popupHwnd)
+                {
+                    GlobalShortcutHost.ForceFocusPopup(_popupHwnd, _previousForegroundHwnd);
+                    Activate();
+                    SearchBox.Focus();
+                    Keyboard.Focus(SearchBox);
+                }
                 _suppressDeactivate = false;
                 if (IsVisible)
+                {
                     UpdatePopupHitRect();
+                    StartForegroundWatch();
+                }
             });
         }
     }
@@ -614,6 +651,12 @@ public partial class QuickClipboardWindow : Window
             return;
         }
 
+        if (key == Key.Tab && (mods & ModifierKeys.Alt) == ModifierKeys.Alt)
+        {
+            HidePopupInternal(restoreFocus: false);
+            return;
+        }
+
         if (key == Key.Tab && (mods == ModifierKeys.None || mods == ModifierKeys.Shift))
         {
             CycleKindFilter(mods == ModifierKeys.Shift ? -1 : 1);
@@ -906,11 +949,62 @@ public partial class QuickClipboardWindow : Window
             AppLogger.Warn("QuickPopup", $"Failed installing outside-click watch hook (err={Marshal.GetLastWin32Error()}).");
     }
 
+    private void StartForegroundWatch()
+    {
+        _winEventProc ??= WinEventCallback;
+        if (_foregroundHook == IntPtr.Zero)
+        {
+            _foregroundHook = SetWinEventHook(
+                EventSystemForeground, EventSystemForeground,
+                IntPtr.Zero, _winEventProc, 0, 0, WinEventOutOfContext);
+        }
+        if (_switchStartHook == IntPtr.Zero)
+        {
+            _switchStartHook = SetWinEventHook(
+                EventSystemSwitchStart, EventSystemSwitchStart,
+                IntPtr.Zero, _winEventProc, 0, 0, WinEventOutOfContext);
+        }
+    }
+
     private void StopOutsideClickWatch()
     {
-        if (_mouseHook == IntPtr.Zero) return;
-        _ = UnhookWindowsHookEx(_mouseHook);
-        _mouseHook = IntPtr.Zero;
+        if (_mouseHook != IntPtr.Zero)
+        {
+            _ = UnhookWindowsHookEx(_mouseHook);
+            _mouseHook = IntPtr.Zero;
+        }
+        if (_foregroundHook != IntPtr.Zero)
+        {
+            _ = UnhookWinEvent(_foregroundHook);
+            _foregroundHook = IntPtr.Zero;
+        }
+        if (_switchStartHook != IntPtr.Zero)
+        {
+            _ = UnhookWinEvent(_switchStartHook);
+            _switchStartHook = IntPtr.Zero;
+        }
+    }
+
+    private void WinEventCallback(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        if (!IsVisible || _suppressDeactivate) return;
+
+        if (eventType == EventSystemSwitchStart ||
+            (eventType == EventSystemForeground && hwnd != IntPtr.Zero && hwnd != _popupHwnd))
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Send, () =>
+            {
+                if (IsVisible && !_suppressDeactivate)
+                    HidePopupInternal(restoreFocus: false);
+            });
+        }
     }
 
     private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -948,6 +1042,47 @@ public partial class QuickClipboardWindow : Window
     }
 
     private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    private delegate void WinEventDelegate(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(
+        uint eventMin,
+        uint eventMax,
+        IntPtr hmodWinEventProc,
+        WinEventDelegate lpfnWinEventProc,
+        uint idProcess,
+        uint idThread,
+        uint dwFlags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
+    private static extern IntPtr GetWindowLong32(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+    private static extern IntPtr SetWindowLong32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    private static IntPtr GetWindowLongPtrCompat(IntPtr hWnd, int nIndex) =>
+        IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, nIndex) : GetWindowLong32(hWnd, nIndex);
+
+    private static IntPtr SetWindowLongPtrCompat(IntPtr hWnd, int nIndex, IntPtr dwNewLong) =>
+        IntPtr.Size == 8 ? SetWindowLongPtr64(hWnd, nIndex, dwNewLong) : SetWindowLong32(hWnd, nIndex, dwNewLong);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT
