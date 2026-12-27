@@ -1392,6 +1392,89 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
+                <!-- Category 1.2: Background Seamless Sync (Shizuku) -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardSeamlessSync"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="@color/surface_card"
+                    app:cardCornerRadius="18dp"
+                    app:cardElevation="0.5dp"
+                    app:strokeColor="@color/border_subtle"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <ImageView
+                                android:id="@+id/ivShizukuIcon"
+                                android:layout_width="18dp"
+                                android:layout_height="18dp"
+                                android:layout_marginEnd="7dp"
+                                android:contentDescription="后台无感同步"
+                                android:src="@drawable/ic_bolt"
+                                app:tint="@color/text_secondary" />
+
+                            <TextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="后台无感同步"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14.5sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/tvShizukuStatusBadge"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:background="@drawable/bg_pill_badge"
+                                android:backgroundTint="@color/slate_soft"
+                                android:paddingHorizontal="9dp"
+                                android:paddingVertical="3dp"
+                                android:text="未开启"
+                                android:textColor="@color/slate_text"
+                                android:textSize="11sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/tvShizukuDetail"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:lineSpacingExtra="2dp"
+                            android:text="开启后，手机在后台复制也能自动同步到电脑（需配合 Shizuku 使用）"
+                            android:textColor="@color/text_muted"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnShizukuAction"
+                            style="@style/Widget.Material3.Button.UnelevatedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="40dp"
+                            android:layout_marginTop="12dp"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="开启后台无感同步"
+                            android:textColor="@color/accent_emerald_text"
+                            android:textSize="13sp"
+                            android:textStyle="bold"
+                            app:backgroundTint="@color/accent_emerald_soft"
+                            app:cornerRadius="11dp" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
                 <!-- Category 1.5: Background Keep-Alive & Anti-Swipe -->
                 <com.google.android.material.card.MaterialCardView
                     android:layout_width="match_parent"
@@ -1726,7 +1809,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_marginTop="2dp"
-                                    android:text="组 ID、Shizuku、局域网地址与日志"
+                                    android:text="组 ID、局域网地址与日志"
                                     android:textColor="@color/text_muted"
                                     android:textSize="11.5sp" />
                             </LinearLayout>
@@ -1804,64 +1887,6 @@
                                     android:textColor="@color/text_secondary"
                                     android:textIsSelectable="true"
                                     android:textSize="11.5sp" />
-                            </LinearLayout>
-
-                            <!-- Optional Power-User Shizuku Section -->
-                            <LinearLayout
-                                android:id="@+id/layoutAdvancedShizuku"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginBottom="14dp"
-                                android:background="@drawable/bg_soft_container"
-                                android:orientation="vertical"
-                                android:padding="12dp">
-
-                                <LinearLayout
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:gravity="center_vertical"
-                                    android:orientation="horizontal">
-
-                                    <ImageView
-                                        android:id="@+id/ivAdvancedShizukuIcon"
-                                        android:layout_width="16dp"
-                                        android:layout_height="16dp"
-                                        android:layout_marginEnd="6dp"
-                                        android:contentDescription="Shizuku"
-                                        android:src="@drawable/ic_bolt"
-                                        app:tint="@color/text_secondary" />
-
-                                    <TextView
-                                        android:layout_width="wrap_content"
-                                        android:layout_height="wrap_content"
-                                        android:text="后台无感同步（Shizuku，可选）"
-                                        android:textColor="@color/text_primary"
-                                        android:textSize="12.5sp"
-                                        android:textStyle="bold" />
-                                </LinearLayout>
-
-                                <TextView
-                                    android:id="@+id/tvAdvancedShizukuDetail"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="4dp"
-                                    android:text="授权后，手机后台复制也可自动同步到电脑"
-                                    android:textColor="@color/text_muted"
-                                    android:textSize="11.5sp" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btnAdvancedShizukuAuth"
-                                    style="@style/Widget.Material3.Button.UnelevatedButton"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="38dp"
-                                    android:layout_marginTop="10dp"
-                                    android:insetTop="0dp"
-                                    android:insetBottom="0dp"
-                                    android:text="授权 Shizuku"
-                                    android:textColor="@color/accent_emerald_text"
-                                    android:textSize="12.5sp"
-                                    app:backgroundTint="@color/accent_emerald_soft"
-                                    app:cornerRadius="10dp" />
                             </LinearLayout>
 
                             <com.google.android.material.textfield.TextInputLayout

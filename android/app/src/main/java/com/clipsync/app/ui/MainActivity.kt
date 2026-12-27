@@ -31,6 +31,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.R
+import com.clipsync.app.clipboard.ShizukuClipboardBridge
 import com.clipsync.app.data.AppConfig
 import com.clipsync.app.data.AppLogger
 import com.clipsync.app.data.FileTransferItem
@@ -141,6 +142,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         applyExcludeFromRecents(app.configStore.current.excludeFromRecents)
+        app.shizukuBridge.refreshAndBind()
         refreshKeepAliveUi()
     }
 
@@ -331,8 +333,8 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "已清空已完成的文件记录", Toast.LENGTH_SHORT).show()
         }
 
-        binding.btnAdvancedShizukuAuth.setOnClickListener {
-            app.shizukuBridge.requestPermissionIfNeeded()
+        binding.btnShizukuAction.setOnClickListener {
+            handleShizukuActionClick()
         }
 
         binding.btnClearHistory.setOnClickListener {
@@ -808,23 +810,36 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             app.shizukuBridge.status.collect { sh ->
-                binding.tvAdvancedShizukuDetail.text = if (sh.monitorActive) {
-                    sh.message
-                } else {
-                    "授权后，手机后台复制也可自动同步到电脑（${sh.message}）"
+                val (badgeText, badgeBgRes, badgeFgRes, iconTintRes) = when {
+                    sh.monitorActive -> Quad("已开启", R.color.accent_emerald_soft, R.color.accent_emerald_text, R.color.accent_emerald_text)
+                    sh.binderAlive && !sh.permissionGranted -> Quad("待授权", R.color.amber_soft, R.color.amber_text, R.color.amber_text)
+                    sh.binderAlive -> Quad("连接中", R.color.amber_soft, R.color.amber_text, R.color.amber_text)
+                    sh.installed -> Quad("未启动", R.color.amber_soft, R.color.amber_text, R.color.amber_text)
+                    else -> Quad("未开启", R.color.slate_soft, R.color.slate_text, R.color.text_muted)
+                }
+
+                binding.tvShizukuStatusBadge.text = badgeText
+                binding.tvShizukuStatusBadge.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, badgeBgRes))
+                binding.tvShizukuStatusBadge.setTextColor(ContextCompat.getColor(this@MainActivity, badgeFgRes))
+                binding.ivShizukuIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, iconTintRes))
+
+                binding.tvShizukuDetail.text = when {
+                    sh.monitorActive -> "已开启，手机在任何应用复制都会自动同步到电脑"
+                    sh.binderAlive && !sh.permissionGranted -> "Shizuku 已运行，点击下方按钮授权即可开启手机后台自动同步"
+                    sh.binderAlive -> sh.message
+                    sh.installed -> "已安装 Shizuku，启动服务后即可开启手机后台自动同步"
+                    else -> "开启后，手机在后台复制也能自动同步到电脑（需配合 Shizuku 使用）"
                 }
 
                 val actionText = when {
-                    !sh.binderAlive -> "检测 Shizuku"
-                    !sh.permissionGranted -> "授权 Shizuku"
-                    else -> "重新绑定 Shizuku"
+                    !sh.installed -> "开启后台无感同步"
+                    !sh.binderAlive -> "启动 Shizuku 并开启"
+                    !sh.permissionGranted -> "授权开启后台无感同步"
+                    else -> "重新连接"
                 }
-                binding.btnAdvancedShizukuAuth.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
-                binding.btnAdvancedShizukuAuth.text = actionText
+                binding.btnShizukuAction.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
+                binding.btnShizukuAction.text = actionText
                 binding.layoutManualPush.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
-
-                val accentTint = if (sh.monitorActive) 0xFF047857.toInt() else 0xFF64748B.toInt()
-                binding.ivAdvancedShizukuIcon.imageTintList = ColorStateList.valueOf(accentTint)
             }
         }
 
@@ -1158,5 +1173,90 @@ class MainActivity : AppCompatActivity() {
             },
             Toast.LENGTH_LONG
         ).show()
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    private fun handleShizukuActionClick() {
+        app.shizukuBridge.refreshAndBind()
+        val sh = app.shizukuBridge.status.value
+        when {
+            sh.monitorActive -> {
+                Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
+            }
+            !sh.installed -> {
+                showShizukuInstallGuideDialog()
+            }
+            !sh.binderAlive -> {
+                showShizukuStartGuideDialog()
+            }
+            !sh.permissionGranted -> {
+                app.shizukuBridge.requestPermissionIfNeeded()
+            }
+            else -> {
+                Toast.makeText(this, "正在连接后台监听服务...", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showShizukuInstallGuideDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("需要安装 Shizuku")
+            .setMessage(
+                "受 Android 系统限制，应用无法直接在后台读取剪贴板。ClipSync 需要配合免费开源工具「Shizuku」才能实现手机后台无感同步。\n\n" +
+                    "开启步骤：\n" +
+                    "1. 下载并安装 Shizuku\n" +
+                    "2. 打开 Shizuku，按指引通过「无线调试」启动服务\n" +
+                    "3. 返回 ClipSync 点击授权即可\n\n" +
+                    "不安装也可正常使用：电脑→手机仍全自动同步，手机→电脑可用按钮、下拉磁贴或系统分享。"
+            )
+            .setPositiveButton("去下载 Shizuku") { _, _ ->
+                runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/zh-hans/download/"))
+                    startActivity(intent)
+                }.onFailure {
+                    Toast.makeText(this, "无法打开浏览器，请自行搜索下载 Shizuku", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNeutralButton("我已安装") { _, _ ->
+                app.shizukuBridge.refreshAndBind()
+                val latest = app.shizukuBridge.status.value
+                when {
+                    !latest.installed -> Toast.makeText(this, "暂未检测到 Shizuku，请先完成安装", Toast.LENGTH_SHORT).show()
+                    !latest.binderAlive -> showShizukuStartGuideDialog()
+                    !latest.permissionGranted -> app.shizukuBridge.requestPermissionIfNeeded()
+                }
+            }
+            .setNegativeButton("暂不开启", null)
+            .show()
+    }
+
+    private fun showShizukuStartGuideDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("请先启动 Shizuku")
+            .setMessage(
+                "检测到手机已安装 Shizuku，但服务尚未启动。\n\n" +
+                    "请打开 Shizuku，按页面提示通过「无线调试」启动服务，显示「正在运行」后返回 ClipSync 即可授权开启。"
+            )
+            .setPositiveButton("打开 Shizuku") { _, _ ->
+                val launchIntent = packageManager.getLaunchIntentForPackage(ShizukuClipboardBridge.SHIZUKU_PACKAGE_NAME)
+                if (launchIntent != null) {
+                    runCatching { startActivity(launchIntent) }
+                        .onFailure { Toast.makeText(this, "无法打开 Shizuku，请从桌面手动打开", Toast.LENGTH_SHORT).show() }
+                } else {
+                    Toast.makeText(this, "请从手机桌面打开 Shizuku", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("重新检测") { _, _ ->
+                app.shizukuBridge.refreshAndBind()
+                val latest = app.shizukuBridge.status.value
+                when {
+                    latest.monitorActive -> Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
+                    latest.binderAlive && !latest.permissionGranted -> app.shizukuBridge.requestPermissionIfNeeded()
+                    !latest.binderAlive -> Toast.makeText(this, "Shizuku 仍未启动，请先在 Shizuku 中开启服务", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 }

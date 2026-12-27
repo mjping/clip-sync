@@ -18,6 +18,7 @@ import rikka.shizuku.Shizuku
 import java.io.ByteArrayOutputStream
 
 data class ShizukuStatus(
+    val installed: Boolean,
     val binderAlive: Boolean,
     val permissionGranted: Boolean,
     val monitorActive: Boolean,
@@ -29,13 +30,36 @@ class ShizukuClipboardBridge(
     private val onTextCaptured: (text: String, html: String?, originEventId: String) -> Unit,
     private val onImageCaptured: (mime: String, bytes: ByteArray, originEventId: String) -> Unit
 ) {
+    companion object {
+        const val SHIZUKU_PACKAGE_NAME = "moe.shizuku.privileged.api"
+    }
+
     private val tag = "ShizukuBridge"
     private val requestCode = 10042
 
     private val _status = MutableStateFlow(
-        ShizukuStatus(false, false, false, "检测 Shizuku 状态中...")
+        ShizukuStatus(
+            installed = isShizukuInstalled(),
+            binderAlive = false,
+            permissionGranted = false,
+            monitorActive = false,
+            message = "检测 Shizuku 状态中..."
+        )
     )
     val status: StateFlow<ShizukuStatus> = _status.asStateFlow()
+
+    fun isShizukuInstalled(): Boolean = runCatching {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(
+                SHIZUKU_PACKAGE_NAME,
+                PackageManager.PackageInfoFlags.of(0)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(SHIZUKU_PACKAGE_NAME, 0)
+        }
+        true
+    }.getOrDefault(false)
 
     @Volatile
     private var monitorService: IClipboardMonitorService? = null
@@ -98,7 +122,7 @@ class ShizukuClipboardBridge(
                 .onSuccess { AppLogger.info(tag, "Shizuku clipboard monitor service connected and active.") }
                 .onFailure {
                     AppLogger.error(tag, "Failed to start Shizuku monitoring", it)
-                    _status.value = ShizukuStatus(true, true, false, "启动 Shizuku 监听异常: ${it.message}")
+                    _status.value = ShizukuStatus(true, true, true, false, "启动后台监听异常：${it.message}")
                 }
         }
 
@@ -113,11 +137,13 @@ class ShizukuClipboardBridge(
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         monitorService = null
         bound = false
+        val installed = isShizukuInstalled()
         _status.value = ShizukuStatus(
+            installed = installed,
             binderAlive = false,
             permissionGranted = false,
             monitorActive = false,
-            message = "Shizuku 未运行（电脑→手机仍自动同步；手机→电脑可用下拉磁贴或切回前台）"
+            message = if (installed) "Shizuku 服务未启动" else "未安装 Shizuku"
         )
     }
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { code, result ->
@@ -125,7 +151,7 @@ class ShizukuClipboardBridge(
             if (result == PackageManager.PERMISSION_GRANTED) {
                 refreshAndBind()
             } else {
-                _status.value = ShizukuStatus(true, false, false, "未授予 Shizuku 权限，仅兜底模式可用")
+                _status.value = ShizukuStatus(true, true, false, false, "未授予 Shizuku 权限")
             }
         }
     }
@@ -140,9 +166,16 @@ class ShizukuClipboardBridge(
     }
 
     fun requestPermissionIfNeeded() {
+        val installed = isShizukuInstalled()
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
-            _status.value = ShizukuStatus(false, false, false, "未检测到 Shizuku，请确认 Shizuku App 显示“正在运行”后重试")
+            _status.value = ShizukuStatus(
+                installed = installed,
+                binderAlive = false,
+                permissionGranted = false,
+                monitorActive = false,
+                message = if (installed) "Shizuku 服务未启动" else "未安装 Shizuku"
+            )
             return
         }
         val granted = runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
@@ -154,13 +187,15 @@ class ShizukuClipboardBridge(
     }
 
     fun refreshAndBind() {
+        val installed = isShizukuInstalled()
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
             _status.value = ShizukuStatus(
+                installed = installed,
                 binderAlive = false,
                 permissionGranted = false,
                 monitorActive = false,
-                message = "Shizuku 未运行（电脑→手机全自动；手机→电脑请激活 Shizuku 或使用快捷磁贴）"
+                message = if (installed) "Shizuku 服务未启动" else "未安装 Shizuku"
             )
             return
         }
@@ -168,10 +203,11 @@ class ShizukuClipboardBridge(
         val granted = runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
         if (!granted) {
             _status.value = ShizukuStatus(
+                installed = true,
                 binderAlive = true,
                 permissionGranted = false,
                 monitorActive = false,
-                message = "Shizuku 已运行但未授权，点击右侧“授权 Shizuku”开启后台无感同步"
+                message = "Shizuku 已运行，待授权"
             )
             return
         }
@@ -181,11 +217,11 @@ class ShizukuClipboardBridge(
             return
         }
 
-        _status.value = ShizukuStatus(true, true, false, "正在绑定 Shizuku 剪贴板监听服务...")
+        _status.value = ShizukuStatus(true, true, true, false, "正在连接后台监听服务...")
         runCatching {
             Shizuku.bindUserService(userServiceArgs, serviceConnection)
         }.onFailure {
-            _status.value = ShizukuStatus(true, true, false, "绑定 Shizuku 服务失败: ${it.message}")
+            _status.value = ShizukuStatus(true, true, true, false, "连接后台监听服务失败：${it.message}")
         }
     }
 
