@@ -55,6 +55,12 @@ public partial class MainWindow : Window
     private bool _allowClose;
     private bool _loadingSettingsForm;
     private bool _autoJoiningLobbyRoom;
+    private bool _engineRoomSwitching;
+    private bool _isLanScanning;
+    private string? _engineSwitchBannerText;
+    private string? _autoJoinBannerText;
+
+    private bool IsRoomBusy => _engineRoomSwitching || _autoJoiningLobbyRoom;
 
     public event Action? ReconnectClicked;
     public event Action? TogglePauseClicked;
@@ -612,9 +618,59 @@ public partial class MainWindow : Window
     {
         Dispatcher.Invoke(() =>
         {
-            ScanLanButton.IsEnabled = !scanning;
+            _isLanScanning = scanning;
+            ScanLanButton.IsEnabled = !scanning && !IsRoomBusy;
             ScanLanButtonLabel.Text = scanning ? "刷新中..." : "刷新大厅";
         });
+    }
+
+    public void SetRoomSwitchingState(bool switching, string? message = null)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _engineRoomSwitching = switching;
+            _engineSwitchBannerText = switching ? (message ?? "正在切换房间，请稍候...") : null;
+            ApplyRoomBusyUiState();
+        });
+    }
+
+    private void ApplyRoomBusyUiState()
+    {
+        var busy = IsRoomBusy;
+        var bannerText = _engineSwitchBannerText ?? _autoJoinBannerText;
+        if (busy)
+        {
+            RoomSwitchingBannerText.Text = string.IsNullOrWhiteSpace(bannerText) ? "正在切换房间，请稍候..." : bannerText;
+            RoomSwitchingBanner.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            RoomSwitchingBanner.Visibility = Visibility.Collapsed;
+        }
+
+        DirectJoinRoomButton.IsEnabled = !busy;
+        CreateNewRoomButton.IsEnabled = !busy;
+        CopySyncKeyButton.IsEnabled = !busy && !string.IsNullOrWhiteSpace(_settings.SyncKey);
+        CopyPairingUriButton.IsEnabled = !busy;
+        RoomClipboardSyncCheck.IsEnabled = !busy;
+        SavedRoomsPanel.IsEnabled = !busy;
+        SavedRoomsPanel.Opacity = busy ? 0.55 : 1.0;
+        LobbyRoomsList.IsEnabled = !busy;
+        LobbyRoomsList.Opacity = busy ? 0.6 : 1.0;
+        LanDevicesList.IsEnabled = !busy;
+        LanDevicesList.Opacity = busy ? 0.6 : 1.0;
+        ScanLanButton.IsEnabled = !busy && !_isLanScanning;
+        SelectFilesButton.IsEnabled = !busy;
+        SaveSettingsButton.IsEnabled = !busy;
+        PauseButton.IsEnabled = !busy;
+        ReconnectButton.IsEnabled = !busy;
+    }
+
+    private bool GuardNotRoomBusy(string? notice = null)
+    {
+        if (!IsRoomBusy) return true;
+        ShowNotice(notice ?? "正在切换房间，请稍候...");
+        return false;
     }
 
     public void ShowOutboundPairBanner(string? text)
@@ -660,7 +716,7 @@ public partial class MainWindow : Window
             }
             RoomClipboardSyncCheck.IsChecked = settings.SyncEnabled;
             ClipboardPausedBanner.Visibility = settings.SyncEnabled ? Visibility.Collapsed : Visibility.Visible;
-            CopySyncKeyButton.IsEnabled = !string.IsNullOrWhiteSpace(settings.SyncKey);
+            CopySyncKeyButton.IsEnabled = !IsRoomBusy && !string.IsNullOrWhiteSpace(settings.SyncKey);
         }
         finally
         {
@@ -862,17 +918,19 @@ public partial class MainWindow : Window
                     ? "房间"
                     : "系统设置";
 
-        if (NavPairing.IsChecked == true)
+        if (NavPairing.IsChecked == true && !IsRoomBusy)
             ScanLanDevicesRequested?.Invoke();
     }
 
     private void OnScanLanDevicesClick(object sender, RoutedEventArgs e)
     {
+        if (!GuardNotRoomBusy()) return;
         ScanLanDevicesRequested?.Invoke();
     }
 
     private void OnConnectLanDeviceClick(object sender, RoutedEventArgs e)
     {
+        if (!GuardNotRoomBusy()) return;
         if (sender is FrameworkElement { Tag: DiscoveredLanDevice device })
             ConnectLanDeviceRequested?.Invoke(device);
     }
@@ -893,6 +951,7 @@ public partial class MainWindow : Window
 
     private void OnSelectFilesToSendClick(object sender, RoutedEventArgs e)
     {
+        if (!GuardNotRoomBusy("正在切换房间，请稍后再发送文件")) return;
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
             Title = "选择要发送的文件",
@@ -907,7 +966,7 @@ public partial class MainWindow : Window
 
     private void OnWindowDragOver(object sender, System.Windows.DragEventArgs e)
     {
-        if (e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop))
+        if (!IsRoomBusy && e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop))
         {
             e.Effects = System.Windows.DragDropEffects.Copy;
             e.Handled = true;
@@ -921,6 +980,11 @@ public partial class MainWindow : Window
 
     private void OnWindowDrop(object sender, System.Windows.DragEventArgs e)
     {
+        if (!GuardNotRoomBusy("正在切换房间，请稍后再发送文件"))
+        {
+            e.Handled = true;
+            return;
+        }
         if (!e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop)) return;
         if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is not string[] dropped || dropped.Length == 0) return;
 
@@ -931,7 +995,7 @@ public partial class MainWindow : Window
 
     private void OnFileDropDragEnter(object sender, System.Windows.DragEventArgs e)
     {
-        if (!e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop)) return;
+        if (IsRoomBusy || !e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop)) return;
         FileDropBg.Background = new SolidColorBrush(MediaColor.FromRgb(230, 248, 243));
         FileDropDash.Stroke = new SolidColorBrush(MediaColor.FromRgb(0, 179, 134));
     }
@@ -944,6 +1008,11 @@ public partial class MainWindow : Window
     private void OnFileDropZoneDrop(object sender, System.Windows.DragEventArgs e)
     {
         ResetFileDropVisual();
+        if (!GuardNotRoomBusy("正在切换房间，请稍后再发送文件"))
+        {
+            e.Handled = true;
+            return;
+        }
         if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is string[] dropped && dropped.Length > 0)
         {
             DispatchFilesToSend(dropped, promptWhenMultipleTargets: true);
@@ -1457,18 +1526,41 @@ public partial class MainWindow : Window
         base.OnClosing(e);
     }
 
-    private void OnReconnectClick(object sender, RoutedEventArgs e) => ReconnectClicked?.Invoke();
-    private void OnTogglePauseClick(object sender, RoutedEventArgs e) => TogglePauseClicked?.Invoke();
-    private void OnResumeClipboardSyncClick(object sender, RoutedEventArgs e) => SyncEnabledChanged?.Invoke(true);
+    private void OnReconnectClick(object sender, RoutedEventArgs e)
+    {
+        if (!GuardNotRoomBusy()) return;
+        ReconnectClicked?.Invoke();
+    }
+
+    private void OnTogglePauseClick(object sender, RoutedEventArgs e)
+    {
+        if (!GuardNotRoomBusy()) return;
+        TogglePauseClicked?.Invoke();
+    }
+
+    private void OnResumeClipboardSyncClick(object sender, RoutedEventArgs e)
+    {
+        if (!GuardNotRoomBusy()) return;
+        SyncEnabledChanged?.Invoke(true);
+    }
 
     private void OnRoomClipboardSyncChanged(object sender, RoutedEventArgs e)
     {
         if (!IsInitialized || _loadingSettingsForm || RoomClipboardSyncCheck is null) return;
+        if (!GuardNotRoomBusy())
+        {
+            var prev = _loadingSettingsForm;
+            _loadingSettingsForm = true;
+            RoomClipboardSyncCheck.IsChecked = _settings.SyncEnabled;
+            _loadingSettingsForm = prev;
+            return;
+        }
         SyncEnabledChanged?.Invoke(RoomClipboardSyncCheck.IsChecked == true);
     }
 
     private void OnCreateNewRoomClick(object sender, RoutedEventArgs e)
     {
+        if (!GuardNotRoomBusy()) return;
         var pickName = PickRandomRoomNameHandler ?? RoomNameGenerator.Generate;
         var checkName = CheckNewRoomNameAvailableHandler ?? ((_, _) => Task.FromResult((true, (string?)null)));
         var dialog = new CreateRoomWindow(pickName, checkName) { Owner = this };
@@ -1478,6 +1570,7 @@ public partial class MainWindow : Window
 
     private void OnDirectJoinRoomClick(object sender, RoutedEventArgs e)
     {
+        if (!GuardNotRoomBusy()) return;
         var dialog = new DirectJoinRoomWindow { Owner = this };
         if (dialog.ShowDialog() == true && !string.IsNullOrWhiteSpace(dialog.RoomPassword))
             DirectJoinRoomRequested?.Invoke(dialog.RoomPassword, dialog.FilesOnly);
@@ -1485,6 +1578,7 @@ public partial class MainWindow : Window
 
     private async void OnLobbyRoomActionClick(object sender, RoutedEventArgs e)
     {
+        if (!GuardNotRoomBusy()) return;
         if (sender is not FrameworkElement { Tag: LobbyRoomDisplayItem room }) return;
 
         if (room.CanDirectConnectLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0 && !string.IsNullOrWhiteSpace(room.LanDeviceId))
@@ -1512,8 +1606,10 @@ public partial class MainWindow : Window
         string? fallbackError = null;
         if (remembered is not null && !string.IsNullOrWhiteSpace(remembered.SyncKey))
         {
-            if (_autoJoiningLobbyRoom) return;
+            if (IsRoomBusy) return;
             _autoJoiningLobbyRoom = true;
+            _autoJoinBannerText = $"正在验证并进入房间「{room.RoomName}」...";
+            ApplyRoomBusyUiState();
             ShowNotice($"正在直接进入已记住的房间「{room.RoomName}」...");
             try
             {
@@ -1550,6 +1646,8 @@ public partial class MainWindow : Window
             finally
             {
                 _autoJoiningLobbyRoom = false;
+                _autoJoinBannerText = null;
+                ApplyRoomBusyUiState();
             }
         }
 
@@ -1641,6 +1739,7 @@ public partial class MainWindow : Window
                 delBtn.Click += (_, args) =>
                 {
                     args.Handled = true;
+                    if (!GuardNotRoomBusy()) return;
                     DeleteSavedRoomRequested?.Invoke(gidToDelete);
                 };
                 row.Children.Add(delBtn);
@@ -1676,7 +1775,11 @@ public partial class MainWindow : Window
             if (!isCurrent)
             {
                 var targetRoom = saved;
-                chipBtn.Click += (_, _) => SwitchSavedRoomRequested?.Invoke(targetRoom);
+                chipBtn.Click += (_, _) =>
+                {
+                    if (!GuardNotRoomBusy()) return;
+                    SwitchSavedRoomRequested?.Invoke(targetRoom);
+                };
             }
             SavedRoomsPanel.Children.Add(chipBtn);
         }
@@ -1726,6 +1829,7 @@ public partial class MainWindow : Window
 
     private void OnCopySyncKeyClick(object sender, RoutedEventArgs e)
     {
+        if (!GuardNotRoomBusy()) return;
         if (string.IsNullOrWhiteSpace(_settings.SyncKey)) return;
         CopyPairingTextRequested?.Invoke(_settings.SyncKey, "已复制房间密码");
     }
@@ -1746,6 +1850,7 @@ public partial class MainWindow : Window
 
     private void OnCopyPairingUriClick(object sender, RoutedEventArgs e)
     {
+        if (!GuardNotRoomBusy()) return;
         if (string.IsNullOrWhiteSpace(_currentPairingUri)) return;
         CopyPairingTextRequested?.Invoke(_currentPairingUri, "已复制房间链接");
     }
@@ -1820,6 +1925,7 @@ public partial class MainWindow : Window
 
     private void OnSaveSettingsClick(object sender, RoutedEventArgs e)
     {
+        if (!GuardNotRoomBusy("正在切换房间，请稍后再保存设置")) return;
         var relayEnabled = RelayEnabledCheck.IsChecked == true;
         var relayUrl = RelayUrlBox.Text.Trim();
         if (relayEnabled && !RelayUrlNormalizer.TryNormalize(relayUrl, out _, out var relayErr))

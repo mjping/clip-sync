@@ -19,6 +19,13 @@ class LobbyRoomAdapter(
     private val onActionClick: (LobbyRoomItem) -> Unit
 ) : ListAdapter<LobbyRoomItem, LobbyRoomAdapter.VH>(Diff) {
 
+    var actionsEnabled: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            notifyDataSetChanged()
+        }
+
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val binding = ItemLobbyRoomBinding.inflate(LayoutInflater.from(parent.context), parent, false)
         return VH(binding)
@@ -53,7 +60,9 @@ class LobbyRoomAdapter(
                     tvLobbyRoomCurrentBadge.visibility = View.GONE
                     btnLobbyRoomAction.visibility = View.VISIBLE
                     btnLobbyRoomAction.text = "直连"
-                    btnLobbyRoomAction.setOnClickListener { onActionClick(item) }
+                    btnLobbyRoomAction.isEnabled = actionsEnabled
+                    btnLobbyRoomAction.alpha = if (actionsEnabled) 1f else 0.45f
+                    btnLobbyRoomAction.setOnClickListener { if (actionsEnabled) onActionClick(item) }
                 }
                 item.isCurrentRoom -> {
                     tvLobbyRoomCurrentBadge.visibility = View.VISIBLE
@@ -64,7 +73,9 @@ class LobbyRoomAdapter(
                     tvLobbyRoomCurrentBadge.visibility = View.GONE
                     btnLobbyRoomAction.visibility = View.VISIBLE
                     btnLobbyRoomAction.text = if (item.isRememberedRoom) "直接进入" else "输入密码"
-                    btnLobbyRoomAction.setOnClickListener { onActionClick(item) }
+                    btnLobbyRoomAction.isEnabled = actionsEnabled
+                    btnLobbyRoomAction.alpha = if (actionsEnabled) 1f else 0.45f
+                    btnLobbyRoomAction.setOnClickListener { if (actionsEnabled) onActionClick(item) }
                 }
             }
         }

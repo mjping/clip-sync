@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
@@ -200,6 +201,14 @@ class HybridSyncEngine(
     private val _isScanningLan = MutableStateFlow(false)
     val isScanningLan: StateFlow<Boolean> = _isScanningLan.asStateFlow()
 
+    private val _switchingRoomLabel = MutableStateFlow<String?>(null)
+    val switchingRoomLabel: StateFlow<String?> = _switchingRoomLabel.asStateFlow()
+    val isSwitchingRoom: Boolean get() = _switchingRoomLabel.value != null
+
+    private val roomSwitchMutex = Mutex()
+    @Volatile
+    private var initialConnectDeferred: CompletableDeferred<Unit>? = null
+
     private val rawScannedDevices = ConcurrentHashMap<String, ScannedLanDevice>()
     private val lobbyGate = Any()
     private var relayLobbyRooms: List<LobbyRoomInfo> = emptyList()
@@ -240,9 +249,13 @@ class HybridSyncEngine(
     fun applyConfigAndRestart(config: AppConfig) {
         stopClientsOnly()
 
+        val settled = CompletableDeferred<Unit>()
+        initialConnectDeferred = settled
+
         if (config.syncKey.isBlank()) {
             keys = null
             _status.value = SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫码、输入配对口令或选择局域网设备", "")
+            settled.complete(Unit)
             return
         }
 
@@ -250,6 +263,7 @@ class HybridSyncEngine(
         if (derived == null) {
             keys = null
             _status.value = SyncStatusSnapshot(StatusLevel.Error, "配对口令无效", "请重新扫码或输入配对口令", "")
+            settled.complete(Unit)
             return
         }
         keys = derived
@@ -267,6 +281,8 @@ class HybridSyncEngine(
             )
             relayClient = client
             client.start()
+        } else {
+            settled.complete(Unit)
         }
 
         // Immediately try user's selected LAN endpoint if configured
@@ -278,6 +294,39 @@ class HybridSyncEngine(
         emitStatus()
         emitDiscoveredDevices()
         refreshLobbyRooms()
+    }
+
+    suspend fun awaitInitialConnectSettled(timeoutMs: Long = 4_000L) {
+        val waiter = initialConnectDeferred ?: return
+        withTimeoutOrNull(timeoutMs) { waiter.await() }
+    }
+
+    /**
+     * 互斥执行房间切换或配置重连：执行期间锁定外部并发操作，并等待首轮中转认证/连接收敛（有界超时，避免断网死等）。
+     */
+    suspend fun runRoomSwitchExclusive(
+        label: String,
+        waitForConnect: Boolean = true,
+        block: suspend () -> Unit
+    ): Boolean {
+        if (!roomSwitchMutex.tryLock()) return false
+        _switchingRoomLabel.value = label
+        try {
+            block()
+            if (waitForConnect) {
+                awaitInitialConnectSettled()
+            }
+            return true
+        } finally {
+            _switchingRoomLabel.value = null
+            roomSwitchMutex.unlock()
+        }
+    }
+
+    fun updateSwitchingRoomLabel(label: String) {
+        if (_switchingRoomLabel.value != null) {
+            _switchingRoomLabel.value = label
+        }
     }
 
     fun scanLanDevices() {
@@ -597,9 +646,14 @@ class HybridSyncEngine(
                     relayToken = secrets.relayToken.trim().ifBlank { config.relayToken },
                     lanHint = device.endpoint
                 )
-            configStore.save(updated)
-            configStore.saveLastLanEndpoint(device.endpoint)
-            applyConfigAndRestart(updated)
+            val ran = runRoomSwitchExclusive("正在接入房间「${updated.roomName}」...") {
+                configStore.save(updated)
+                configStore.saveLastLanEndpoint(device.endpoint)
+                applyConfigAndRestart(updated)
+            }
+            if (!ran) {
+                throw IllegalStateException("正在切换房间，请稍候再试")
+            }
             secrets
         }
     }
@@ -622,6 +676,7 @@ class HybridSyncEngine(
     }
 
     fun triggerReconnectAndProbe(forceAbortPending: Boolean = true) {
+        if (isSwitchingRoom) return
         relayClient?.triggerImmediateReconnect(abortInFlightHandshake = forceAbortPending)
         lanClients.values.forEach { it.triggerImmediateReconnect(abortInFlightHandshake = forceAbortPending) }
         emitStatus()
@@ -629,7 +684,7 @@ class HybridSyncEngine(
 
     fun publishLocalCapture(captured: LocalCapturedClip) {
         val config = configStore.current
-        if (!config.syncEnabled || keys == null) return
+        if (isSwitchingRoom || !config.syncEnabled || keys == null) return
         clipboardController.recordHandledClipSha(captured.sha256Hex)
         scope.launch { publishLocalCaptureSuspend(captured) }
     }
@@ -642,6 +697,10 @@ class HybridSyncEngine(
         targetDeviceName: String? = null,
         onResult: ((String?) -> Unit)? = null
     ) {
+        if (isSwitchingRoom) {
+            onResult?.invoke("正在切换房间，请稍后再发送文件")
+            return
+        }
         scope.launch {
             val err = fileStreamManager.sendFile(source, targetDeviceId, targetDeviceName)
             onResult?.invoke(err)
@@ -655,8 +714,16 @@ class HybridSyncEngine(
         onError: ((String) -> Unit)? = null
     ) {
         if (sources.isEmpty()) return
+        if (isSwitchingRoom) {
+            onError?.invoke("正在切换房间，请稍后再发送文件")
+            return
+        }
         scope.launch {
             for (source in sources) {
+                if (isSwitchingRoom) {
+                    onError?.invoke("正在切换房间，已中止后续文件发送")
+                    break
+                }
                 val err = fileStreamManager.sendFile(source, targetDeviceId, targetDeviceName)
                 if (err != null) onError?.invoke(err)
             }
@@ -667,8 +734,10 @@ class HybridSyncEngine(
         source: LocalFileSource,
         targetDeviceId: String? = null,
         targetDeviceName: String? = null
-    ): String? =
-        fileStreamManager.sendFile(source, targetDeviceId, targetDeviceName)
+    ): String? {
+        if (isSwitchingRoom) return "正在切换房间，请稍后再发送文件"
+        return fileStreamManager.sendFile(source, targetDeviceId, targetDeviceName)
+    }
 
     private fun buildOnlineFileTargets(): List<FileTargetDevice> {
         val localDeviceId = configStore.current.deviceId
@@ -1060,7 +1129,10 @@ class HybridSyncEngine(
             getLatestLocalMeta = {
                 synchronized(latestGate) { Pair(latestEnvelope?.eventId, latestEnvelope?.ts ?: 0L) }
             },
-            onStateChanged = { _, _ ->
+            onStateChanged = { state, _ ->
+                if (!isLanDirect && (state == WsClientState.AuthFailed || state == WsClientState.Reconnecting)) {
+                    initialConnectDeferred?.complete(Unit)
+                }
                 emitStatus()
                 emitDiscoveredDevices()
             },
@@ -1082,6 +1154,7 @@ class HybridSyncEngine(
                             authOk.roomVisible
                         )
                     }
+                    initialConnectDeferred?.complete(Unit)
                     refreshLobbyRooms()
                 }
                 handleAuthenticated(client, authOk, config, isLanDirect, transportLabel)
@@ -1563,6 +1636,7 @@ class HybridSyncEngine(
     }
 
     private fun stopClientsOnly() {
+        initialConnectDeferred?.complete(Unit)
         fileStreamManager.cancelAllAndCleanup()
         relayClient?.stop()
         relayClient = null

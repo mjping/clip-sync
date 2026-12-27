@@ -685,7 +685,8 @@
                                 </StackPanel>
 
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                    <Button Content="选择文件"
+                                    <Button x:Name="SelectFilesButton"
+                                            Content="选择文件"
                                             Style="{StaticResource PrimaryButton}"
                                             Height="34"
                                             FontSize="12.5"
@@ -973,14 +974,16 @@
                             <StackPanel>
                                 <DockPanel Margin="0,0,0,12">
                                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                        <Button Content="密码进房"
+                                        <Button x:Name="DirectJoinRoomButton"
+                                                Content="密码进房"
                                                 Style="{StaticResource SubtleActionButton}"
                                                 Height="30"
                                                 FontSize="12"
                                                 Padding="11,0"
                                                 Margin="0,0,7,0"
                                                 Click="OnDirectJoinRoomClick"/>
-                                        <Button Content="新建房间"
+                                        <Button x:Name="CreateNewRoomButton"
+                                                Content="新建房间"
                                                 Style="{StaticResource PillButton}"
                                                 Height="30"
                                                 FontSize="12"
@@ -990,6 +993,32 @@
                                     <TextBlock Text="当前房间" FontSize="15" FontWeight="SemiBold"
                                                VerticalAlignment="Center" Foreground="{StaticResource TextPrimaryBrush}"/>
                                 </DockPanel>
+
+                                <!-- Switching Room Progress Banner -->
+                                <Border x:Name="RoomSwitchingBanner"
+                                        Visibility="Collapsed"
+                                        Background="#EBF5FF"
+                                        BorderBrush="#BFDBFE"
+                                        BorderThickness="1"
+                                        CornerRadius="9"
+                                        Padding="11,8"
+                                        Margin="0,0,0,10">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="&#xE895;"
+                                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                   FontSize="12"
+                                                   Foreground="#1D4ED8"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0,0,7,0"/>
+                                        <TextBlock x:Name="RoomSwitchingBannerText"
+                                                   Text="正在切换房间，请稍候..."
+                                                   FontSize="12"
+                                                   FontWeight="Medium"
+                                                   Foreground="#1D4ED8"
+                                                   VerticalAlignment="Center"
+                                                   TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
 
                                 <!-- Room Properties (Immutable After Creation) -->
                                 <Border Background="#F4F6FA" CornerRadius="10" Padding="13,11" Margin="0,0,0,10">
@@ -1342,7 +1371,8 @@
                                     <TextBlock Text="二维码包含当前房间密码，请勿分享给陌生人"
                                                FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"
                                                TextWrapping="Wrap" LineHeight="18" Margin="0,0,0,12"/>
-                                    <Button Content="复制房间链接" Style="{StaticResource PillButton}"
+                                    <Button x:Name="CopyPairingUriButton"
+                                            Content="复制房间链接" Style="{StaticResource PillButton}"
                                             HorizontalAlignment="Left" Click="OnCopyPairingUriClick"/>
                                 </StackPanel>
                             </Grid>
@@ -2121,7 +2151,8 @@
                             BorderThickness="1"
                             CornerRadius="12"
                             Padding="14,10">
-                        <Button Content="保存并重连"
+                        <Button x:Name="SaveSettingsButton"
+                                Content="保存并重连"
                                 Style="{StaticResource PrimaryButton}"
                                 Height="36"
                                 FontSize="13"

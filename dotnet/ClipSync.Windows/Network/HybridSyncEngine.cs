@@ -170,6 +170,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private readonly Lock _lobbyGate = new();
     private readonly Func<PairApprovalRequest, CancellationToken, Task<bool>>? _pairApprovalHandler;
     private readonly Func<IReadOnlyList<SavedRoom>>? _getSavedRooms;
+    private readonly TaskCompletionSource<bool> _initialConnectSettledTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _refreshingLobby;
     private int _pendingLobbyRefresh;
 
@@ -293,7 +294,12 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 GetLatestMetaTuple,
                 () => (_roomName, _roomVisibleInLobby),
                 bypassSystemProxy: _settings.RelayBypassSystemProxy);
-            _relayClient.StateChanged += (_, _) => EmitStatus();
+            _relayClient.StateChanged += (state, _) =>
+            {
+                if (state is WsClientState.AuthFailed or WsClientState.Reconnecting)
+                    _initialConnectSettledTcs.TrySetResult(true);
+                EmitStatus();
+            };
             _relayClient.PeersChanged += peers =>
             {
                 _fileTransferManager?.OnRelayPeersUpdated(peers);
@@ -321,6 +327,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                         _ = _udpDiscovery.BroadcastAnnounceNowAsync();
                     EmitLobbyRooms();
                 }
+                _initialConnectSettledTcs.TrySetResult(true);
                 _ = HandleAuthenticatedAsync(_relayClient, authOk, isLanDirect: false, transportLabel: "中转");
                 _ = RefreshLobbyRoomsAsync();
             };
@@ -345,12 +352,36 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _relayClient.FileCancelReceived += cancel => _fileTransferManager?.HandleIncomingCancel(cancel);
             _relayClient.Start();
         }
+        else
+        {
+            _initialConnectSettledTcs.TrySetResult(true);
+        }
 
         NetworkChange.NetworkAddressChanged += OnOsNetworkChanged;
         NetworkChange.NetworkAvailabilityChanged += OnOsNetworkAvailabilityChanged;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
         EmitStatus();
+    }
+
+    /// <summary>
+    /// 等待本轮引擎启动后的首轮中转认证/连接尝试收敛（成功、失败或超时），避免切房尚未完成就提前解锁交互。
+    /// </summary>
+    public async Task WaitForInitialConnectSettledAsync(int timeoutMs = 4_000, CancellationToken ct = default)
+    {
+        if (_disposed || _initialConnectSettledTcs.Task.IsCompleted) return;
+        try
+        {
+            await _initialConnectSettledTcs.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs), ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // Bounded wait so offline/blackhole networks never deadlock the UI.
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled cleanly.
+        }
     }
 
     public void SetSyncEnabled(bool enabled)
@@ -1715,6 +1746,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _initialConnectSettledTcs.TrySetResult(false);
 
         NetworkChange.NetworkAddressChanged -= OnOsNetworkChanged;
         NetworkChange.NetworkAvailabilityChanged -= OnOsNetworkAvailabilityChanged;

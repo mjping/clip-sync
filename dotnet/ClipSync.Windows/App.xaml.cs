@@ -22,6 +22,7 @@ public partial class App : System.Windows.Application
     private GlobalShortcutHost? _shortcutHost;
     private TrayIconHost? _trayIcon;
     private CancellationTokenSource? _outboundPairCts;
+    private bool _isSwitchingRoom;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -73,7 +74,11 @@ public partial class App : System.Windows.Application
         _loopGuard = new LoopGuard(windowMs: 1_200);
 
         _mainWindow = new MainWindow(_settings, _historyDb);
-        _mainWindow.ReconnectClicked += () => _syncEngine?.TriggerReconnectNow();
+        _mainWindow.ReconnectClicked += () =>
+        {
+            if (!GuardNotSwitchingRoom()) return;
+            _syncEngine?.TriggerReconnectNow();
+        };
         _mainWindow.TogglePauseClicked += TogglePause;
         _mainWindow.SyncEnabledChanged += SetSyncEnabled;
         _mainWindow.SettingsSaved += OnSettingsSaved;
@@ -152,14 +157,18 @@ public partial class App : System.Windows.Application
         _trayIcon = new TrayIconHost(_settings.AutoStart);
         _trayIcon.OpenRequested += ShowMainWindow;
         _trayIcon.TogglePauseRequested += TogglePause;
-        _trayIcon.ReconnectRequested += () => _syncEngine?.TriggerReconnectNow();
+        _trayIcon.ReconnectRequested += () =>
+        {
+            if (!GuardNotSwitchingRoom()) return;
+            _syncEngine?.TriggerReconnectNow();
+        };
         _trayIcon.AutoStartToggled += enabled => OnAutoStartChanged(enabled, reloadForm: true);
         _trayIcon.ExitRequested += () => _ = ShutdownCleanlyAsync();
 
         _clipboardMonitor = new Win32ClipboardMonitor(Dispatcher, _loopGuard);
         _clipboardMonitor.ClipboardCaptured += captured =>
         {
-            if (_syncEngine is not null)
+            if (!_isSwitchingRoom && _syncEngine is not null)
                 _ = _syncEngine.PublishLocalCaptureAsync(captured);
         };
         _clipboardMonitor.ClipboardWarning += msg => _mainWindow.ShowNotice(msg);
@@ -268,6 +277,7 @@ public partial class App : System.Windows.Application
 
     private async Task ConnectOrPairLanDeviceAsync(DiscoveredLanDevice device)
     {
+        if (!GuardNotSwitchingRoom()) return;
         if (_syncEngine is null) return;
         if (device.WsPort <= 0)
         {
@@ -313,12 +323,14 @@ public partial class App : System.Windows.Application
             updated.RelayUrl = string.IsNullOrWhiteSpace(incomingRelayUrl) ? _settings.RelayUrl : incomingRelayUrl;
             updated.RelayToken = string.IsNullOrWhiteSpace(secrets.RelayToken) ? _settings.RelayToken : secrets.RelayToken;
 
-            _settings = updated;
-            AppSettingsStore.Save(_settings);
-            _mainWindow?.LoadSettingsIntoForm(_settings);
-
-            await RestartSyncEngineAsync().ConfigureAwait(true);
-            _syncEngine?.ConnectOutboundLanPeer(device.DeviceId, device.Host, device.WsPort);
+            await RunExclusiveRoomSwitchAsync($"正在接入房间「{updated.RoomName}」...", async () =>
+            {
+                _settings = updated;
+                AppSettingsStore.Save(_settings);
+                _mainWindow?.LoadSettingsIntoForm(_settings);
+                await RestartSyncEngineAsync().ConfigureAwait(true);
+                _syncEngine?.ConnectOutboundLanPeer(device.DeviceId, device.Host, device.WsPort);
+            }).ConfigureAwait(true);
             _mainWindow?.ShowNotice($"已与 {device.DeviceName} 配对成功并建立连接");
         }
         catch (OperationCanceledException)
@@ -335,6 +347,7 @@ public partial class App : System.Windows.Application
 
     private async Task DisconnectLanDeviceAsync(string deviceId)
     {
+        if (!GuardNotSwitchingRoom()) return;
         if (_syncEngine is null) return;
         await _syncEngine.DisconnectLanDeviceAsync(deviceId).ConfigureAwait(true);
         _mainWindow?.ShowNotice("已断开该局域网设备连接");
@@ -442,39 +455,48 @@ public partial class App : System.Windows.Application
 
     private async void OnSettingsSaved(AppSettings updated)
     {
+        if (!GuardNotSwitchingRoom("正在切换房间，请稍后再保存设置")) return;
+
         var shortcutChanged =
             updated.TakeOverSystemWinV != _settings.TakeOverSystemWinV ||
             !string.Equals(updated.AlternatePopupShortcut, _settings.AlternatePopupShortcut, StringComparison.OrdinalIgnoreCase);
 
-        AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, relayBypassProxy={updated.RelayBypassSystemProxy}, takeOverWinV={updated.TakeOverSystemWinV}, altShortcut={updated.AlternatePopupShortcut}");
-        _settings = updated;
-        AutoStartHelper.SetEnabled(_settings.AutoStart);
-        AppSettingsStore.Save(_settings);
-        _trayIcon?.SetAutoStart(_settings.AutoStart);
-        _mainWindow?.LoadSettingsIntoForm(_settings);
-
-        if (shortcutChanged && _shortcutHost is not null)
+        await RunExclusiveRoomSwitchAsync("正在应用设置并重新连接...", async () =>
         {
-            var res = await _shortcutHost.ApplyConfigurationAsync(
-                _settings.TakeOverSystemWinV,
-                _settings.AlternatePopupShortcut,
-                allowExplorerRestart: true,
-                onExplorerRestarted: () => Dispatcher.Invoke(() => _trayIcon?.RefreshAfterExplorerRestart())).ConfigureAwait(true);
-            if (res.ErrorMessage is not null)
-                _mainWindow?.ShowNotice(res.ErrorMessage);
-        }
+            AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, relayBypassProxy={updated.RelayBypassSystemProxy}, takeOverWinV={updated.TakeOverSystemWinV}, altShortcut={updated.AlternatePopupShortcut}");
+            _settings = updated;
+            AutoStartHelper.SetEnabled(_settings.AutoStart);
+            AppSettingsStore.Save(_settings);
+            _trayIcon?.SetAutoStart(_settings.AutoStart);
+            _mainWindow?.LoadSettingsIntoForm(_settings);
 
-        await RestartSyncEngineAsync().ConfigureAwait(true);
+            if (shortcutChanged && _shortcutHost is not null)
+            {
+                var res = await _shortcutHost.ApplyConfigurationAsync(
+                    _settings.TakeOverSystemWinV,
+                    _settings.AlternatePopupShortcut,
+                    allowExplorerRestart: true,
+                    onExplorerRestarted: () => Dispatcher.Invoke(() => _trayIcon?.RefreshAfterExplorerRestart())).ConfigureAwait(true);
+                if (res.ErrorMessage is not null)
+                    _mainWindow?.ShowNotice(res.ErrorMessage);
+            }
+
+            await RestartSyncEngineAsync().ConfigureAwait(true);
+        }).ConfigureAwait(true);
     }
 
     private async void OnCreateRoomCompleted(string roomName, string password, bool visibleInLobby)
     {
-        _settings.UpsertCurrentRoomIntoSaved();
-        _settings = _settings.WithSyncKey(password, roomName, visibleInLobby);
-        AppSettingsStore.Save(_settings);
-        _mainWindow?.LoadPairingSettings(_settings);
-        await RestartSyncEngineAsync().ConfigureAwait(true);
-        _mainWindow?.ShowNotice($"已新建并进入房间「{_settings.RoomName}」");
+        var ok = await RunExclusiveRoomSwitchAsync($"正在创建并进入房间「{roomName}」...", async () =>
+        {
+            _settings.UpsertCurrentRoomIntoSaved();
+            _settings = _settings.WithSyncKey(password, roomName, visibleInLobby);
+            AppSettingsStore.Save(_settings);
+            _mainWindow?.LoadPairingSettings(_settings);
+            await RestartSyncEngineAsync().ConfigureAwait(true);
+        }).ConfigureAwait(true);
+        if (ok)
+            _mainWindow?.ShowNotice($"已新建并进入房间「{_settings.RoomName}」");
     }
 
     private async void OnDirectJoinRoomRequested(string password, bool filesOnly)
@@ -486,36 +508,49 @@ public partial class App : System.Windows.Application
         try { targetGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(key).GroupId; }
         catch { return; }
 
-        _settings.UpsertCurrentRoomIntoSaved();
-        var existingSaved = _settings.SavedRooms.FirstOrDefault(r =>
-            string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
-        var initialName = existingSaved is not null && !string.IsNullOrWhiteSpace(existingSaved.RoomName)
-            ? existingSaved.RoomName
-            : (_syncEngine?.PickUniqueRandomRoomName(_settings.SavedRooms) ?? RoomNameGenerator.Generate());
-        var visible = existingSaved?.VisibleInLobby ?? false;
+        var ok = await RunExclusiveRoomSwitchAsync("正在切换并连接目标房间...", async () =>
+        {
+            _settings.UpsertCurrentRoomIntoSaved();
+            var existingSaved = _settings.SavedRooms.FirstOrDefault(r =>
+                string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
+            var initialName = existingSaved is not null && !string.IsNullOrWhiteSpace(existingSaved.RoomName)
+                ? existingSaved.RoomName
+                : (_syncEngine?.PickUniqueRandomRoomName(_settings.SavedRooms) ?? RoomNameGenerator.Generate());
+            var visible = existingSaved?.VisibleInLobby ?? false;
 
-        _settings = _settings.WithSyncKey(key, initialName, visible);
-        _settings.SyncEnabled = !filesOnly;
-        AppSettingsStore.Save(_settings);
-        _mainWindow?.LoadPairingSettings(_settings);
-        await RestartSyncEngineAsync().ConfigureAwait(true);
-        _mainWindow?.ShowNotice(filesOnly
-            ? $"已进入房间「{_settings.RoomName}」（已临时关闭剪贴板，仅传文件）"
-            : $"已进入房间「{_settings.RoomName}」");
+            _settings = _settings.WithSyncKey(key, initialName, visible);
+            _settings.SyncEnabled = !filesOnly;
+            AppSettingsStore.Save(_settings);
+            _mainWindow?.LoadPairingSettings(_settings);
+            await RestartSyncEngineAsync().ConfigureAwait(true);
+        }).ConfigureAwait(true);
+
+        if (ok)
+        {
+            _mainWindow?.ShowNotice(filesOnly
+                ? $"已进入房间「{_settings.RoomName}」（已临时关闭剪贴板，仅传文件）"
+                : $"已进入房间「{_settings.RoomName}」");
+        }
     }
 
     private async void OnSwitchSavedRoomRequested(SavedRoom room)
     {
         if (string.IsNullOrWhiteSpace(room.SyncKey)) return;
-        _settings = _settings.WithSyncKey(room.SyncKey, room.RoomName, room.VisibleInLobby);
-        AppSettingsStore.Save(_settings);
-        _mainWindow?.LoadPairingSettings(_settings);
-        await RestartSyncEngineAsync().ConfigureAwait(true);
-        _mainWindow?.ShowNotice($"已切换到房间「{_settings.RoomName}」");
+        var label = string.IsNullOrWhiteSpace(room.RoomName) ? "目标房间" : room.RoomName;
+        var ok = await RunExclusiveRoomSwitchAsync($"正在切换到房间「{label}」...", async () =>
+        {
+            _settings = _settings.WithSyncKey(room.SyncKey, room.RoomName, room.VisibleInLobby);
+            AppSettingsStore.Save(_settings);
+            _mainWindow?.LoadPairingSettings(_settings);
+            await RestartSyncEngineAsync().ConfigureAwait(true);
+        }).ConfigureAwait(true);
+        if (ok)
+            _mainWindow?.ShowNotice($"已切换到房间「{_settings.RoomName}」");
     }
 
     private void OnDeleteSavedRoomRequested(string groupId)
     {
+        if (!GuardNotSwitchingRoom()) return;
         if (!_settings.RemoveSavedRoom(groupId)) return;
         AppSettingsStore.Save(_settings);
         _mainWindow?.LoadPairingSettings(_settings);
@@ -525,28 +560,66 @@ public partial class App : System.Windows.Application
 
     private async void OnJoinLobbyRoomRequested(LobbyRoomDisplayItem room, string verifiedPassword, bool filesOnly)
     {
-        _settings.UpsertCurrentRoomIntoSaved();
-        string targetGid = string.Empty;
-        try { targetGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(verifiedPassword).GroupId; } catch { }
-        var existingSaved = string.IsNullOrWhiteSpace(targetGid)
-            ? null
-            : _settings.SavedRooms.FirstOrDefault(r => string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
-        var visible = existingSaved?.VisibleInLobby ?? true;
+        var ok = await RunExclusiveRoomSwitchAsync($"正在进入房间「{room.RoomName}」...", async () =>
+        {
+            _settings.UpsertCurrentRoomIntoSaved();
+            string targetGid = string.Empty;
+            try { targetGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(verifiedPassword).GroupId; } catch { }
+            var existingSaved = string.IsNullOrWhiteSpace(targetGid)
+                ? null
+                : _settings.SavedRooms.FirstOrDefault(r => string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
+            var visible = existingSaved?.VisibleInLobby ?? true;
 
-        _settings = _settings.WithSyncKey(verifiedPassword, room.RoomName, visibleInLobby: visible);
-        if (!string.IsNullOrWhiteSpace(room.PublicRoomId))
-            _settings.UpdateCurrentRoomPublicId(room.PublicRoomId);
-        _settings.SyncEnabled = !filesOnly;
-        AppSettingsStore.Save(_settings);
-        _mainWindow?.LoadPairingSettings(_settings);
-        await RestartSyncEngineAsync().ConfigureAwait(true);
+            _settings = _settings.WithSyncKey(verifiedPassword, room.RoomName, visibleInLobby: visible);
+            if (!string.IsNullOrWhiteSpace(room.PublicRoomId))
+                _settings.UpdateCurrentRoomPublicId(room.PublicRoomId);
+            _settings.SyncEnabled = !filesOnly;
+            AppSettingsStore.Save(_settings);
+            _mainWindow?.LoadPairingSettings(_settings);
+            await RestartSyncEngineAsync().ConfigureAwait(true);
 
-        if (room.HasLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0 && !string.IsNullOrWhiteSpace(room.LanDeviceId))
-            _syncEngine?.ConnectOutboundLanPeer(room.LanDeviceId, room.LanHost, room.LanWsPort);
+            if (room.HasLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0 && !string.IsNullOrWhiteSpace(room.LanDeviceId))
+                _syncEngine?.ConnectOutboundLanPeer(room.LanDeviceId, room.LanHost, room.LanWsPort);
+        }).ConfigureAwait(true);
 
-        _mainWindow?.ShowNotice(filesOnly
-            ? $"已进入房间「{room.RoomName}」（已临时关闭剪贴板，仅传文件）"
-            : $"已进入房间「{room.RoomName}」");
+        if (ok)
+        {
+            _mainWindow?.ShowNotice(filesOnly
+                ? $"已进入房间「{_settings.RoomName}」（已临时关闭剪贴板，仅传文件）"
+                : $"已进入房间「{_settings.RoomName}」");
+        }
+    }
+
+    private bool GuardNotSwitchingRoom(string? notice = null)
+    {
+        if (!_isSwitchingRoom) return true;
+        _mainWindow?.ShowNotice(notice ?? "正在切换房间，请稍候...");
+        return false;
+    }
+
+    private async Task<bool> RunExclusiveRoomSwitchAsync(string statusText, Func<Task> switchAction, bool waitForInitialConnect = true)
+    {
+        if (_isSwitchingRoom)
+        {
+            _mainWindow?.ShowNotice("正在切换房间，请稍候...");
+            return false;
+        }
+
+        _isSwitchingRoom = true;
+        _outboundPairCts?.Cancel();
+        _mainWindow?.SetRoomSwitchingState(true, statusText);
+        try
+        {
+            await switchAction().ConfigureAwait(true);
+            if (waitForInitialConnect && _syncEngine is not null)
+                await _syncEngine.WaitForInitialConnectSettledAsync(4_000).ConfigureAwait(true);
+            return true;
+        }
+        finally
+        {
+            _isSwitchingRoom = false;
+            _mainWindow?.SetRoomSwitchingState(false, null);
+        }
     }
 
     private async Task RestartSyncEngineAsync()
@@ -565,6 +638,7 @@ public partial class App : System.Windows.Application
 
     private void SetSyncEnabled(bool enabled)
     {
+        if (!GuardNotSwitchingRoom()) return;
         if (_settings.SyncEnabled == enabled) return;
         _settings.SyncEnabled = enabled;
         AppSettingsStore.Save(_settings);
@@ -576,6 +650,7 @@ public partial class App : System.Windows.Application
 
     private async Task SendFilesAsync(IReadOnlyList<string> paths, FileTargetDevice? target)
     {
+        if (!GuardNotSwitchingRoom("正在切换房间，请稍后再发送文件")) return;
         if (_syncEngine is null || paths.Count == 0) return;
 
         foreach (var path in paths)

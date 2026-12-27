@@ -117,7 +117,11 @@ class MainActivity : AppCompatActivity() {
             app.configStore.current.withScannedPairing(info)
         }.onSuccess { updated ->
             loadConnectionFields(updated)
-            savePairing(updated)
+            switchRoomAndNotify(
+                updated = updated,
+                switchingLabel = "正在扫码进入房间「${updated.roomName}」...",
+                successToast = { cfg -> "已进入房间「${cfg.roomName}」" }
+            )
         }.onFailure { err ->
             Toast.makeText(this, err.message ?: "无效的二维码", Toast.LENGTH_LONG).show()
         }
@@ -315,12 +319,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupButtons() {
         binding.btnReconnect.setOnClickListener {
+            if (!guardNotSwitchingRoom()) return@setOnClickListener
             app.syncEngine.triggerReconnectAndProbe()
             app.shizukuBridge.refreshAndBind()
             Toast.makeText(this, "正在重新连接...", Toast.LENGTH_SHORT).show()
         }
 
         binding.btnPushNow.setOnClickListener {
+            if (!guardNotSwitchingRoom("正在切换房间，请稍后再发送剪贴板")) return@setOnClickListener
             if (app.configStore.current.syncKey.isBlank()) {
                 selectTab(MainTab.PAIRING)
                 Toast.makeText(this, "请先扫码、输入配对口令或选择局域网设备", Toast.LENGTH_SHORT).show()
@@ -336,6 +342,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnPickFiles.setOnClickListener {
+            if (!guardNotSwitchingRoom("正在切换房间，请稍后再发送文件")) return@setOnClickListener
             if (app.configStore.current.syncKey.isBlank()) {
                 selectTab(MainTab.PAIRING)
                 Toast.makeText(this, "请先扫码、输入配对口令或选择局域网设备", Toast.LENGTH_SHORT).show()
@@ -382,23 +389,33 @@ class MainActivity : AppCompatActivity() {
         binding.chipRetentionForever.setOnClickListener { selectRetentionHours(0) }
 
         binding.btnScanLanDevices.setOnClickListener {
+            if (!guardNotSwitchingRoom()) return@setOnClickListener
             app.syncEngine.refreshLobbyRooms()
         }
 
         binding.btnResumeClipboardSync.setOnClickListener {
+            if (!guardNotSwitchingRoom()) return@setOnClickListener
             setClipboardSyncEnabled(true)
         }
 
         binding.btnCreateNewRoom.setOnClickListener {
+            if (!guardNotSwitchingRoom()) return@setOnClickListener
             showCreateRoomDialog()
         }
 
         binding.btnDirectJoinRoom.setOnClickListener {
+            if (!guardNotSwitchingRoom()) return@setOnClickListener
             showDirectJoinRoomDialog()
         }
 
         binding.switchRoomClipboardSync.setOnCheckedChangeListener { _, isChecked ->
             if (loadingSettingsUi) return@setOnCheckedChangeListener
+            if (!guardNotSwitchingRoom()) {
+                loadingSettingsUi = true
+                binding.switchRoomClipboardSync.isChecked = app.configStore.current.syncEnabled
+                loadingSettingsUi = false
+                return@setOnCheckedChangeListener
+            }
             setClipboardSyncEnabled(isChecked)
         }
 
@@ -417,6 +434,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnScanQr.setOnClickListener {
+            if (!guardNotSwitchingRoom()) return@setOnClickListener
             val opts = ScanOptions().apply {
                 setCaptureActivity(PortraitCaptureActivity::class.java)
                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -428,6 +446,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnSaveSettings.setOnClickListener {
+            if (!guardNotSwitchingRoom("正在切换房间，请稍后再保存设置")) return@setOnClickListener
             saveSettingsFromUi()
         }
 
@@ -481,6 +500,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCopySyncKey.setOnClickListener {
+            if (!guardNotSwitchingRoom()) return@setOnClickListener
             val key = app.configStore.current.syncKey
             if (key.isBlank()) return@setOnClickListener
             app.clipboardController.copyFromHistoryLocally(
@@ -592,6 +612,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sendSelectedUris(uris: List<Uri>) {
+        if (!guardNotSwitchingRoom("正在切换房间，请稍后再发送文件")) return
         val target = resolveSelectedFileTarget()
         val targetHint = target?.let { "给 ${it.deviceName} " }.orEmpty()
         Toast.makeText(
@@ -624,6 +645,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onLanDeviceActionClicked(device: ScannedLanDevice) {
+        if (!guardNotSwitchingRoom()) return
         when {
             device.isConnected -> {
                 app.syncEngine.disconnectLanDevice(device)
@@ -645,6 +667,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startInteractiveLanPairing(device: ScannedLanDevice) {
+        if (!guardNotSwitchingRoom()) return
         activePairJob?.cancel()
         val dialog = AlertDialog.Builder(this)
             .setTitle("正在请求配对 ${device.deviceName}")
@@ -941,8 +964,14 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             app.syncEngine.isScanningLan.collect { scanning ->
-                binding.btnScanLanDevices.isEnabled = !scanning
+                binding.btnScanLanDevices.isEnabled = !scanning && !app.syncEngine.isSwitchingRoom
                 binding.btnScanLanDevices.text = if (scanning) "刷新中..." else "刷新"
+            }
+        }
+
+        lifecycleScope.launch {
+            app.syncEngine.switchingRoomLabel.collect { label ->
+                applyRoomSwitchingUi(label)
             }
         }
 
@@ -1204,7 +1233,11 @@ class MainActivity : AppCompatActivity() {
                 val updated = app.configStore.current
                     .withUpsertedCurrentRoom()
                     .withPairingKey(pwd, newRoomName = name, visibleInLobby = visible)
-                savePairing(updated, toastMsg = "已新建并进入房间「${updated.roomName}」")
+                switchRoomAndNotify(
+                    updated = updated,
+                    switchingLabel = "正在创建并进入房间「${updated.roomName}」...",
+                    successToast = { cfg -> "已新建并进入房间「${cfg.roomName}」" }
+                )
             }
         }
     }
@@ -1284,9 +1317,12 @@ class MainActivity : AppCompatActivity() {
             val updated = cur.withUpsertedCurrentRoom()
                 .withPairingKey(pwd, newRoomName = initialName, visibleInLobby = visible)
                 .copy(syncEnabled = !filesOnly)
-            savePairing(
-                updated,
-                toastMsg = if (filesOnly) "已进入房间「${updated.roomName}」（仅传文件）" else "已进入房间「${updated.roomName}」"
+            switchRoomAndNotify(
+                updated = updated,
+                switchingLabel = "正在切换并连接目标房间...",
+                successToast = { cfg ->
+                    if (filesOnly) "已进入房间「${cfg.roomName}」（仅传文件）" else "已进入房间「${cfg.roomName}」"
+                }
             )
         }
     }
@@ -1309,6 +1345,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onLobbyRoomActionClicked(room: LobbyRoomItem) {
+        if (!guardNotSwitchingRoom()) return
         if (room.canDirectConnectLan && !room.lanHost.isNullOrBlank() && room.lanWsPort > 0 && !room.lanDeviceId.isNullOrBlank()) {
             val dev = ScannedLanDevice(
                 deviceId = room.lanDeviceId,
@@ -1329,39 +1366,57 @@ class MainActivity : AppCompatActivity() {
 
         val remembered = app.syncEngine.findMatchingSavedRoom(room)
         if (remembered != null && remembered.syncKey.trim().length >= 8) {
-            if (autoJoiningLobbyRoom) return
+            if (autoJoiningLobbyRoom || !guardNotSwitchingRoom()) return
             autoJoiningLobbyRoom = true
-            Toast.makeText(this, "正在直接进入已记住的房间「${room.roomName}」...", Toast.LENGTH_SHORT).show()
             lifecycleScope.launch {
+                var fallbackToDialogError: String? = null
+                var finalToast: String? = null
                 try {
-                    val res = app.syncEngine.verifyLobbyRoomPassword(room, remembered.syncKey)
-                    if (res.success) {
-                        val cur = app.configStore.current
-                        val lanEndpoint = if (room.hasLan && !room.lanHost.isNullOrBlank() && room.lanWsPort > 0) {
-                            "${room.lanHost}:${room.lanWsPort}"
-                        } else cur.lanHint
+                    val ran = app.syncEngine.runRoomSwitchExclusive(
+                        label = "正在验证并进入房间「${room.roomName}」...",
+                        waitForConnect = false
+                    ) {
+                        val res = app.syncEngine.verifyLobbyRoomPassword(room, remembered.syncKey)
+                        if (res.success) {
+                            app.syncEngine.updateSwitchingRoomLabel("正在切换到房间「${room.roomName}」...")
+                            val cur = app.configStore.current
+                            val lanEndpoint = if (room.hasLan && !room.lanHost.isNullOrBlank() && room.lanWsPort > 0) {
+                                "${room.lanHost}:${room.lanWsPort}"
+                            } else cur.lanHint
 
-                        val updated = cur.withUpsertedCurrentRoom()
-                            .withPairingKey(
-                                remembered.syncKey,
-                                newRoomName = room.roomName,
-                                visibleInLobby = remembered.visibleInLobby
-                            )
-                            .withCurrentRoomPublicId(room.publicRoomId)
-                            .copy(lanHint = lanEndpoint)
-                        if (lanEndpoint.isNotBlank()) app.configStore.saveLastLanEndpoint(lanEndpoint)
-                        savePairing(updated, toastMsg = "已直接进入房间「${room.roomName}」")
-                    } else {
-                        val err = res.errorMessage ?: "房间密码错误"
-                        if (err.contains("密码错误") || err.contains("不匹配")) {
-                            showJoinLobbyRoomDialog(room, initialError = "本地记住的密码已不匹配，请输入新密码")
-                        } else if (err.contains("已关闭") || err.contains("无人在线")) {
-                            val switched = app.configStore.current.withSwitchedSavedRoom(remembered)
-                            savePairing(switched, toastMsg = "已直接进入房间「${switched.roomName}」")
+                            val updated = cur.withUpsertedCurrentRoom()
+                                .withPairingKey(
+                                    remembered.syncKey,
+                                    newRoomName = room.roomName,
+                                    visibleInLobby = remembered.visibleInLobby
+                                )
+                                .withCurrentRoomPublicId(room.publicRoomId)
+                                .copy(lanHint = lanEndpoint)
+                            if (lanEndpoint.isNotBlank()) app.configStore.saveLastLanEndpoint(lanEndpoint)
+                            applyPairingWithoutToast(updated)
+                            app.syncEngine.awaitInitialConnectSettled()
+                            finalToast = "已直接进入房间「${app.configStore.current.roomName}」"
                         } else {
-                            Toast.makeText(this@MainActivity, "直接进入「${room.roomName}」失败：$err", Toast.LENGTH_LONG).show()
+                            val err = res.errorMessage ?: "房间密码错误"
+                            if (err.contains("密码错误") || err.contains("不匹配")) {
+                                fallbackToDialogError = "本地记住的密码已不匹配，请输入新密码"
+                            } else if (err.contains("已关闭") || err.contains("无人在线")) {
+                                app.syncEngine.updateSwitchingRoomLabel("正在切换到房间「${remembered.roomName}」...")
+                                val switched = app.configStore.current.withSwitchedSavedRoom(remembered)
+                                applyPairingWithoutToast(switched)
+                                app.syncEngine.awaitInitialConnectSettled()
+                                finalToast = "已直接进入房间「${app.configStore.current.roomName}」"
+                            } else {
+                                finalToast = "直接进入「${room.roomName}」失败：$err"
+                            }
                         }
                     }
+                    if (!ran) {
+                        Toast.makeText(this@MainActivity, "正在切换房间，请稍候...", Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                    fallbackToDialogError?.let { showJoinLobbyRoomDialog(room, initialError = it) }
+                    finalToast?.let { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() }
                 } finally {
                     autoJoiningLobbyRoom = false
                 }
@@ -1487,9 +1542,12 @@ class MainActivity : AppCompatActivity() {
                             lanHint = lanEndpoint
                         )
                     if (lanEndpoint.isNotBlank()) app.configStore.saveLastLanEndpoint(lanEndpoint)
-                    savePairing(
-                        updated,
-                        toastMsg = if (filesOnly) "已进入「${room.roomName}」（仅传文件）" else "已进入房间「${room.roomName}」"
+                    switchRoomAndNotify(
+                        updated = updated,
+                        switchingLabel = "正在进入房间「${room.roomName}」...",
+                        successToast = { cfg ->
+                            if (filesOnly) "已进入「${cfg.roomName}」（仅传文件）" else "已进入房间「${cfg.roomName}」"
+                        }
                     )
                 } else {
                     positiveBtn.isEnabled = true
@@ -1544,15 +1602,25 @@ class MainActivity : AppCompatActivity() {
                 ).apply { marginEnd = (6 * dp).toInt() }
 
                 if (!isCurrent) {
+                    val switchingNow = app.syncEngine.isSwitchingRoom
+                    isEnabled = !switchingNow
+                    alpha = if (switchingNow) 0.5f else 1f
                     setOnClickListener {
+                        if (!guardNotSwitchingRoom()) return@setOnClickListener
                         val switched = app.configStore.current.withSwitchedSavedRoom(saved)
-                        savePairing(switched, toastMsg = "已切换到房间「${switched.roomName}」")
+                        switchRoomAndNotify(
+                            updated = switched,
+                            switchingLabel = "正在切换到房间「${switched.roomName}」...",
+                            successToast = { cfg -> "已切换到房间「${cfg.roomName}」" }
+                        )
                     }
                     setOnLongClickListener {
+                        if (!guardNotSwitchingRoom()) return@setOnLongClickListener true
                         AlertDialog.Builder(this@MainActivity)
                             .setTitle("移除常用房间")
                             .setMessage("确定从「我的房间」移除「${saved.roomName}」？")
                             .setPositiveButton("移除") { _, _ ->
+                                if (!guardNotSwitchingRoom()) return@setPositiveButton
                                 val next = app.configStore.current.withoutSavedRoom(saved.groupId)
                                 app.configStore.save(next)
                                 loadRoomUi(next)
@@ -1604,12 +1672,69 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.getInsetsController(window, binding.root).hide(WindowInsetsCompat.Type.ime())
     }
 
-    private fun savePairing(updated: AppConfig, toastMsg: String = "已切换房间，正在连接…") {
+    private fun guardNotSwitchingRoom(msg: String = "正在切换房间，请稍候..."): Boolean {
+        if (!app.syncEngine.isSwitchingRoom) return true
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        return false
+    }
+
+    private fun applyRoomSwitchingUi(label: String?) {
+        val switching = !label.isNullOrBlank()
+        if (switching) {
+            binding.tvRoomSwitchingMessage.text = label
+            binding.bannerRoomSwitching.visibility = View.VISIBLE
+        } else {
+            binding.bannerRoomSwitching.visibility = View.GONE
+        }
+
+        val interactiveAlpha = if (switching) 0.45f else 1f
+        binding.btnDirectJoinRoom.isEnabled = !switching
+        binding.btnDirectJoinRoom.alpha = interactiveAlpha
+        binding.btnCreateNewRoom.isEnabled = !switching
+        binding.btnCreateNewRoom.alpha = interactiveAlpha
+        binding.btnCopySyncKey.isEnabled = !switching
+        binding.btnCopySyncKey.alpha = interactiveAlpha
+        binding.switchRoomClipboardSync.isEnabled = !switching
+        binding.switchSyncEnabled.isEnabled = !switching
+        binding.btnResumeClipboardSync.isEnabled = !switching
+        binding.btnScanQr.isEnabled = !switching
+        binding.btnScanQr.alpha = interactiveAlpha
+        binding.btnScanLanDevices.isEnabled = !switching && !app.syncEngine.isScanningLan.value
+        binding.btnReconnect.isEnabled = !switching
+        binding.btnPushNow.isEnabled = !switching
+        binding.btnPickFiles.isEnabled = !switching
+        binding.btnSaveSettings.isEnabled = !switching
+        lobbyRoomAdapter.actionsEnabled = !switching
+
+        for (i in 0 until binding.layoutSavedRoomsChips.childCount) {
+            val child = binding.layoutSavedRoomsChips.getChildAt(i)
+            child.isEnabled = !switching
+            child.alpha = if (switching) 0.5f else 1f
+        }
+    }
+
+    private fun applyPairingWithoutToast(updated: AppConfig) {
         app.configStore.save(updated)
         loadRoomUi(updated)
         finishEditingKey()
         app.syncEngine.applyConfigAndRestart(updated)
-        Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun switchRoomAndNotify(
+        updated: AppConfig,
+        switchingLabel: String,
+        successToast: (AppConfig) -> String
+    ) {
+        lifecycleScope.launch {
+            val ran = app.syncEngine.runRoomSwitchExclusive(switchingLabel) {
+                applyPairingWithoutToast(updated)
+            }
+            if (!ran) {
+                Toast.makeText(this@MainActivity, "正在切换房间，请稍候...", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            Toast.makeText(this@MainActivity, successToast(app.configStore.current), Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun loadConnectionFields(config: AppConfig) {
@@ -1661,15 +1786,23 @@ class MainActivity : AppCompatActivity() {
             historyRetentionHours = selectedRetentionHours,
             excludeFromRecents = binding.switchExcludeFromRecents.isChecked
         )
-        app.configStore.save(updated)
-        loadRoomUi(updated)
-        applyExcludeFromRecents(updated.excludeFromRecents)
-        lifecycleScope.launch(Dispatchers.IO) {
-            app.historyStore.setRetentionHours(updated.historyRetentionHours)
+        lifecycleScope.launch {
+            val ran = app.syncEngine.runRoomSwitchExclusive("正在保存设置并重新连接...") {
+                app.configStore.save(updated)
+                loadRoomUi(updated)
+                applyExcludeFromRecents(updated.excludeFromRecents)
+                withContext(Dispatchers.IO) {
+                    app.historyStore.setRetentionHours(updated.historyRetentionHours)
+                }
+                app.syncEngine.applyConfigAndRestart(updated)
+            }
+            if (!ran) {
+                Toast.makeText(this@MainActivity, "正在切换房间，请稍候...", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val notice = if (updated.syncKey.isBlank()) "设置已保存，请到「房间」页连接设备" else "设置已保存并重新连接"
+            Toast.makeText(this@MainActivity, notice, Toast.LENGTH_SHORT).show()
         }
-        app.syncEngine.applyConfigAndRestart(updated)
-        val notice = if (updated.syncKey.isBlank()) "设置已保存，请到「配对」页连接设备" else "设置已保存并重新连接"
-        Toast.makeText(this, notice, Toast.LENGTH_SHORT).show()
     }
 
     private fun updateRelayUrlPreview(rawInput: String) {
