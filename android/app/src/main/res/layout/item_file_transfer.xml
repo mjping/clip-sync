@@ -94,6 +94,19 @@
                     android:textSize="11sp"
                     android:textStyle="bold"
                     android:visibility="gone" />
+
+                <ImageView
+                    android:id="@+id/btnDeleteTransfer"
+                    android:layout_width="26dp"
+                    android:layout_height="26dp"
+                    android:layout_marginStart="6dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:clickable="true"
+                    android:contentDescription="删除记录"
+                    android:focusable="true"
+                    android:padding="4dp"
+                    android:src="@drawable/ic_delete"
+                    app:tint="@color/text_muted" />
             </LinearLayout>
 
             <LinearLayout

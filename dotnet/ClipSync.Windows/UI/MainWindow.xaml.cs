@@ -1477,6 +1477,25 @@ public partial class MainWindow : Window
         ShowNotice($"正在取消传输 {item.FileName}...");
     }
 
+    private void OnDeleteFileTransferItemClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
+        if (item.IsInProgress) return;
+
+        item.TerminalStateChanged -= OnFileTransferTerminalStateChanged;
+        if (!_files.Remove(item)) return;
+
+        if (item.IsUnread && _unreadReceivedFileCount > 0)
+        {
+            _unreadReceivedFileCount--;
+            UpdateUnreadFilesIndicator();
+        }
+
+        PersistFileTransfers();
+        ShowNotice($"已删除传输记录：{item.FileName}");
+    }
+
     private void OnOpenFileClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;

@@ -979,7 +979,7 @@
                                             </ProgressBar>
                                         </StackPanel>
 
-                                        <!-- Cancel / Open / Reveal Buttons -->
+                                        <!-- Cancel / Open / Reveal / Delete Buttons -->
                                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                                             <Button x:Name="CancelTransferBtn"
                                                     Content="取消"
@@ -1000,9 +1000,38 @@
                                                         Height="28"
                                                         FontSize="11.5"
                                                         Padding="10,0"
+                                                        Margin="0,0,6,0"
                                                         Tag="{Binding}"
                                                         Click="OnRevealFileClick"/>
                                             </StackPanel>
+                                            <Button x:Name="DeleteFileBtn"
+                                                    Width="28"
+                                                    Height="28"
+                                                    Background="Transparent"
+                                                    BorderThickness="0"
+                                                    Foreground="#94A3B8"
+                                                    Cursor="Hand"
+                                                    Focusable="False"
+                                                    ToolTip="删除此条记录（不删除本地文件）"
+                                                    Tag="{Binding}"
+                                                    Click="OnDeleteFileTransferItemClick">
+                                                <Button.Template>
+                                                    <ControlTemplate TargetType="Button">
+                                                        <Border x:Name="FileDelBg" Background="{TemplateBinding Background}" CornerRadius="7">
+                                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                        </Border>
+                                                        <ControlTemplate.Triggers>
+                                                            <Trigger Property="IsMouseOver" Value="True">
+                                                                <Setter TargetName="FileDelBg" Property="Background" Value="#FEF2F2"/>
+                                                                <Setter Property="Foreground" Value="#DC2626"/>
+                                                            </Trigger>
+                                                        </ControlTemplate.Triggers>
+                                                    </ControlTemplate>
+                                                </Button.Template>
+                                                <TextBlock Text="&#xE74D;"
+                                                           FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                           FontSize="12.5"/>
+                                            </Button>
                                         </StackPanel>
                                     </Grid>
                                 </Border>
@@ -1018,6 +1047,7 @@
                                     <DataTrigger Binding="{Binding IsInProgress}" Value="True">
                                         <Setter TargetName="FileProgressBar" Property="Visibility" Value="Visible"/>
                                         <Setter TargetName="CancelTransferBtn" Property="Visibility" Value="Visible"/>
+                                        <Setter TargetName="DeleteFileBtn" Property="Visibility" Value="Collapsed"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding CanOpenFile}" Value="True">
                                         <Setter TargetName="CompletedActionsPanel" Property="Visibility" Value="Visible"/>
@@ -2122,7 +2152,7 @@
                                                         Margin="8,0,0,0"
                                                         VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionText"
-                                                               Text="v2.2.2"
+                                                               Text="v2.2.3"
                                                                FontSize="11"
                                                                FontWeight="SemiBold"
                                                                Foreground="#475569"/>

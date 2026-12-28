@@ -19,8 +19,12 @@ import java.util.Locale
 
 class FileTransferAdapter(
     private val onClick: (FileTransferItem) -> Unit,
-    private val onCancel: (FileTransferItem) -> Unit
+    private val onCancel: (FileTransferItem) -> Unit,
+    private val onDelete: (FileTransferItem) -> Unit
 ) : ListAdapter<FileTransferItem, FileTransferAdapter.VH>(Diff) {
+
+    fun getItemAt(position: Int): FileTransferItem? =
+        if (position in 0 until itemCount) getItem(position) else null
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val dateTimeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
@@ -65,10 +69,14 @@ class FileTransferAdapter(
                 pbFileProgress.progressTintList = ColorStateList.valueOf(barColor)
                 btnCancelTransfer.visibility = View.VISIBLE
                 btnCancelTransfer.setOnClickListener { onCancel(item) }
+                btnDeleteTransfer.visibility = View.GONE
+                btnDeleteTransfer.setOnClickListener(null)
             } else {
                 pbFileProgress.visibility = View.GONE
                 btnCancelTransfer.visibility = View.GONE
                 btnCancelTransfer.setOnClickListener(null)
+                btnDeleteTransfer.visibility = View.VISIBLE
+                btnDeleteTransfer.setOnClickListener { onDelete(item) }
             }
 
             root.setOnClickListener {

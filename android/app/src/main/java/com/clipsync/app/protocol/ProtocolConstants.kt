@@ -25,6 +25,7 @@ object ProtocolConstants {
     const val MAX_WS_FRAME_BYTES = 512 * 1024
 
     const val HEARTBEAT_INTERVAL_MS = 25_000L
+    const val LAN_HEARTBEAT_INTERVAL_MS = 15_000L
     const val PONG_TIMEOUT_MS = 10_000L
     const val READ_IDLE_TIMEOUT_MS = 60_000L
     const val CONNECT_TIMEOUT_MS = 8_000L

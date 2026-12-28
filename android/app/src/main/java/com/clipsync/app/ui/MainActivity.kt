@@ -366,10 +366,12 @@ class MainActivity : AppCompatActivity() {
             onCancel = { item ->
                 app.syncEngine.cancelFileTransfer(item.eventId)
                 Toast.makeText(this, "正在取消传输 ${item.fileName}...", Toast.LENGTH_SHORT).show()
-            }
+            },
+            onDelete = { item -> deleteFileTransferItem(item) }
         )
         binding.rvFiles.layoutManager = LinearLayoutManager(this)
         binding.rvFiles.adapter = fileAdapter
+        attachFileTransferSwipeToDelete()
 
         lanDeviceAdapter = LanDeviceAdapter { device -> onLanDeviceActionClicked(device) }
         binding.rvLanDevices.layoutManager = LinearLayoutManager(this)
@@ -498,7 +500,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun attachHistorySwipeToDelete() {
+    private fun deleteFileTransferItem(item: FileTransferItem) {
+        if (item.isInProgress) return
+        lifecycleScope.launch {
+            val removed = withContext(Dispatchers.IO) {
+                app.fileTransferStore.removeByEventId(item.eventId)
+            }
+            if (removed) {
+                Toast.makeText(this@MainActivity, "已删除传输记录", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun attachLeftSwipeDelete(
+        recyclerView: RecyclerView,
+        canSwipe: (Int) -> Boolean = { true },
+        onSwipedAt: (Int) -> Unit
+    ) {
         val dp = resources.displayMetrics.density
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EF4444") }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -514,6 +532,15 @@ class MainActivity : AppCompatActivity() {
         val iconTextGap = (6 * dp).toInt()
 
         val callback = object : ItemTouchHelper.SimpleCallback(0, ItemTouchHelper.LEFT) {
+            override fun getSwipeDirs(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder): Int {
+                val pos = viewHolder.bindingAdapterPosition
+                return if (pos != RecyclerView.NO_POSITION && canSwipe(pos)) {
+                    super.getSwipeDirs(recyclerView, viewHolder)
+                } else {
+                    0
+                }
+            }
+
             override fun onMove(
                 recyclerView: RecyclerView,
                 viewHolder: RecyclerView.ViewHolder,
@@ -521,18 +548,7 @@ class MainActivity : AppCompatActivity() {
             ): Boolean = false
 
             override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
-                val pos = viewHolder.bindingAdapterPosition
-                val item = historyAdapter.getItemAt(pos)
-                if (item == null) {
-                    if (pos != RecyclerView.NO_POSITION) historyAdapter.notifyItemChanged(pos)
-                    return
-                }
-                if (item.isPinned) {
-                    historyAdapter.notifyItemChanged(pos)
-                    confirmAndDeleteHistoryItem(item)
-                } else {
-                    performDeleteHistoryItem(item)
-                }
+                onSwipedAt(viewHolder.bindingAdapterPosition)
             }
 
             override fun onChildDraw(
@@ -577,7 +593,37 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        ItemTouchHelper(callback).attachToRecyclerView(binding.rvHistory)
+        ItemTouchHelper(callback).attachToRecyclerView(recyclerView)
+    }
+
+    private fun attachHistorySwipeToDelete() {
+        attachLeftSwipeDelete(binding.rvHistory) { pos ->
+            val item = historyAdapter.getItemAt(pos)
+            if (item == null) {
+                if (pos != RecyclerView.NO_POSITION) historyAdapter.notifyItemChanged(pos)
+                return@attachLeftSwipeDelete
+            }
+            if (item.isPinned) {
+                historyAdapter.notifyItemChanged(pos)
+                confirmAndDeleteHistoryItem(item)
+            } else {
+                performDeleteHistoryItem(item)
+            }
+        }
+    }
+
+    private fun attachFileTransferSwipeToDelete() {
+        attachLeftSwipeDelete(
+            recyclerView = binding.rvFiles,
+            canSwipe = { pos -> fileAdapter.getItemAt(pos)?.isInProgress == false }
+        ) { pos ->
+            val item = fileAdapter.getItemAt(pos)
+            if (item == null || item.isInProgress) {
+                if (pos != RecyclerView.NO_POSITION) fileAdapter.notifyItemChanged(pos)
+                return@attachLeftSwipeDelete
+            }
+            deleteFileTransferItem(item)
+        }
     }
 
     private fun setupButtons() {

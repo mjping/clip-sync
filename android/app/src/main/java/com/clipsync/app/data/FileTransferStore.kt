@@ -258,6 +258,20 @@ class FileTransferStore internal constructor(
         }
     }
 
+    fun removeByEventId(eventId: String): Boolean {
+        if (eventId.isBlank()) return false
+        synchronized(gate) {
+            val current = _items.value
+            val target = current.firstOrNull { it.eventId == eventId } ?: return false
+            if (target.isInProgress) return false
+            val kept = current.filterNot { it.eventId == eventId }
+            _items.value = kept
+            persistSnapshot(kept)
+            releaseDroppedUriPermissions(listOf(target), kept)
+            return true
+        }
+    }
+
     fun clearFinished() {
         synchronized(gate) {
             val current = _items.value

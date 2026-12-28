@@ -583,8 +583,13 @@ class ManagedWsClient(
     }
 
     private suspend fun heartbeatLoop(ws: WebSocket, sessionDone: CompletableDeferred<String>) {
+        val intervalMs = if (isLanDirect) {
+            ProtocolConstants.LAN_HEARTBEAT_INTERVAL_MS
+        } else {
+            ProtocolConstants.HEARTBEAT_INTERVAL_MS
+        }
         while (scope.isActive && !sessionDone.isCompleted) {
-            delay(ProtocolConstants.HEARTBEAT_INTERVAL_MS)
+            delay(intervalMs)
             if (sessionDone.isCompleted) break
 
             val seq = pingSeq.incrementAndGet()

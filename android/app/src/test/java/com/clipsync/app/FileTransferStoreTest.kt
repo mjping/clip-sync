@@ -158,6 +158,28 @@ class FileTransferStoreTest {
     }
 
     @Test
+    fun removeByEventId_removesSingleFinishedRecordAndProtectsInProgress() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files")
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        store.add(sampleItem("done-1", isIncoming = true, isInProgress = false))
+        store.add(sampleItem("done-2", isIncoming = false, isInProgress = false))
+        store.add(sampleItem("active-1", isIncoming = true, isInProgress = true, status = "接收中 50%", localUri = ""))
+
+        assertFalse(store.removeByEventId(""))
+        assertFalse(store.removeByEventId("missing"))
+        assertFalse(store.removeByEventId("active-1"))
+        assertTrue(store.removeByEventId("done-1"))
+        assertFalse(store.removeByEventId("done-1"))
+
+        assertEquals(listOf("active-1", "done-2"), store.items.value.map { it.eventId })
+
+        val reloaded = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        assertEquals(listOf("active-1", "done-2"), reloaded.items.value.map { it.eventId })
+    }
+
+    @Test
     fun maxItemsTrim_prefersDroppingFinishedItemsAndPersistsCap() = withTempDir { dir ->
         val fallbackDir = File(dir, "received_files")
         val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)

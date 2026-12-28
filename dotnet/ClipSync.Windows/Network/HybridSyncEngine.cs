@@ -922,6 +922,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         if (relayState == WsClientState.AuthFailed)
             return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", relay?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
 
+        var roomOnlineCount = 1 + onlineFileTargets.Count;
         if (lanPeers.Count > 0)
         {
             var extraRelay = relayPeers.Count(p => !lanPeers.Contains(p.DeviceId));
@@ -933,7 +934,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 RelayStatusLevel.Error => $"局域网直连中 · 中转连接失败",
                 _ => $"局域网直连 {lanPeers.Count} 台（零外网流量）"
             };
-            return new SyncStatusSnapshot(TrayStatusLevel.LanDirect, $"局域网直连 ({lanPeers.Count}台)", detail, _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
+            return new SyncStatusSnapshot(TrayStatusLevel.LanDirect, $"房间在线 {roomOnlineCount} 台", detail, _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
         }
 
         if (relay is not null)
@@ -943,7 +944,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 var namesSummary = FormatPeerNames(relayPeers);
                 return new SyncStatusSnapshot(
                     TrayStatusLevel.RelayOnline,
-                    $"中转在线 ({relayPeers.Count}台)",
+                    $"房间在线 {roomOnlineCount} 台",
                     relayPeers.Count > 0 ? $"已连接：{namesSummary}" : "已连接中转，等待手机或其他设备上线",
                     _keys.GroupId,
                     lanEndpoint,

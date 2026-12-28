@@ -1667,8 +1667,16 @@ class HybridSyncEngine(
             return
         }
 
+        val remoteOnlineCount = if (onlineTargets.isNotEmpty()) {
+            onlineTargets.size
+        } else if (readyLan.isNotEmpty()) {
+            1
+        } else {
+            0
+        }
+        val roomOnlineCount = 1 + remoteOnlineCount
+
         if (readyLan.isNotEmpty()) {
-            val lanCount = readyLan.sumOf { it.peers.size.coerceAtLeast(1) }
             val detail = when (relayLevel) {
                 RelayStatusLevel.Connected -> "局域网直连中 · 中转已连接"
                 RelayStatusLevel.Connecting -> "局域网直连中 · 中转连接中..."
@@ -1677,7 +1685,7 @@ class HybridSyncEngine(
             }
             _status.value = SyncStatusSnapshot(
                 StatusLevel.LanDirect,
-                "局域网直连 (${lanCount}台)",
+                "房间在线 ${roomOnlineCount} 台",
                 detail,
                 derived.groupId,
                 relayLevel,
@@ -1695,7 +1703,7 @@ class HybridSyncEngine(
                 val names = formatPeerNames(relayPeers)
                 _status.value = SyncStatusSnapshot(
                     StatusLevel.RelayOnline,
-                    "中转在线 (${count}台)",
+                    "房间在线 ${roomOnlineCount} 台",
                     if (count > 0) "已通过中转连接：$names" else "已连接中转站，等待电脑端上线",
                     derived.groupId,
                     relayLevel,

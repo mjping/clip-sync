@@ -305,7 +305,7 @@ public sealed class LanWsServer : IAsyncDisposable
 
                 while (conn.IsOpen && !ct.IsCancellationRequested)
                 {
-                    var incoming = await conn.ReceiveMessageAsync(25_000, ct).ConfigureAwait(false);
+                    var incoming = await conn.ReceiveMessageAsync(ProtocolConstants.ReadIdleTimeoutMs, ct).ConfigureAwait(false);
                     if (incoming is null) break;
 
                     if (incoming.Value.MessageType == WebSocketMessageType.Text)
@@ -407,9 +407,13 @@ public sealed class LanWsServer : IAsyncDisposable
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Normal server shutdown.
+        }
+        catch (OperationCanceledException)
+        {
+            AppLogger.Warn("LanServer", $"LAN peer session timed out: device={peer?.DeviceId ?? "unauthenticated"}");
         }
         catch (Exception ex)
         {
