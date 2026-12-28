@@ -2020,7 +2020,7 @@
                                                         Margin="8,0,0,0"
                                                         VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionText"
-                                                               Text="v2.1.1"
+                                                               Text="v2.1.2"
                                                                FontSize="11"
                                                                FontWeight="SemiBold"
                                                                Foreground="#475569"/>
