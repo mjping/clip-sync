@@ -111,13 +111,10 @@ data class AppConfig(
         if (syncKey.isBlank()) return this
         val gid = runCatching { SyncCrypto.deriveKeys(syncKey).groupId }.getOrNull() ?: return this
         val resolvedName = RoomNameGenerator.normalize(roomName)
-        val existingPublicId = savedRooms
-            .firstOrNull { it.groupId.equals(gid, ignoreCase = true) }
-            ?.lastPublicRoomId
+        val cleaned = savedRooms.filterNot { it.syncKey.isBlank() }.toMutableList()
+        val existingIdx = cleaned.indexOfFirst { it.groupId.equals(gid, ignoreCase = true) }
+        val existingPublicId = if (existingIdx >= 0) cleaned[existingIdx].lastPublicRoomId else null
         val resolvedPublicId = publicRoomId?.trim()?.takeIf { it.isNotBlank() } ?: existingPublicId
-        val filtered = savedRooms.filterNot {
-            it.syncKey.isBlank() || it.groupId.equals(gid, ignoreCase = true)
-        }
         val entry = SavedRoom(
             roomName = resolvedName,
             syncKey = syncKey.trim(),
@@ -125,9 +122,30 @@ data class AppConfig(
             lastUsedMillis = System.currentTimeMillis(),
             lastPublicRoomId = resolvedPublicId
         )
+        if (existingIdx >= 0) {
+            cleaned[existingIdx] = entry
+            for (i in cleaned.lastIndex downTo existingIdx + 1) {
+                if (cleaned[i].groupId.equals(gid, ignoreCase = true)) {
+                    cleaned.removeAt(i)
+                }
+            }
+        } else {
+            cleaned.add(entry)
+            while (cleaned.size > MAX_SAVED_ROOMS) {
+                var evictIdx = 0
+                var oldestTs = Long.MAX_VALUE
+                for (i in 0 until cleaned.lastIndex) {
+                    if (cleaned[i].lastUsedMillis < oldestTs) {
+                        oldestTs = cleaned[i].lastUsedMillis
+                        evictIdx = i
+                    }
+                }
+                cleaned.removeAt(evictIdx)
+            }
+        }
         return copy(
             roomName = resolvedName,
-            savedRooms = (listOf(entry) + filtered).take(MAX_SAVED_ROOMS)
+            savedRooms = cleaned
         )
     }
 

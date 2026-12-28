@@ -108,28 +108,51 @@ public sealed class AppSettings
         RoomName = RoomNameGenerator.Normalize(RoomName);
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         SavedRooms ??= [];
-        var existingPublicId = SavedRooms
-            .FirstOrDefault(r => string.Equals(r.GroupId, groupId, StringComparison.OrdinalIgnoreCase))
-            ?.LastPublicRoomId;
+        SavedRooms.RemoveAll(r => string.IsNullOrWhiteSpace(r.SyncKey));
+
+        var existingIdx = SavedRooms.FindIndex(r =>
+            string.Equals(r.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+        var existingPublicId = existingIdx >= 0 ? SavedRooms[existingIdx].LastPublicRoomId : null;
         var resolvedPublicId = !string.IsNullOrWhiteSpace(publicRoomId)
             ? publicRoomId.Trim()
             : existingPublicId;
 
-        SavedRooms.RemoveAll(r =>
-            string.IsNullOrWhiteSpace(r.SyncKey) ||
-            string.Equals(r.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
-
-        SavedRooms.Insert(0, new SavedRoom
+        var entry = new SavedRoom
         {
             RoomName = RoomName,
             SyncKey = SyncKey.Trim(),
             VisibleInLobby = RoomVisibleInLobby,
             LastUsedUnixMs = now,
             LastPublicRoomId = resolvedPublicId
-        });
+        };
 
-        if (SavedRooms.Count > MaxSavedRooms)
-            SavedRooms = SavedRooms.Take(MaxSavedRooms).ToList();
+        if (existingIdx >= 0)
+        {
+            SavedRooms[existingIdx] = entry;
+            for (var i = SavedRooms.Count - 1; i > existingIdx; i--)
+            {
+                if (string.Equals(SavedRooms[i].GroupId, groupId, StringComparison.OrdinalIgnoreCase))
+                    SavedRooms.RemoveAt(i);
+            }
+        }
+        else
+        {
+            SavedRooms.Add(entry);
+            while (SavedRooms.Count > MaxSavedRooms)
+            {
+                var evictIdx = 0;
+                var oldestTs = long.MaxValue;
+                for (var i = 0; i < SavedRooms.Count - 1; i++)
+                {
+                    if (SavedRooms[i].LastUsedUnixMs < oldestTs)
+                    {
+                        oldestTs = SavedRooms[i].LastUsedUnixMs;
+                        evictIdx = i;
+                    }
+                }
+                SavedRooms.RemoveAt(evictIdx);
+            }
+        }
     }
 
     public bool UpdateCurrentRoomPublicId(string? publicRoomId)

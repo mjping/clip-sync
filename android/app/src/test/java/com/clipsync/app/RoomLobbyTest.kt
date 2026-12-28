@@ -102,12 +102,19 @@ class RoomLobbyTest {
         val created = base.withNewRandomRoom()
         assertNotEquals(base.syncKey, created.syncKey)
         assertEquals(2, created.savedRooms.size)
-        assertTrue(created.savedRooms.any { it.syncKey == base.syncKey && it.roomName == "主力房间" })
+        assertEquals(listOf(base.syncKey, created.syncKey), created.savedRooms.map { it.syncKey })
 
         val primarySaved = created.savedRooms.first { it.syncKey == base.syncKey }
         val switchedBack = created.withSwitchedSavedRoom(primarySaved)
         assertEquals(base.syncKey, switchedBack.syncKey)
         assertEquals("主力房间", switchedBack.roomName)
+        assertEquals(listOf(base.syncKey, created.syncKey), switchedBack.savedRooms.map { it.syncKey })
+
+        val secondSaved = switchedBack.savedRooms.first { it.syncKey == created.syncKey }
+        val switchedSecond = switchedBack.withSwitchedSavedRoom(secondSaved).withCurrentRoomPublicId("pub-room-2")
+        assertEquals(created.syncKey, switchedSecond.syncKey)
+        assertEquals(listOf(base.syncKey, created.syncKey), switchedSecond.savedRooms.map { it.syncKey })
+        assertEquals("pub-room-2", switchedSecond.savedRooms[1].lastPublicRoomId)
 
         val otherSaved = switchedBack.savedRooms.first { it.syncKey == created.syncKey }
         val removed = switchedBack.withoutSavedRoom(otherSaved.groupId)
