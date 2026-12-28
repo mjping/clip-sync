@@ -142,6 +142,7 @@ public partial class App : System.Windows.Application
         _mainWindow.CancelOutboundPairRequested += () => _outboundPairCts?.Cancel();
         _mainWindow.UpdateActionClicked += () => _ = HandleUpdateActionAsync();
         _mainWindow.AutoCheckUpdatesChanged += OnAutoCheckUpdatesChanged;
+        _mainWindow.UnreadFilesCountChanged += count => _trayIcon?.SetUnreadFileCount(count);
         RefreshIdleUpdateUi();
 
         _quickPopup = new QuickClipboardWindow(_historyDb, _settings.QuickPopupLeft, _settings.QuickPopupTop);
@@ -167,6 +168,7 @@ public partial class App : System.Windows.Application
 
         _trayIcon = new TrayIconHost(_settings.AutoStart);
         _trayIcon.OpenRequested += ShowMainWindow;
+        _trayIcon.FileNotificationClicked += ShowMainWindowAndOpenFiles;
         _trayIcon.TogglePauseRequested += TogglePause;
         _trayIcon.ReconnectRequested += () =>
         {
@@ -240,7 +242,21 @@ public partial class App : System.Windows.Application
         };
         engine.FileTransferAdded += item => _mainWindow?.AddFileTransferItem(item);
         engine.RemoteFileReceived += item =>
-            _mainWindow?.ShowNotice($"已通过{item.TransportLabel}接收文件 {item.FileName} ({item.SizeLabel})");
+        {
+            Dispatcher.Invoke(() =>
+            {
+                var viewingFiles = _mainWindow?.IsActivelyViewingFilesTab == true;
+                _mainWindow?.NotifyIncomingFileReceived(item);
+                if (!viewingFiles)
+                {
+                    _trayIcon?.ShowFileReceivedNotification(
+                        item.FileName,
+                        item.SenderName,
+                        item.SizeLabel,
+                        item.TransportLabel);
+                }
+            });
+        };
         engine.RemoteClipboardArrived += (payload, transport) =>
         {
             if (_clipboardMonitor is not null)
@@ -738,6 +754,15 @@ public partial class App : System.Windows.Application
         if (_mainWindow.WindowState == WindowState.Minimized)
             _mainWindow.WindowState = WindowState.Normal;
         _mainWindow.Activate();
+    }
+
+    private void ShowMainWindowAndOpenFiles()
+    {
+        Dispatcher.Invoke(() =>
+        {
+            ShowMainWindow();
+            _mainWindow?.OpenFilesTab();
+        });
     }
 
     private void OnAutoCheckUpdatesChanged(bool enabled)

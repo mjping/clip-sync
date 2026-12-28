@@ -87,9 +87,20 @@
                                  Tag="&#xE8B7;"
                                  Checked="OnSidebarNavChanged">
                         <DockPanel>
-                            <Border DockPanel.Dock="Right" Background="#DDE4F0" CornerRadius="8" Padding="6,1" VerticalAlignment="Center">
-                                <TextBlock x:Name="FileCountText" Text="0" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
-                            </Border>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border x:Name="UnreadFilesBadge"
+                                        Visibility="Collapsed"
+                                        Background="#EF4444"
+                                        CornerRadius="8"
+                                        Padding="6,1"
+                                        Margin="0,0,5,0"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="UnreadFilesText" Text="+1" FontSize="10.5" FontWeight="Bold" Foreground="#FFFFFF"/>
+                                </Border>
+                                <Border Background="#DDE4F0" CornerRadius="8" Padding="6,1" VerticalAlignment="Center">
+                                    <TextBlock x:Name="FileCountText" Text="0" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                                </Border>
+                            </StackPanel>
                             <TextBlock Text="传文件" VerticalAlignment="Center"/>
                         </DockPanel>
                     </RadioButton>
@@ -884,15 +895,18 @@
                                         <!-- File Name & Metadata -->
                                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                <Border x:Name="FileDirPill" CornerRadius="5" Padding="6,1.5" Margin="0,0,7,0" Background="#E6F8F3">
+                                                <Border x:Name="FileDirPill" CornerRadius="5" Padding="6,1.5" Margin="0,0,6,0" Background="#E6F8F3">
                                                     <TextBlock x:Name="FileDirText" Text="{Binding DirectionBadge}" FontSize="10.5" FontWeight="SemiBold" Foreground="#047857"/>
+                                                </Border>
+                                                <Border x:Name="FileUnreadPill" Visibility="Collapsed" CornerRadius="5" Padding="5,1.5" Margin="0,0,6,0" Background="#EF4444">
+                                                    <TextBlock Text="新" FontSize="10" FontWeight="Bold" Foreground="#FFFFFF"/>
                                                 </Border>
                                                 <TextBlock Text="{Binding FileName}"
                                                            FontSize="13.5"
                                                            FontWeight="SemiBold"
                                                            Foreground="#111827"
                                                            TextTrimming="CharacterEllipsis"
-                                                           MaxWidth="280"/>
+                                                           MaxWidth="260"/>
                                             </StackPanel>
 
                                             <StackPanel Orientation="Horizontal" Margin="0,5,0,0" VerticalAlignment="Center">
@@ -980,6 +994,11 @@
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding IsError}" Value="True">
                                         <Setter TargetName="FileStatusTxt" Property="Foreground" Value="#DC2626"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsUnread}" Value="True">
+                                        <Setter TargetName="FileUnreadPill" Property="Visibility" Value="Visible"/>
+                                        <Setter TargetName="FileCard" Property="Background" Value="#F8FBFF"/>
+                                        <Setter TargetName="FileCard" Property="BorderBrush" Value="#93C5FD"/>
                                     </DataTrigger>
                                     <Trigger SourceName="FileCard" Property="IsMouseOver" Value="True">
                                         <Setter TargetName="FileCard" Property="BorderBrush" Value="#B8D8CE"/>

@@ -14,6 +14,7 @@ public sealed class FileTransferItem : INotifyPropertyChanged
     private bool _isError;
     private bool _isInProgress;
     private bool _isCancelled;
+    private bool _isUnread;
     private string _localFilePath;
     private long _transferredBytes;
     private double _progressPercent;
@@ -125,6 +126,22 @@ public sealed class FileTransferItem : INotifyPropertyChanged
                 _isCancelled = value;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(CanOpenFile));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 当前会话新收到且尚未被用户查看/打开的文件高亮标记（不写入持久化文件）。
+    /// </summary>
+    public bool IsUnread
+    {
+        get => _isUnread;
+        set
+        {
+            if (_isUnread != value)
+            {
+                _isUnread = value;
+                OnPropertyChanged();
             }
         }
     }

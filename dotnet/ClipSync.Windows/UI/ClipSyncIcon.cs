@@ -11,7 +11,7 @@ namespace ClipSync.Windows.UI;
 /// </summary>
 internal static class ClipSyncIcon
 {
-    public static Bitmap RenderTray(int size, TrayStatusLevel level = TrayStatusLevel.LanDirect)
+    public static Bitmap RenderTray(int size, TrayStatusLevel level = TrayStatusLevel.LanDirect, bool hasUnreadBadge = false)
     {
         var (top, bottom) = level switch
         {
@@ -62,6 +62,13 @@ internal static class ClipSyncIcon
                 // Front crisp white card
                 using var frontCard = CreateRoundedRect(new RectangleF(6.5f, 5.4f, 6.6f, 8.0f), 1.7f);
                 g.FillPath(Brushes.White, frontCard);
+            }
+
+            if (hasUnreadBadge)
+            {
+                g.FillEllipse(Brushes.White, 9.8f, 0.2f, 6.0f, 6.0f);
+                using var badgeBrush = new SolidBrush(ColorTranslator.FromHtml("#EF4444"));
+                g.FillEllipse(badgeBrush, 10.7f, 1.1f, 4.2f, 4.2f);
             }
         }
 

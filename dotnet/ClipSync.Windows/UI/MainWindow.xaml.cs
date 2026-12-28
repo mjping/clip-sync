@@ -59,8 +59,11 @@ public partial class MainWindow : Window
     private bool _isLanScanning;
     private string? _engineSwitchBannerText;
     private string? _autoJoinBannerText;
+    private int _unreadReceivedFileCount;
+    private bool _wasOnFilesTab;
 
     private bool IsRoomBusy => _engineRoomSwitching || _autoJoiningLobbyRoom;
+    public bool IsActivelyViewingFilesTab => IsVisible && WindowState != WindowState.Minimized && IsActive && NavFiles.IsChecked == true;
 
     public event Action? ReconnectClicked;
     public event Action? TogglePauseClicked;
@@ -86,6 +89,7 @@ public partial class MainWindow : Window
     public event Action? CancelOutboundPairRequested;
     public event Action? UpdateActionClicked;
     public event Action<bool>? AutoCheckUpdatesChanged;
+    public event Action<int>? UnreadFilesCountChanged;
 
     public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
     public Func<LobbyRoomDisplayItem, SavedRoom?>? FindMatchingSavedRoomHandler { get; set; }
@@ -138,6 +142,13 @@ public partial class MainWindow : Window
         RootGrid.Margin = WindowState == WindowState.Maximized
             ? new Thickness(7)
             : new Thickness(0);
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        if (NavFiles.IsChecked == true && _unreadReceivedFileCount > 0)
+            ClearUnreadFilesBadge();
     }
 
     public void AllowRealClose()
@@ -637,6 +648,50 @@ public partial class MainWindow : Window
         FileTransferHistoryStore.Save(_files);
     }
 
+    public void NotifyIncomingFileReceived(FileTransferItem item)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            item.IsUnread = true;
+            ShowNotice($"已通过{item.TransportLabel}接收文件 {item.FileName} ({item.SizeLabel})");
+            if (!IsActivelyViewingFilesTab)
+            {
+                _unreadReceivedFileCount++;
+                UpdateUnreadFilesIndicator();
+            }
+        });
+    }
+
+    public void OpenFilesTab()
+    {
+        Dispatcher.Invoke(() =>
+        {
+            NavFiles.IsChecked = true;
+            ClearUnreadFilesBadge();
+        });
+    }
+
+    private void ClearUnreadFilesBadge()
+    {
+        if (_unreadReceivedFileCount == 0) return;
+        _unreadReceivedFileCount = 0;
+        UpdateUnreadFilesIndicator();
+    }
+
+    private void UpdateUnreadFilesIndicator()
+    {
+        if (_unreadReceivedFileCount > 0)
+        {
+            UnreadFilesText.Text = _unreadReceivedFileCount > 99 ? "+99" : $"+{_unreadReceivedFileCount}";
+            UnreadFilesBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            UnreadFilesBadge.Visibility = Visibility.Collapsed;
+        }
+        UnreadFilesCountChanged?.Invoke(_unreadReceivedFileCount);
+    }
+
     public void ShowNotice(string text)
     {
         Dispatcher.Invoke(() => FooterNoticeText.Text = $"{DateTime.Now:HH:mm:ss} · {text}");
@@ -1042,6 +1097,18 @@ public partial class MainWindow : Window
                     ? "房间"
                     : "系统设置";
 
+        var onFilesNow = NavFiles.IsChecked == true;
+        if (onFilesNow)
+        {
+            ClearUnreadFilesBadge();
+        }
+        else if (_wasOnFilesTab)
+        {
+            foreach (var file in _files)
+                file.IsUnread = false;
+        }
+        _wasOnFilesTab = onFilesNow;
+
         if (NavPairing.IsChecked == true && !IsRoomBusy)
             ScanLanDevicesRequested?.Invoke();
     }
@@ -1340,6 +1407,7 @@ public partial class MainWindow : Window
         }
         if (removedAny)
             PersistFileTransfers();
+        ClearUnreadFilesBadge();
         ShowNotice("已清空已完成的文件记录");
     }
 
@@ -1353,6 +1421,7 @@ public partial class MainWindow : Window
     private void OnOpenFileClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
+        item.IsUnread = false;
         if (string.IsNullOrWhiteSpace(item.LocalFilePath) || !File.Exists(item.LocalFilePath))
         {
             ShowNotice("文件不存在或已被移动");
@@ -1372,6 +1441,7 @@ public partial class MainWindow : Window
     private void OnRevealFileClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
+        item.IsUnread = false;
         if (string.IsNullOrWhiteSpace(item.LocalFilePath) || !File.Exists(item.LocalFilePath))
         {
             ShowNotice("文件不存在或已被移动");
