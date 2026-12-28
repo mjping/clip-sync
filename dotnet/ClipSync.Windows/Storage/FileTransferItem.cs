@@ -27,8 +27,14 @@ public sealed class FileTransferItem : INotifyPropertyChanged
     public long ByteSize { get; }
 
     public string DirectionBadge => IsIncoming ? "收" : "发";
-    public string TimeLabel => LocalTime.ToString("HH:mm:ss");
+    public string TimeLabel =>
+        LocalTime.Date == DateTime.Today ? LocalTime.ToString("HH:mm:ss") : LocalTime.ToString("MM-dd HH:mm");
     public string SizeLabel => FileSaveHelper.FormatSize(ByteSize);
+
+    /// <summary>
+    /// 传输进入终态（完成、失败、取消）时触发，用于将记录落盘而不受高频进度刷新影响。
+    /// </summary>
+    public event Action<FileTransferItem>? TerminalStateChanged;
 
     public string FileName
     {
@@ -193,7 +199,10 @@ public sealed class FileTransferItem : INotifyPropertyChanged
         string transportLabel,
         string statusLabel,
         bool isError = false,
-        bool isInProgress = false)
+        bool isInProgress = false,
+        bool isCancelled = false,
+        long? transferredBytes = null,
+        double? progressPercent = null)
     {
         EventId = eventId;
         LocalTime = localTime;
@@ -207,8 +216,9 @@ public sealed class FileTransferItem : INotifyPropertyChanged
         _statusLabel = statusLabel;
         _isError = isError;
         _isInProgress = isInProgress;
-        _transferredBytes = isInProgress ? 0 : byteSize;
-        _progressPercent = isInProgress ? 0 : 100;
+        _isCancelled = isCancelled;
+        _transferredBytes = transferredBytes ?? (isInProgress ? 0 : byteSize);
+        _progressPercent = progressPercent ?? (isInProgress ? 0 : 100);
     }
 
     public void UpdateProgress(long transferredBytes, double speedBytesPerSec, string? transportLabel = null, string? statusLabel = null)
@@ -237,6 +247,7 @@ public sealed class FileTransferItem : INotifyPropertyChanged
             IsCancelled = false;
             TransportLabel = transportLabel;
             StatusLabel = statusLabel;
+            TerminalStateChanged?.Invoke(this);
         });
     }
 
@@ -249,6 +260,7 @@ public sealed class FileTransferItem : INotifyPropertyChanged
             IsError = true;
             TransportLabel = transportLabel;
             StatusLabel = statusLabel;
+            TerminalStateChanged?.Invoke(this);
         });
     }
 
@@ -262,6 +274,7 @@ public sealed class FileTransferItem : INotifyPropertyChanged
             IsError = false;
             if (transportLabel is not null) TransportLabel = transportLabel;
             StatusLabel = statusLabel;
+            TerminalStateChanged?.Invoke(this);
         });
     }
 
@@ -349,6 +362,26 @@ public static class FileSaveHelper
         catch
         {
             // Ignore cleanup failure on already-removed or locked files.
+        }
+    }
+
+    /// <summary>
+    /// 启动时清理接收目录中因进程异常退出遗留的 `.clipsync.part` 孤儿临时文件。
+    /// </summary>
+    public static void CleanupOrphanTempFiles(string? targetDir)
+    {
+        try
+        {
+            var dir = ResolveDownloadDir(targetDir ?? string.Empty);
+            if (!Directory.Exists(dir)) return;
+            foreach (var path in Directory.EnumerateFiles(dir, "*.clipsync.part"))
+            {
+                DeleteTempFileQuietly(path);
+            }
+        }
+        catch
+        {
+            // Ignore cleanup failures.
         }
     }
 

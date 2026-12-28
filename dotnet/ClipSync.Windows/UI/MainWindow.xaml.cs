@@ -27,7 +27,7 @@ namespace ClipSync.Windows.UI;
 public partial class MainWindow : Window
 {
     private const int HistoryPageSize = 100;
-    private const int MaxFileItems = 50;
+    private const int MaxFileItems = FileTransferHistoryStore.DefaultMaxItems;
     private const int DwmwaWindowCornerPreference = 33;
     private const int DwmwaBorderColor = 34;
     private const int DwmwcpRound = 2;
@@ -118,6 +118,10 @@ public partial class MainWindow : Window
 
         AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
         LoadSettingsIntoForm(initialSettings);
+        foreach (var persistedFile in FileTransferHistoryStore.Load(downloadDir: initialSettings.FileDownloadDir))
+        {
+            _files.Add(persistedFile);
+        }
         UpdateFilesEmptyState();
         _ = ReloadHistoryFromDbAsync();
     }
@@ -591,10 +595,46 @@ public partial class MainWindow : Window
     {
         Dispatcher.Invoke(() =>
         {
+            for (var i = _files.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_files[i].EventId, item.EventId, StringComparison.Ordinal))
+                {
+                    _files[i].TerminalStateChanged -= OnFileTransferTerminalStateChanged;
+                    _files.RemoveAt(i);
+                }
+            }
+
+            item.TerminalStateChanged += OnFileTransferTerminalStateChanged;
             _files.Insert(0, item);
+
             while (_files.Count > MaxFileItems)
-                _files.RemoveAt(_files.Count - 1);
+            {
+                var dropIdx = -1;
+                for (var i = _files.Count - 1; i >= 0; i--)
+                {
+                    if (!_files[i].IsInProgress)
+                    {
+                        dropIdx = i;
+                        break;
+                    }
+                }
+                if (dropIdx < 0) dropIdx = _files.Count - 1;
+                _files[dropIdx].TerminalStateChanged -= OnFileTransferTerminalStateChanged;
+                _files.RemoveAt(dropIdx);
+            }
+
+            PersistFileTransfers();
         });
+    }
+
+    private void OnFileTransferTerminalStateChanged(FileTransferItem item)
+    {
+        PersistFileTransfers();
+    }
+
+    private void PersistFileTransfers()
+    {
+        FileTransferHistoryStore.Save(_files);
     }
 
     public void ShowNotice(string text)
@@ -1288,11 +1328,18 @@ public partial class MainWindow : Window
 
     private void OnClearFilesClick(object sender, RoutedEventArgs e)
     {
+        var removedAny = false;
         for (var i = _files.Count - 1; i >= 0; i--)
         {
             if (!_files[i].IsInProgress)
+            {
+                _files[i].TerminalStateChanged -= OnFileTransferTerminalStateChanged;
                 _files.RemoveAt(i);
+                removedAny = true;
+            }
         }
+        if (removedAny)
+            PersistFileTransfers();
         ShowNotice("已清空已完成的文件记录");
     }
 
