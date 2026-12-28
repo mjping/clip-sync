@@ -44,8 +44,14 @@ jobs:
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
           mkdir -p publish
-          # Use annotated tag text, never the version bump commit of a lightweight tag.
-          notes="$(git for-each-ref --format='%(if:equals=tag)%(objecttype)%(then)%(contents)%(end)' "refs/tags/$TAG" |
+          # checkout@v4 can replace a pushed annotated tag with its peeled commit.
+          # Read the original tag in a separate ref without changing the checkout.
+          notes_ref="refs/clip-sync/release-notes/$TAG"
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git fetch --no-tags origin "refs/tags/$TAG:$notes_ref"
+            test "$(git rev-parse "$notes_ref^{commit}")" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
+          fi
+          notes="$(git for-each-ref --format='%(if:equals=tag)%(objecttype)%(then)%(contents)%(end)' "$notes_ref" |
             sed '/^-----BEGIN .*SIGNATURE-----/,$d')"
           if [[ -z "$notes" || "$notes" == "$TAG" || "$notes" == "ClipSync $TAG" || "$notes" == "Release $TAG" ]]; then
             rev="$(git rev-parse -q --verify "refs/tags/$TAG^{commit}" || echo HEAD)"
