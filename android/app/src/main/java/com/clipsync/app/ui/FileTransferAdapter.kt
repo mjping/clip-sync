@@ -13,6 +13,7 @@ import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.databinding.ItemFileTransferBinding
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -22,6 +23,7 @@ class FileTransferAdapter(
 ) : ListAdapter<FileTransferItem, FileTransferAdapter.VH>(Diff) {
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val dateTimeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val binding = ItemFileTransferBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -47,7 +49,7 @@ class FileTransferAdapter(
                 val base = "${FileTransferStore.formatSize(item.transferredBytes)} / ${FileTransferStore.formatSize(item.byteSize)}"
                 if (item.speedLabel.isNotBlank()) "$base · ${item.speedLabel}" else "$base (${item.progressPercent}%)"
             } else {
-                "${FileTransferStore.formatSize(item.byteSize)} · ${item.senderName} · ${timeFmt.format(Date(item.timeMillis))}"
+                "${FileTransferStore.formatSize(item.byteSize)} · ${item.senderName} · ${formatTimeLabel(item.timeMillis)}"
             }
 
             val statusBg = ContextCompat.getColor(ctx, if (item.isError) R.color.rose_soft else R.color.canvas_bg)
@@ -73,6 +75,14 @@ class FileTransferAdapter(
                 if (item.canOpenFile) onClick(item)
             }
         }
+    }
+
+    private fun formatTimeLabel(timeMillis: Long): String {
+        val now = Calendar.getInstance()
+        val target = Calendar.getInstance().apply { timeInMillis = timeMillis }
+        val sameDay = now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+            now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
+        return if (sameDay) timeFmt.format(Date(timeMillis)) else dateTimeFmt.format(Date(timeMillis))
     }
 
     class VH(val binding: ItemFileTransferBinding) : RecyclerView.ViewHolder(binding.root)

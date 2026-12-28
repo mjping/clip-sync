@@ -1,0 +1,192 @@
+package com.clipsync.app
+
+import com.clipsync.app.data.FileTransferItem
+import com.clipsync.app.data.FileTransferStore
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * Android 文件传输记录本地持久化、重启中断归一化与高频进度防写盘单元测试。
+ */
+class FileTransferStoreTest {
+
+    private fun withTempDir(block: (File) -> Unit) {
+        val dir = File(System.getProperty("java.io.tmpdir"), "clipsync-file-store-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            block(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun sampleItem(
+        id: String,
+        isIncoming: Boolean = true,
+        isInProgress: Boolean = false,
+        transport: String = "局域网",
+        status: String = "已存至 Download/ClipSync",
+        localUri: String = "content://downloads/$id"
+    ) = FileTransferItem(
+        eventId = id,
+        timeMillis = 1_700_000_000_000L,
+        isIncoming = isIncoming,
+        fileName = "$id.pdf",
+        mime = "application/pdf",
+        senderName = if (isIncoming) "OfficePC" else "发给 OfficePC",
+        localUri = localUri,
+        byteSize = 4096L,
+        transportLabel = transport,
+        statusLabel = status,
+        isInProgress = isInProgress
+    )
+
+    @Test
+    fun persistedRecords_surviveProcessRestartWithFullTerminalState() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files")
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        store.add(sampleItem("t1", isIncoming = true, isInProgress = true, status = "接收中 0%", localUri = ""))
+        store.markCompleted("t1", "report.pdf", "content://downloads/report", "局域网", "已存至 Download/ClipSync")
+        store.add(sampleItem("t2", isIncoming = false, isInProgress = true, status = "发送中 0%"))
+        store.markFailed("t2", "中转", "连接中断")
+        store.add(sampleItem("t3", isIncoming = false, isInProgress = true, status = "发送中 0%"))
+        store.markCancelled("t3", "已取消", "局域网")
+
+        assertTrue(recordsFile.exists())
+
+        val reloaded = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        val items = reloaded.items.value
+        assertEquals(listOf("t3", "t2", "t1"), items.map { it.eventId })
+
+        val completed = items.first { it.eventId == "t1" }
+        assertEquals("report.pdf", completed.fileName)
+        assertEquals("content://downloads/report", completed.localUri)
+        assertEquals(4096L, completed.transferredBytes)
+        assertEquals(100, completed.progressPercent)
+        assertTrue(completed.canOpenFile)
+
+        val failed = items.first { it.eventId == "t2" }
+        assertTrue(failed.isError)
+        assertFalse(failed.canOpenFile)
+
+        val cancelled = items.first { it.eventId == "t3" }
+        assertTrue(cancelled.isCancelled)
+        assertFalse(cancelled.isError)
+        assertFalse(cancelled.canOpenFile)
+    }
+
+    @Test
+    fun coldStart_normalizesStaleInProgressTransfersAndPersistsCleanup() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files")
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+
+        val first = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        first.add(sampleItem("in-1", isIncoming = true, isInProgress = true, transport = "局域网", status = "接收中 30%", localUri = ""))
+        first.add(sampleItem("out-1", isIncoming = false, isInProgress = true, transport = "准备中", status = "等待对端响应..."))
+
+        val restarted = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        val items = restarted.items.value
+        assertEquals(2, items.size)
+
+        val outItem = items.first { it.eventId == "out-1" }
+        assertFalse(outItem.isInProgress)
+        assertTrue(outItem.isError)
+        assertFalse(outItem.isCancelled)
+        assertEquals("", outItem.speedLabel)
+        assertEquals("中断", outItem.transportLabel)
+        assertEquals("发送中断", outItem.statusLabel)
+        assertFalse(outItem.canOpenFile)
+
+        val inItem = items.first { it.eventId == "in-1" }
+        assertFalse(inItem.isInProgress)
+        assertTrue(inItem.isError)
+        assertEquals("局域网", inItem.transportLabel)
+        assertEquals("接收中断", inItem.statusLabel)
+        assertFalse(inItem.canOpenFile)
+
+        // 归一化结果已回写磁盘且允许被 clearFinished 正常清除
+        val persistedText = recordsFile.readText(Charsets.UTF_8)
+        assertTrue(persistedText.contains("发送中断"))
+        assertTrue(persistedText.contains("接收中断"))
+
+        restarted.clearFinished()
+        assertTrue(restarted.items.value.isEmpty())
+    }
+
+    @Test
+    fun updateProgress_neverWritesToDiskUntilTerminalState() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files")
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        store.add(sampleItem("prog-1", isIncoming = true, isInProgress = true, status = "接收中 0%", localUri = ""))
+        val initialDiskSnapshot = recordsFile.readText(Charsets.UTF_8)
+
+        for (step in 1..20) {
+            store.updateProgress("prog-1", step * 200L, 1024.0 * step, "局域网", "接收中 ${step * 5}%")
+        }
+
+        // 内存状态实时更新，但磁盘内容保持与 add 时完全一致
+        assertEquals(4000L, store.items.value.first().transferredBytes)
+        assertEquals(initialDiskSnapshot, recordsFile.readText(Charsets.UTF_8))
+
+        store.markCompleted("prog-1", "done.pdf", "content://downloads/done", "局域网", "已存至 Download/ClipSync")
+        val finalDiskSnapshot = recordsFile.readText(Charsets.UTF_8)
+        assertTrue(finalDiskSnapshot.contains("done.pdf"))
+        assertTrue(finalDiskSnapshot.contains("已存至 Download/ClipSync"))
+    }
+
+    @Test
+    fun clearFinished_persistsRemovalAndKeepsInProgress() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files")
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        store.add(sampleItem("done-1", isIncoming = true, isInProgress = false))
+        store.add(sampleItem("active-1", isIncoming = false, isInProgress = true, status = "发送中 40%"))
+        store.clearFinished()
+
+        assertEquals(listOf("active-1"), store.items.value.map { it.eventId })
+
+        val reloaded = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        assertEquals(listOf("active-1"), reloaded.items.value.map { it.eventId })
+        assertEquals("发送中断", reloaded.items.value.first().statusLabel)
+    }
+
+    @Test
+    fun maxItemsTrim_prefersDroppingFinishedItemsAndPersistsCap() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files")
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile, maxItems = 3)
+        store.add(sampleItem("inprog-old", isIncoming = true, isInProgress = true, status = "接收中 10%"))
+        store.add(sampleItem("fin-1", isIncoming = true, isInProgress = false))
+        store.add(sampleItem("fin-2", isIncoming = true, isInProgress = false))
+        store.add(sampleItem("fin-3", isIncoming = true, isInProgress = false))
+
+        assertEquals(listOf("fin-3", "fin-2", "inprog-old"), store.items.value.map { it.eventId })
+
+        val reloaded = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile, maxItems = 3)
+        assertEquals(3, reloaded.items.value.size)
+        assertEquals(listOf("fin-3", "fin-2", "inprog-old"), reloaded.items.value.map { it.eventId })
+    }
+
+    @Test
+    fun corruptJsonAndOrphanPartFiles_areHandledSafelyOnStartup() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files").apply { mkdirs() }
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+        recordsFile.writeText("{ broken json !!!", Charsets.UTF_8)
+
+        val orphanPart = File(fallbackDir, ".stale-1234.clipsync.part").apply { writeText("partial") }
+        val realFile = File(fallbackDir, "keep.txt").apply { writeText("ok") }
+
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        assertTrue(store.items.value.isEmpty())
+        assertFalse(orphanPart.exists())
+        assertTrue(realFile.exists())
+    }
+}

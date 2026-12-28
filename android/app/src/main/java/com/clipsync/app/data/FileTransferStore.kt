@@ -2,6 +2,7 @@ package com.clipsync.app.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.os.ParcelFileDescriptor
@@ -10,9 +11,12 @@ import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.protocol.ProtocolConstants
+import com.clipsync.app.protocol.ProtocolJson
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -21,6 +25,27 @@ import java.io.OutputStream
 import java.util.Locale
 import java.util.UUID
 
+/**
+ * 单条文件传输记录（支持持久化至本地 JSON 文件并在应用重启后恢复）。
+ *
+ * @property eventId 传输唯一事件 ID
+ * @property timeMillis 传输开始时间戳（毫秒）
+ * @property isIncoming 是否为接收文件（`false` 表示本机发送）
+ * @property fileName 文件展示名
+ * @property mime 文件 MIME 类型
+ * @property senderName 对端设备名称或发送目标展示文案
+ * @property localUri 本地文件访问 URI（MediaStore / FileProvider / SAF）
+ * @property byteSize 文件总字节数
+ * @property transportLabel 传输通道标签（如局域网、中转、离线）
+ * @property statusLabel 当前状态文案
+ * @property isError 是否传输失败
+ * @property isInProgress 是否仍在传输中（仅运行态为 `true`，重启加载时自动归一化为中断）
+ * @property isCancelled 是否已取消
+ * @property transferredBytes 已传输字节数
+ * @property progressPercent 当前进度百分比（0~100）
+ * @property speedLabel 实时速率展示文本
+ */
+@Serializable
 data class FileTransferItem(
     val eventId: String,
     val timeMillis: Long,
@@ -62,29 +87,55 @@ interface IncomingFileSink {
     fun abort()
 }
 
-class FileTransferStore(private val context: Context) {
-    private val maxItems = 50
-    private val fallbackDir = File(context.filesDir, "received_files").apply { mkdirs() }
+class FileTransferStore internal constructor(
+    private val context: Context?,
+    private val fallbackDir: File,
+    private val recordsFile: File? = null,
+    private val maxItems: Int = DEFAULT_MAX_ITEMS
+) {
+    constructor(context: Context) : this(
+        context = context.applicationContext,
+        fallbackDir = File(context.applicationContext.filesDir, "received_files"),
+        recordsFile = File(context.applicationContext.filesDir, RECORDS_FILE_NAME),
+        maxItems = DEFAULT_MAX_ITEMS
+    )
+
     private val _items = MutableStateFlow<List<FileTransferItem>>(emptyList())
     val items: StateFlow<List<FileTransferItem>> = _items.asStateFlow()
 
     private val gate = Any()
 
+    init {
+        fallbackDir.mkdirs()
+        cleanupOrphanPartFiles()
+        val rawLoaded = loadPersistedItems()
+        val normalized = normalizeLoadedItems(rawLoaded)
+        _items.value = normalized
+        if (rawLoaded != normalized) {
+            persistSnapshot(normalized)
+        }
+    }
+
+    private fun requireContext(): Context =
+        checkNotNull(context) { "Android Context is required for file storage operations" }
+
     fun add(item: FileTransferItem) {
         synchronized(gate) {
-            val list = _items.value.toMutableList()
+            val list = _items.value.filterNot { it.eventId == item.eventId }.toMutableList()
             list.add(0, item)
-            if (list.size > maxItems) {
-                list.subList(maxItems, list.size).clear()
-            }
+            val dropped = trimExcessItems(list)
             _items.value = list
+            persistSnapshot(list)
+            releaseDroppedUriPermissions(dropped, list)
         }
     }
 
     fun updateStatus(eventId: String, transportLabel: String, statusLabel: String, isError: Boolean = false) {
         synchronized(gate) {
-            _items.value = _items.value.map {
+            var changed = false
+            val updated = _items.value.map {
                 if (it.eventId == eventId) {
+                    changed = true
                     it.copy(
                         transportLabel = transportLabel,
                         statusLabel = statusLabel,
@@ -93,6 +144,10 @@ class FileTransferStore(private val context: Context) {
                         speedLabel = ""
                     )
                 } else it
+            }
+            if (changed) {
+                _items.value = updated
+                persistSnapshot(updated)
             }
         }
     }
@@ -133,8 +188,10 @@ class FileTransferStore(private val context: Context) {
         statusLabel: String
     ) {
         synchronized(gate) {
-            _items.value = _items.value.map {
+            var changed = false
+            val updated = _items.value.map {
                 if (it.eventId == eventId) {
+                    changed = true
                     it.copy(
                         fileName = finalFileName,
                         localUri = localUri,
@@ -149,13 +206,19 @@ class FileTransferStore(private val context: Context) {
                     )
                 } else it
             }
+            if (changed) {
+                _items.value = updated
+                persistSnapshot(updated)
+            }
         }
     }
 
     fun markFailed(eventId: String, transportLabel: String, statusLabel: String) {
         synchronized(gate) {
-            _items.value = _items.value.map {
+            var changed = false
+            val updated = _items.value.map {
                 if (it.eventId == eventId) {
+                    changed = true
                     it.copy(
                         speedLabel = "",
                         isInProgress = false,
@@ -165,13 +228,19 @@ class FileTransferStore(private val context: Context) {
                     )
                 } else it
             }
+            if (changed) {
+                _items.value = updated
+                persistSnapshot(updated)
+            }
         }
     }
 
     fun markCancelled(eventId: String, statusLabel: String, transportLabel: String? = null) {
         synchronized(gate) {
-            _items.value = _items.value.map {
+            var changed = false
+            val updated = _items.value.map {
                 if (it.eventId == eventId) {
+                    changed = true
                     it.copy(
                         speedLabel = "",
                         isInProgress = false,
@@ -182,12 +251,21 @@ class FileTransferStore(private val context: Context) {
                     )
                 } else it
             }
+            if (changed) {
+                _items.value = updated
+                persistSnapshot(updated)
+            }
         }
     }
 
     fun clearFinished() {
         synchronized(gate) {
-            _items.value = _items.value.filter { it.isInProgress }
+            val current = _items.value
+            val (kept, dropped) = current.partition { it.isInProgress }
+            if (dropped.isEmpty()) return
+            _items.value = kept
+            persistSnapshot(kept)
+            releaseDroppedUriPermissions(dropped, kept)
         }
     }
 
@@ -195,12 +273,119 @@ class FileTransferStore(private val context: Context) {
         clearFinished()
     }
 
+    private fun trimExcessItems(list: MutableList<FileTransferItem>): List<FileTransferItem> {
+        if (list.size <= maxItems) return emptyList()
+        val dropped = ArrayList<FileTransferItem>()
+        while (list.size > maxItems) {
+            val idx = list.indexOfLast { !it.isInProgress }.takeIf { it >= 0 } ?: list.lastIndex
+            dropped.add(list.removeAt(idx))
+        }
+        return dropped
+    }
+
+    private fun loadPersistedItems(): List<FileTransferItem> {
+        val file = recordsFile ?: return emptyList()
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val raw = file.readText(Charsets.UTF_8)
+            if (raw.isBlank()) emptyList()
+            else ProtocolJson.json.decodeFromString<List<FileTransferItem>>(raw)
+        }.onFailure { err ->
+            AppLogger.warn("FileTransferStore", "Failed to load persisted file transfer records: ${err.message}")
+        }.getOrDefault(emptyList())
+    }
+
+    private fun normalizeLoadedItems(raw: List<FileTransferItem>): List<FileTransferItem> {
+        if (raw.isEmpty()) return emptyList()
+        val seen = HashSet<String>(raw.size)
+        val normalized = ArrayList<FileTransferItem>(minOf(raw.size, maxItems))
+        for (item in raw) {
+            if (item.eventId.isBlank() || !seen.add(item.eventId)) continue
+            val fixed = if (item.isInProgress) {
+                val safeTransport = if (item.transportLabel.isBlank() || item.transportLabel == "准备中") {
+                    "中断"
+                } else {
+                    item.transportLabel
+                }
+                item.copy(
+                    isInProgress = false,
+                    isError = true,
+                    isCancelled = false,
+                    speedLabel = "",
+                    transportLabel = safeTransport,
+                    statusLabel = if (item.isIncoming) "接收中断" else "发送中断"
+                )
+            } else {
+                item
+            }
+            normalized.add(fixed)
+            if (normalized.size >= maxItems) break
+        }
+        return normalized
+    }
+
+    private fun persistSnapshot(items: List<FileTransferItem>) {
+        val file = recordsFile ?: return
+        runCatching {
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            val payload = ProtocolJson.json.encodeToString(items).toByteArray(Charsets.UTF_8)
+            FileOutputStream(tmp).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }.onFailure { err ->
+            AppLogger.warn("FileTransferStore", "Failed to persist file transfer records: ${err.message}")
+        }
+    }
+
+    private fun cleanupOrphanPartFiles() {
+        runCatching {
+            fallbackDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.endsWith(".clipsync.part")) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
+
+    private fun releaseDroppedUriPermissions(
+        dropped: List<FileTransferItem>,
+        kept: List<FileTransferItem>
+    ) {
+        val ctx = context ?: return
+        if (dropped.isEmpty()) return
+        val keptUris = kept.asSequence().map { it.localUri }.filter { it.isNotBlank() }.toHashSet()
+        val candidateUris = dropped.asSequence()
+            .filter { !it.isIncoming && it.localUri.isNotBlank() && it.localUri !in keptUris }
+            .map { it.localUri }
+            .toSet()
+        if (candidateUris.isEmpty()) return
+
+        runCatching {
+            val resolver = ctx.contentResolver
+            for (perm in resolver.persistedUriPermissions) {
+                if (perm.isReadPermission && perm.uri.toString() in candidateUris) {
+                    runCatching {
+                        resolver.releasePersistableUriPermission(perm.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+            }
+        }
+    }
+
     fun openIncomingFileSink(rawFileName: String?, mime: String, transferId: String): IncomingFileSink {
+        val ctx = requireContext()
         val safeName = ClipboardPayload.sanitizeFileName(rawFileName)
         val resolvedMime = mime.ifBlank { guessMimeFromName(safeName) }
 
         val mediaSink = runCatching {
-            val resolver = context.contentResolver
+            val resolver = ctx.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, safeName)
                 put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
@@ -278,7 +463,7 @@ class FileTransferStore(private val context: Context) {
                     partFile.copyTo(target, overwrite = false)
                     partFile.delete()
                 }
-                val providerUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
+                val providerUri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", target)
                 return Pair(target.name, providerUri.toString())
             }
 
@@ -305,7 +490,7 @@ class FileTransferStore(private val context: Context) {
 
     fun inspectFileUri(uri: Uri, preopenFd: Boolean = false): Result<LocalFileSource> {
         return runCatching {
-            val resolver = context.contentResolver
+            val resolver = requireContext().contentResolver
             val (queriedName, queriedSize) = queryDisplayNameAndSize(uri)
             val name = ClipboardPayload.sanitizeFileName(
                 queriedName ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file.bin"
@@ -350,13 +535,13 @@ class FileTransferStore(private val context: Context) {
         if (source.preopenedPfd != null) {
             return ParcelFileDescriptor.AutoCloseInputStream(source.preopenedPfd)
         }
-        return context.contentResolver.openInputStream(source.uri)
+        return requireContext().contentResolver.openInputStream(source.uri)
             ?: error("无法读取所选文件：${source.fileName}")
     }
 
     private fun countStreamBytes(uri: Uri): Long {
         var total = 0L
-        context.contentResolver.openInputStream(uri)?.use { input ->
+        requireContext().contentResolver.openInputStream(uri)?.use { input ->
             val buf = ByteArray(64 * 1024)
             while (true) {
                 val n = input.read(buf)
@@ -371,7 +556,7 @@ class FileTransferStore(private val context: Context) {
 
     private fun queryDisplayNameAndSize(uri: Uri): Pair<String?, Long> {
         return runCatching {
-            context.contentResolver.query(
+            requireContext().contentResolver.query(
                 uri,
                 arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
                 null,
@@ -389,6 +574,9 @@ class FileTransferStore(private val context: Context) {
     }
 
     companion object {
+        const val DEFAULT_MAX_ITEMS = 100
+        const val RECORDS_FILE_NAME = "file_transfers.json"
+
         fun formatSize(bytes: Long): String = when {
             bytes < 1024L -> "$bytes B"
             bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)

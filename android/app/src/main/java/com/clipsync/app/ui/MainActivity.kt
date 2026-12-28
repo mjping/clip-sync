@@ -140,6 +140,11 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNullOrEmpty()) return@registerForActivityResult
+        for (uri in uris) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
         sendSelectedUris(uris)
     }
 
@@ -582,8 +587,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnClearFiles.setOnClickListener {
-            app.fileTransferStore.clearFinished()
-            Toast.makeText(this, "已清空已完成的文件记录", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch {
+                withContext(Dispatchers.IO) { app.fileTransferStore.clearFinished() }
+                Toast.makeText(this@MainActivity, "已清空已完成的文件记录", Toast.LENGTH_SHORT).show()
+            }
         }
 
         binding.btnShizukuAction.setOnClickListener {
@@ -952,15 +959,53 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "文件路径无效", Toast.LENGTH_SHORT).show()
             return
         }
-        runCatching {
-            val uri = Uri.parse(item.localUri)
-            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, item.mime.ifBlank { "*/*" })
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val uri = runCatching { Uri.parse(item.localUri) }.getOrNull()
+        if (uri == null) {
+            Toast.makeText(this, "文件路径无效", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        lifecycleScope.launch {
+            val precheckError = withContext(Dispatchers.IO) {
+                try {
+                    contentResolver.openAssetFileDescriptor(uri, "r")?.close()
+                    null
+                } catch (_: SecurityException) {
+                    if (item.isIncoming) {
+                        "无权访问该文件，请到 Download/ClipSync 目录中查看"
+                    } else {
+                        "原文件访问权限已失效，请在系统文件管理器或原应用中查看"
+                    }
+                } catch (_: java.io.FileNotFoundException) {
+                    if (item.isIncoming) {
+                        "文件已被移动或删除（原保存位置：Download/ClipSync）"
+                    } else {
+                        "原文件已被移动或删除"
+                    }
+                } catch (_: Throwable) {
+                    // 部分虚拟文档提供方不支持 openAssetFileDescriptor，交由系统应用尝试打开
+                    null
+                }
             }
-            startActivity(Intent.createChooser(viewIntent, "打开 ${item.fileName}"))
-        }.onFailure {
-            Toast.makeText(this, "未找到可打开该文件的应用，文件位于 Download/ClipSync", Toast.LENGTH_LONG).show()
+            if (isFinishing || isDestroyed) return@launch
+            if (precheckError != null) {
+                Toast.makeText(this@MainActivity, precheckError, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            runCatching {
+                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, item.mime.ifBlank { "*/*" })
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(viewIntent, "打开 ${item.fileName}"))
+            }.onFailure {
+                val fallbackMsg = if (item.isIncoming) {
+                    "未找到可打开该文件的应用，文件位于 Download/ClipSync"
+                } else {
+                    "未找到可打开该文件的应用"
+                }
+                Toast.makeText(this@MainActivity, fallbackMsg, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
