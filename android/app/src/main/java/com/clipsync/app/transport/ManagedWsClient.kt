@@ -92,13 +92,13 @@ class ManagedWsClient(
     private val pendingPongs = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
 
     @Volatile
-    private var pendingRoomsList: CompletableDeferred<List<LobbyRoomInfo>>? = null
+    private var pendingRoomsList: CompletableDeferred<List<LobbyRoomInfo>?>? = null
 
     @Volatile
-    private var pendingRoomMetaResult: CompletableDeferred<RoomMetaResultMessage>? = null
+    private var pendingRoomMetaResult: CompletableDeferred<RoomMetaResultMessage?>? = null
 
     @Volatile
-    private var pendingRoomNameCheck: CompletableDeferred<CheckRoomNameResultMessage>? = null
+    private var pendingRoomNameCheck: CompletableDeferred<CheckRoomNameResultMessage?>? = null
 
     @Volatile
     var publicRoomId: String? = null
@@ -158,12 +158,27 @@ class ManagedWsClient(
     }
 
     fun forceResetConnection() {
-        if (state == WsClientState.AuthFailed) {
+        val oldActive = activeSocket
+        val oldCurrent = currentSocket
+        val oldDone = currentSessionDone
+        activeSocket = null
+        currentSocket = null
+        val hadPeers = peers.isNotEmpty()
+        peers = emptyList()
+        cancelPendingRequests()
+        clearPendingPongs()
+        if (hadPeers) {
+            onPeersChanged(emptyList())
+        }
+        if (state != WsClientState.Disconnected) {
             setState(WsClientState.Reconnecting, "")
         }
-        activeSocket?.cancel()
-        currentSocket?.cancel()
-        currentSessionDone?.complete(REASON_NETWORK_RESET)
+        oldActive?.cancel()
+        if (oldCurrent !== oldActive) {
+            oldCurrent?.cancel()
+        }
+        runCatching { okHttp.connectionPool.evictAll() }
+        oldDone?.complete(REASON_NETWORK_RESET)
         wakeSignal?.complete(Unit)
     }
 
@@ -193,14 +208,14 @@ class ManagedWsClient(
     suspend fun sendRoomMetaAndAwait(roomName: String, visibleInLobby: Boolean): RoomMetaResultMessage? {
         val ws = activeSocket ?: return null
         if (state != WsClientState.Ready) return null
-        val deferred = CompletableDeferred<RoomMetaResultMessage>()
-        pendingRoomMetaResult?.cancel()
+        val deferred = CompletableDeferred<RoomMetaResultMessage?>()
+        pendingRoomMetaResult?.complete(null)
         pendingRoomMetaResult = deferred
         val sent = runCatching {
             ws.send(ProtocolJson.encode(RoomMetaMessage(roomName = roomName, roomVisible = visibleInLobby)))
         }.getOrDefault(false)
         if (!sent) {
-            pendingRoomMetaResult = null
+            if (pendingRoomMetaResult === deferred) pendingRoomMetaResult = null
             return null
         }
         return withTimeoutOrNull(5_000L) { deferred.await() }.also {
@@ -211,14 +226,14 @@ class ManagedWsClient(
     suspend fun checkRoomNameAvailable(roomName: String): CheckRoomNameResultMessage? {
         val ws = activeSocket ?: return null
         if (state != WsClientState.Ready) return null
-        val deferred = CompletableDeferred<CheckRoomNameResultMessage>()
-        pendingRoomNameCheck?.cancel()
+        val deferred = CompletableDeferred<CheckRoomNameResultMessage?>()
+        pendingRoomNameCheck?.complete(null)
         pendingRoomNameCheck = deferred
         val sent = runCatching {
             ws.send(ProtocolJson.encode(CheckRoomNameMessage(roomName = roomName)))
         }.getOrDefault(false)
         if (!sent) {
-            pendingRoomNameCheck = null
+            if (pendingRoomNameCheck === deferred) pendingRoomNameCheck = null
             return null
         }
         return withTimeoutOrNull(5_000L) { deferred.await() }.also {
@@ -229,12 +244,12 @@ class ManagedWsClient(
     suspend fun requestRoomsList(): List<LobbyRoomInfo>? {
         val ws = activeSocket ?: return null
         if (state != WsClientState.Ready) return null
-        val deferred = CompletableDeferred<List<LobbyRoomInfo>>()
-        pendingRoomsList?.cancel()
+        val deferred = CompletableDeferred<List<LobbyRoomInfo>?>()
+        pendingRoomsList?.complete(null)
         pendingRoomsList = deferred
         val sent = runCatching { ws.send(ProtocolJson.encode(ListRoomsMessage())) }.getOrDefault(false)
         if (!sent) {
-            pendingRoomsList = null
+            if (pendingRoomsList === deferred) pendingRoomsList = null
             return null
         }
         return withTimeoutOrNull(6_000L) { deferred.await() }.also {
@@ -257,6 +272,8 @@ class ManagedWsClient(
     }
 
     fun stop() {
+        cancelPendingRequests()
+        clearPendingPongs()
         activeSocket?.close(1000, "stop")
         currentSocket?.cancel()
         currentSessionDone?.complete(REASON_STOP)
@@ -290,11 +307,16 @@ class ManagedWsClient(
             val request = Request.Builder().url(endpointUrl).build()
             val ws = okHttp.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (sessionDone.isCompleted) {
+                        webSocket.cancel()
+                        return
+                    }
                     AppLogger.info("WsClient", "WebSocket opened ($transportTag) to $endpointUrl; awaiting challenge")
                     setState(WsClientState.Authenticating, "")
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (sessionDone.isCompleted) return
                     val type = ProtocolJson.peekType(text) ?: return
                     when (type) {
                         "challenge" -> {
@@ -343,6 +365,7 @@ class ManagedWsClient(
 
                         "auth_ok" -> {
                             runCatching {
+                                if (sessionDone.isCompleted) return
                                 val ok = ProtocolJson.decode<AuthOkMessage>(text)
                                 if (isLanDirect) {
                                     val nonce = expectedNonce ?: error("missing nonce")
@@ -356,6 +379,10 @@ class ManagedWsClient(
                                         sessionDone.complete("局域网对端密钥不匹配")
                                         return
                                     }
+                                }
+                                if (sessionDone.isCompleted) {
+                                    webSocket.cancel()
+                                    return
                                 }
 
                                 activeSocket = webSocket
@@ -521,11 +548,14 @@ class ManagedWsClient(
             val reason = sessionDone.await()
             handshakeTimeoutJob.cancel()
             heartbeatJob?.cancel()
-            activeSocket = null
+            if (activeSocket === ws) activeSocket = null
             if (currentSocket === ws) currentSocket = null
             if (currentSessionDone === sessionDone) currentSessionDone = null
-            peers = emptyList()
-            onPeersChanged(peers)
+            if (peers.isNotEmpty()) {
+                peers = emptyList()
+                onPeersChanged(peers)
+            }
+            cancelPendingRequests()
             clearPendingPongs()
             onSessionDisconnected()
             ws.cancel()
@@ -590,6 +620,15 @@ class ManagedWsClient(
         } else {
             withTimeoutOrNull(timeoutMs) { signal.await() }
         }
+    }
+
+    private fun cancelPendingRequests() {
+        pendingRoomsList?.complete(null)
+        pendingRoomsList = null
+        pendingRoomMetaResult?.complete(null)
+        pendingRoomMetaResult = null
+        pendingRoomNameCheck?.complete(null)
+        pendingRoomNameCheck = null
     }
 
     private fun clearPendingPongs() {

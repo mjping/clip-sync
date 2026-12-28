@@ -1,6 +1,8 @@
 package com.clipsync.app.transport
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import com.clipsync.app.crypto.DerivedKeys
 import com.clipsync.app.protocol.LanDiscoveryPacket
@@ -8,6 +10,7 @@ import com.clipsync.app.protocol.ProtocolConstants
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -137,6 +140,7 @@ class LanDiscoveryClient(private val context: Context) {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
                 socket.soTimeout = 420
+                bindToActiveLanNetworkIfAvailable(socket)
 
                 val probeBytes = LanDiscoveryPacket.encodeOpenDiscovery(
                     type = LanDiscoveryPacket.TYPE_DISCOVER_PROBE,
@@ -157,8 +161,8 @@ class LanDiscoveryClient(private val context: Context) {
                     )
                 }
 
-                val targets = collectBroadcastTargets()
                 fun sendBurst() {
+                    val targets = collectActiveLanBroadcastTargets()
                     for (t in targets) {
                         runCatching {
                             socket.send(DatagramPacket(probeBytes, probeBytes.size, t, udpPort))
@@ -177,7 +181,7 @@ class LanDiscoveryClient(private val context: Context) {
                 val deadline = startMs + timeoutMs
                 val buf = ByteArray(4096)
 
-                while (System.currentTimeMillis() < deadline) {
+                while (currentCoroutineContext().isActive && System.currentTimeMillis() < deadline) {
                     val pkt = DatagramPacket(buf, buf.size)
                     try {
                         socket.receive(pkt)
@@ -311,6 +315,48 @@ class LanDiscoveryClient(private val context: Context) {
         responderSocket = null
     }
 
+    private fun bindToActiveLanNetworkIfAvailable(socket: DatagramSocket) {
+        runCatching {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return
+            val active = cm.activeNetwork ?: return
+            val caps = cm.getNetworkCapabilities(active) ?: return
+            val isLan = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            if (isLan && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                active.bindSocket(socket)
+            }
+        }
+    }
+
+    private fun collectActiveLanBroadcastTargets(): List<InetAddress> {
+        val targeted = runCatching {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching null
+            val active = cm.activeNetwork ?: return@runCatching null
+            val caps = cm.getNetworkCapabilities(active) ?: return@runCatching null
+            val isLan = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            if (!isLan || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@runCatching null
+            val lp = cm.getLinkProperties(active) ?: return@runCatching null
+            val result = linkedSetOf<InetAddress>()
+            runCatching { result.add(InetAddress.getByName("255.255.255.255")) }
+            var foundSubnetBroadcast = false
+            for (linkAddr in lp.linkAddresses) {
+                val addr = linkAddr.address
+                if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    computeIpv4Broadcast(addr, linkAddr.prefixLength)?.let {
+                        result.add(it)
+                        foundSubnetBroadcast = true
+                    }
+                }
+            }
+            if (foundSubnetBroadcast) result.toList() else null
+        }.getOrNull()
+
+        return targeted ?: collectBroadcastTargets()
+    }
+
     private fun collectBroadcastTargets(): List<InetAddress> {
         val result = linkedSetOf<InetAddress>()
         runCatching { result.add(InetAddress.getByName("255.255.255.255")) }
@@ -328,5 +374,27 @@ class LanDiscoveryClient(private val context: Context) {
             }
         }
         return result.toList()
+    }
+
+    companion object {
+        /** 根据 IPv4 地址和前缀长度计算有向子网广播地址；`/31`、`/32` 或非法前缀返回 `null`。 */
+        internal fun computeIpv4Broadcast(address: Inet4Address, prefixLength: Int): InetAddress? {
+            if (prefixLength !in 1..30) return null
+            val raw = address.address
+            if (raw.size != 4) return null
+            val ipInt = ((raw[0].toInt() and 0xFF) shl 24) or
+                ((raw[1].toInt() and 0xFF) shl 16) or
+                ((raw[2].toInt() and 0xFF) shl 8) or
+                (raw[3].toInt() and 0xFF)
+            val hostMask = ((1L shl (32 - prefixLength)) - 1L).toInt()
+            val bcast = ipInt or hostMask
+            val out = byteArrayOf(
+                ((bcast ushr 24) and 0xFF).toByte(),
+                ((bcast ushr 16) and 0xFF).toByte(),
+                ((bcast ushr 8) and 0xFF).toByte(),
+                (bcast and 0xFF).toByte()
+            )
+            return runCatching { InetAddress.getByAddress(out) }.getOrNull()
+        }
     }
 }

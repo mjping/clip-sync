@@ -2,9 +2,9 @@ package com.clipsync.app.transport
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import com.clipsync.app.clipboard.AndroidClipboardController
 import com.clipsync.app.clipboard.LocalCapturedClip
 import com.clipsync.app.crypto.ClipboardPayload
@@ -52,7 +52,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.Inet4Address
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 enum class StatusLevel {
     Unconfigured,
@@ -214,6 +216,15 @@ class HybridSyncEngine(
     private val lobbyGate = Any()
     private var relayLobbyRooms: List<LobbyRoomInfo> = emptyList()
 
+    private val networkTracker = NetworkChangeTracker()
+    private val networkCapsCache = ConcurrentHashMap<Long, NetworkCapabilities>()
+    private val networkLinkCache = ConcurrentHashMap<Long, LinkProperties>()
+    private val lanGeneration = AtomicLong(0L)
+    private val refreshGate = Any()
+    private var activeRefreshJob: Job? = null
+    private var activeRefreshGen: Long = -1L
+    private var networkRefreshDebounceJob: Job? = null
+
     @Volatile
     private var pendingLobbyRefresh: Boolean = false
 
@@ -222,23 +233,48 @@ class HybridSyncEngine(
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            triggerReconnectAndProbe(forceAbortPending = false)
+            val handle = network.networkHandle
+            val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
+            val lp = runCatching { connectivityManager.getLinkProperties(network) }.getOrNull()
+            if (caps != null) networkCapsCache[handle] = caps
+            if (lp != null) networkLinkCache[handle] = lp
+            val fp = buildNetworkFingerprint(handle, caps ?: networkCapsCache[handle], lp ?: networkLinkCache[handle])
+            applyNetworkTransition(networkTracker.onNetworkUpdated(fp), reason = "onAvailable($handle)")
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                lanClients.values.forEach { it.triggerImmediateReconnect(abortInFlightHandshake = false) }
-            } else if (!isOnWifi()) {
-                lanClients.values.forEach { it.forceResetConnection() }
+            val handle = network.networkHandle
+            val tracked = networkTracker.currentHandle
+            if (tracked != null && tracked != handle) {
+                val activeHandle = runCatching { connectivityManager.activeNetwork?.networkHandle }.getOrNull()
+                if (activeHandle != handle) return
             }
-            emitStatus()
+            networkCapsCache[handle] = caps
+            val lp = networkLinkCache[handle] ?: runCatching { connectivityManager.getLinkProperties(network) }.getOrNull()
+                ?.also { networkLinkCache[handle] = it }
+            val fp = buildNetworkFingerprint(handle, caps, lp)
+            applyNetworkTransition(networkTracker.onNetworkUpdated(fp), reason = "onCapabilitiesChanged($handle)")
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val handle = network.networkHandle
+            val tracked = networkTracker.currentHandle
+            if (tracked != null && tracked != handle) {
+                val activeHandle = runCatching { connectivityManager.activeNetwork?.networkHandle }.getOrNull()
+                if (activeHandle != handle) return
+            }
+            networkLinkCache[handle] = linkProperties
+            val caps = networkCapsCache[handle] ?: runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
+                ?.also { networkCapsCache[handle] = it }
+            val fp = buildNetworkFingerprint(handle, caps, linkProperties)
+            applyNetworkTransition(networkTracker.onNetworkUpdated(fp), reason = "onLinkPropertiesChanged($handle)")
         }
 
         override fun onLost(network: Network) {
-            if (!isOnWifi()) {
-                lanClients.values.forEach { it.forceResetConnection() }
-            }
-            triggerReconnectAndProbe(forceAbortPending = false)
+            val handle = network.networkHandle
+            networkCapsCache.remove(handle)
+            networkLinkCache.remove(handle)
+            applyNetworkTransition(networkTracker.onNetworkLost(handle), reason = "onLost($handle)")
         }
     }
 
@@ -334,50 +370,104 @@ class HybridSyncEngine(
         refreshLobbyRooms()
     }
 
+    /**
+     * 前台恢复时主动核对当前系统默认网络，若后台期间漏收网络切换回调则立即清理旧局域网缓存并刷新房间信息。
+     *
+     * @return 是否检测到网络变化并已触发相应清理/刷新
+     */
+    fun reconcileActiveNetwork(): Boolean {
+        val activeFp = captureActiveNetworkFingerprint()
+        val action = networkTracker.reconcile(activeFp)
+        if (action.isEmpty) return false
+        applyNetworkTransition(action, reason = "reconcileActiveNetwork")
+        return true
+    }
+
     fun refreshLobbyRooms() {
-        scope.launch {
-            if (_isScanningLan.value) {
-                pendingLobbyRefresh = true
-                return@launch
+        val targetGen = lanGeneration.get()
+        var jobToCancel: Job? = null
+        var newJobRef: Job? = null
+
+        synchronized(refreshGate) {
+            networkRefreshDebounceJob?.cancel()
+            networkRefreshDebounceJob = null
+
+            val existing = activeRefreshJob
+            if (existing?.isActive == true) {
+                if (activeRefreshGen != targetGen) {
+                    jobToCancel = existing
+                    pendingLobbyRefresh = false
+                } else {
+                    pendingLobbyRefresh = true
+                    return
+                }
             }
+
             _isScanningLan.value = true
-            emitStatus()
-            try {
-                while (scope.isActive) {
-                    pendingLobbyRefresh = false
-                    val config = configStore.current
-                    val localGroupId = keys?.groupId ?: ""
-                    val lanJob = async {
-                        lanDiscovery.scanOpenLanDevices(
-                            deviceId = config.deviceId,
-                            deviceName = config.deviceName,
-                            localGroupId = localGroupId,
-                            udpPort = config.lanUdpPort,
-                            keys = keys
-                        )
-                    }
-                    val relayJob = async { fetchRelayLobbyRoomsInternal(config) }
+            activeRefreshGen = targetGen
+            val launched = scope.launch {
+                try {
+                    while (scope.isActive) {
+                        val gen = synchronized(refreshGate) {
+                            pendingLobbyRefresh = false
+                            lanGeneration.get().also { activeRefreshGen = it }
+                        }
+                        val config = configStore.current
+                        val localGroupId = keys?.groupId ?: ""
+                        val lanJob = async {
+                            val scanned = lanDiscovery.scanOpenLanDevices(
+                                deviceId = config.deviceId,
+                                deviceName = config.deviceName,
+                                localGroupId = localGroupId,
+                                udpPort = config.lanUdpPort,
+                                keys = keys
+                            )
+                            if (isActive && lanGeneration.get() == gen) {
+                                rawScannedDevices.clear()
+                                for (d in scanned) {
+                                    rawScannedDevices[d.deviceId] = d
+                                }
+                                emitDiscoveredDevices()
+                            }
+                        }
+                        val relayJob = async {
+                            fetchRelayLobbyRoomsInternal(config)
+                            if (isActive) {
+                                emitLobbyRooms()
+                            }
+                        }
 
-                    val scanned = lanJob.await()
-                    relayJob.await()
+                        lanJob.await()
+                        relayJob.await()
 
-                    rawScannedDevices.clear()
-                    for (d in scanned) {
-                        rawScannedDevices[d.deviceId] = d
+                        val shouldRepeat = synchronized(refreshGate) { pendingLobbyRefresh }
+                        if (!shouldRepeat) break
                     }
-                    emitDiscoveredDevices()
-                    emitLobbyRooms()
-                    if (!pendingLobbyRefresh) break
-                }
-            } finally {
-                _isScanningLan.value = false
-                emitStatus()
-                if (pendingLobbyRefresh) {
-                    pendingLobbyRefresh = false
-                    refreshLobbyRooms()
+                } finally {
+                    var triggerPending = false
+                    synchronized(refreshGate) {
+                        if (activeRefreshJob === newJobRef) {
+                            activeRefreshJob = null
+                            activeRefreshGen = -1L
+                            _isScanningLan.value = false
+                            if (pendingLobbyRefresh) {
+                                pendingLobbyRefresh = false
+                                triggerPending = true
+                            }
+                        }
+                    }
+                    emitStatus()
+                    if (triggerPending && scope.isActive) {
+                        refreshLobbyRooms()
+                    }
                 }
             }
+            newJobRef = launched
+            activeRefreshJob = launched
         }
+
+        jobToCancel?.cancel()
+        emitStatus()
     }
 
     fun findMatchingSavedRoom(room: LobbyRoomItem): SavedRoom? {
@@ -1690,13 +1780,110 @@ class HybridSyncEngine(
         }
     }
 
+    private fun buildNetworkFingerprint(
+        handle: Long,
+        caps: NetworkCapabilities?,
+        lp: LinkProperties?
+    ): NetworkFingerprint {
+        val isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        val isEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        val ipv4Cidrs = linkedSetOf<String>()
+        if (lp != null) {
+            for (la in lp.linkAddresses) {
+                val addr = la.address
+                if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    val host = addr.hostAddress
+                    if (!host.isNullOrBlank()) {
+                        ipv4Cidrs.add("$host/${la.prefixLength}")
+                    }
+                }
+            }
+        }
+        return NetworkFingerprint(
+            networkHandle = handle,
+            isWifi = isWifi,
+            isEthernet = isEthernet,
+            transportKnown = caps != null,
+            interfaceName = lp?.interfaceName?.takeIf { it.isNotBlank() },
+            ipv4Cidrs = ipv4Cidrs
+        )
+    }
+
+    private fun captureActiveNetworkFingerprint(): NetworkFingerprint? {
+        return runCatching {
+            val active = connectivityManager.activeNetwork ?: return null
+            val handle = active.networkHandle
+            val caps = connectivityManager.getNetworkCapabilities(active)
+            val lp = connectivityManager.getLinkProperties(active)
+            if (caps != null) networkCapsCache[handle] = caps
+            if (lp != null) networkLinkCache[handle] = lp
+            buildNetworkFingerprint(handle, caps, lp)
+        }.getOrNull()
+    }
+
+    private fun applyNetworkTransition(action: NetworkTransitionAction, reason: String) {
+        if (action.isEmpty) return
+        AppLogger.info(
+            "SyncEngine",
+            "Network transition [$reason]: clearLan=${action.clearLanDiscovery}, resetLan=${action.resetLanClients}, " +
+                "resetRelay=${action.resetRelayClient}, wakeRelay=${action.wakeRelayClient}, " +
+                "refresh=${action.scheduleLobbyRefresh}, cancelRefresh=${action.cancelScheduledRefresh}"
+        )
+
+        var staleJobToCancel: Job? = null
+        if (action.clearLanDiscovery) {
+            lanGeneration.incrementAndGet()
+            rawScannedDevices.clear()
+        }
+        if (action.cancelScheduledRefresh) {
+            synchronized(refreshGate) {
+                networkRefreshDebounceJob?.cancel()
+                networkRefreshDebounceJob = null
+                pendingLobbyRefresh = false
+                if (activeRefreshGen != lanGeneration.get()) {
+                    staleJobToCancel = activeRefreshJob
+                }
+            }
+            staleJobToCancel?.cancel()
+        }
+
+        if (action.resetLanClients) {
+            lanClients.values.forEach { it.forceResetConnection() }
+        }
+        if (action.resetRelayClient) {
+            relayClient?.forceResetConnection()
+        } else if (action.wakeRelayClient) {
+            relayClient?.triggerImmediateReconnect(abortInFlightHandshake = false)
+        }
+
+        if (action.clearLanDiscovery || action.resetLanClients || action.resetRelayClient) {
+            emitDiscoveredDevices()
+            emitStatus()
+        }
+
+        if (action.scheduleLobbyRefresh) {
+            scheduleNetworkLobbyRefresh()
+        }
+    }
+
+    private fun scheduleNetworkLobbyRefresh() {
+        val scheduledGen = lanGeneration.get()
+        synchronized(refreshGate) {
+            networkRefreshDebounceJob?.cancel()
+            networkRefreshDebounceJob = scope.launch {
+                delay(350L)
+                if (!scope.isActive) return@launch
+                if (lanGeneration.get() != scheduledGen) return@launch
+                refreshLobbyRooms()
+            }
+        }
+    }
+
     private fun registerNetworkCallback() {
         if (networkCallbackRegistered) return
         runCatching {
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            connectivityManager.registerNetworkCallback(req, networkCallback)
+            networkTracker.seed(captureActiveNetworkFingerprint())
+            connectivityManager.registerDefaultNetworkCallback(networkCallback)
             networkCallbackRegistered = true
         }
     }
@@ -1716,6 +1903,15 @@ class HybridSyncEngine(
             runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
             networkCallbackRegistered = false
         }
+        synchronized(refreshGate) {
+            networkRefreshDebounceJob?.cancel()
+            networkRefreshDebounceJob = null
+            activeRefreshJob?.cancel()
+            activeRefreshJob = null
+            pendingLobbyRefresh = false
+        }
+        networkCapsCache.clear()
+        networkLinkCache.clear()
         stopClientsOnly()
         scope.cancel()
     }

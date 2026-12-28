@@ -197,6 +197,14 @@ class MainActivity : AppCompatActivity() {
         applyExcludeFromRecents(app.configStore.current.excludeFromRecents)
         app.shizukuBridge.refreshAndBind()
         refreshKeepAliveUi()
+        val networkChanged = app.syncEngine.reconcileActiveNetwork()
+        if (currentTab == MainTab.PAIRING &&
+            !networkChanged &&
+            !app.syncEngine.isSwitchingRoom &&
+            !app.syncEngine.isScanningLan.value
+        ) {
+            app.syncEngine.refreshLobbyRooms()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

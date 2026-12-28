@@ -101,8 +101,11 @@ object RoomLobbyClient {
             }
         })
 
-        val res = withTimeoutOrNull(12_000L) { result.await() }
-        ws.cancel()
+        val res = try {
+            withTimeoutOrNull(12_000L) { result.await() }
+        } finally {
+            ws.cancel()
+        }
         res ?: LobbyFetchResult(emptyList(), false, "拉取中转房间列表超时")
     }
 
@@ -185,8 +188,11 @@ object RoomLobbyClient {
             }
         })
 
-        val res = withTimeoutOrNull(12_000L) { result.await() }
-        ws.cancel()
+        val res = try {
+            withTimeoutOrNull(12_000L) { result.await() }
+        } finally {
+            ws.cancel()
+        }
         res ?: PasswordVerifyResult(false, "连接中转站超时，请重试")
     }
 
@@ -276,8 +282,11 @@ object RoomLobbyClient {
             }
         })
 
-        val res = withTimeoutOrNull(5_500L) { result.await() }
-        ws.cancel()
+        val res = try {
+            withTimeoutOrNull(5_500L) { result.await() }
+        } finally {
+            ws.cancel()
+        }
         res ?: PasswordVerifyResult(false, "连接局域网主机超时")
     }
 
