@@ -778,10 +778,7 @@ public partial class App : System.Windows.Application
             {
                 if (_updateBusy || _updateDownloaded) return;
                 _pendingUpdate = res;
-                var deltaHint = res.IsInstalledMode && res.IsDeltaAvailable ? " · 差量包" : string.Empty;
-                var status = $"发现新版本 v{res.TargetVersion}（{res.SourceLabel}{deltaHint}）";
-                if (!string.IsNullOrWhiteSpace(res.ReleaseNotes))
-                    status += $" · {res.ReleaseNotes.Replace('\n', ' ').Trim()}";
+                var status = FormatUpdateAvailableStatus(res);
                 _mainWindow?.UpdateAppUpdateUi(
                     res.CurrentVersion,
                     res.IsInstalledMode,
@@ -1010,10 +1007,7 @@ public partial class App : System.Windows.Application
             }
 
             _pendingUpdate = res;
-            var deltaHint = res.IsInstalledMode && res.IsDeltaAvailable ? " · 差量更新" : string.Empty;
-            var status = $"发现新版本 v{res.TargetVersion}（{res.SourceLabel}{deltaHint}）";
-            if (!string.IsNullOrWhiteSpace(res.ReleaseNotes))
-                status += $" · {res.ReleaseNotes.Replace('\n', ' ').Trim()}";
+            var status = FormatUpdateAvailableStatus(res);
             _mainWindow?.UpdateAppUpdateUi(
                 res.CurrentVersion,
                 res.IsInstalledMode,
@@ -1028,6 +1022,20 @@ public partial class App : System.Windows.Application
         {
             _updateBusy = false;
         }
+    }
+
+    private static string FormatUpdateAvailableStatus(AppUpdateCheckResult res)
+    {
+        var source = string.IsNullOrWhiteSpace(res.SourceLabel) ? null : res.SourceLabel.Trim();
+        var delta = res.IsInstalledMode && res.IsDeltaAvailable ? "差量更新" : null;
+        var meta = (source, delta) switch
+        {
+            (not null, not null) => $"（{source} · {delta}）",
+            (not null, null) => $"（{source}）",
+            (null, not null) => $"（{delta}）",
+            _ => string.Empty
+        };
+        return $"发现新版本 v{res.TargetVersion}{meta}";
     }
 
     private async Task ApplyDownloadedUpdateAndRestartAsync(AppUpdateCheckResult update)

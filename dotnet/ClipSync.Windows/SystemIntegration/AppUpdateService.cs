@@ -236,17 +236,6 @@ public sealed class AppUpdateService
                 }
 
                 var targetVer = update.TargetFullRelease.Version.ToString();
-                string? notes = null;
-                try
-                {
-                    var manifest = await FetchLatestManifestAsync(baseUrl, viaRelay, relayToken, ct).ConfigureAwait(false);
-                    if (manifest is not null && !string.IsNullOrWhiteSpace(manifest.Notes))
-                        notes = manifest.Notes;
-                }
-                catch
-                {
-                    // Optional release notes from latest.json.
-                }
 
                 return new AppUpdateCheckResult
                 {
@@ -256,7 +245,6 @@ public sealed class AppUpdateService
                     IsDeltaAvailable = update.DeltasToTarget is { Length: > 0 },
                     CurrentVersion = CurrentVersion,
                     TargetVersion = targetVer,
-                    ReleaseNotes = notes,
                     SourceLabel = label,
                     DownloadUrl = ReleasesPageUrl,
                     VelopackManager = mgr,

@@ -8,7 +8,7 @@ namespace ClipSync.Windows.UI;
 
 /// <summary>
 /// 定制化的新版本提醒与在线升级弹窗，匹配 ClipSync 浅色陶瓷视觉风格，
-/// 支持展示版本对比、更新说明、实时差量下载进度以及一键重启更新。
+/// 支持展示版本对比、实时差量下载进度以及一键重启更新。
 /// </summary>
 public partial class UpdateAvailableWindow : Window
 {
@@ -48,10 +48,6 @@ public partial class UpdateAvailableWindow : Window
             ModeBadgeText.Text = "便携版";
             FootHintText.Text = "下载并运行安装版后即可开启后续差量自动更新，数据完全保留";
         }
-
-        ReleaseNotesText.Text = string.IsNullOrWhiteSpace(check.ReleaseNotes)
-            ? $"ClipSync v{TargetVersion} 包含功能增强与体验优化，推荐更新。"
-            : check.ReleaseNotes.Trim();
 
         ErrorBanner.Visibility = Visibility.Collapsed;
 

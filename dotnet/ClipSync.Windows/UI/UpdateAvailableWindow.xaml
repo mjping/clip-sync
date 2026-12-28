@@ -132,7 +132,7 @@
                     BorderThickness="1"
                     CornerRadius="12"
                     Padding="14,11"
-                    Margin="0,16,0,12">
+                    Margin="0,16,0,10">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
@@ -175,42 +175,32 @@
                 </Grid>
             </Border>
 
-            <!-- Release Notes Card -->
+            <!-- Compact Data Retention Hint -->
             <Border Background="#F8FAFC"
                     BorderBrush="#E8EDF5"
                     BorderThickness="1"
-                    CornerRadius="12"
-                    Padding="14,12">
-                <StackPanel>
-                    <TextBlock Text="更新说明"
+                    CornerRadius="10"
+                    Padding="12,9">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0"
+                               Text="&#xE73E;"
+                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                               FontSize="11"
+                               Foreground="#059669"
+                               Margin="0,2,7,0"
+                               VerticalAlignment="Top"/>
+                    <TextBlock x:Name="FootHintText"
+                               Grid.Column="1"
+                               Text="升级后自动保留本地房间、密码与全部历史记录"
                                FontSize="11.5"
-                               FontWeight="SemiBold"
                                Foreground="#64748B"
-                               Margin="0,0,0,6"/>
-                    <ScrollViewer MaxHeight="116"
-                                  VerticalScrollBarVisibility="Auto"
-                                  HorizontalScrollBarVisibility="Disabled">
-                        <TextBlock x:Name="ReleaseNotesText"
-                                   Text="包含功能优化与体验改进。"
-                                   FontSize="12.5"
-                                   Foreground="#334155"
-                                   TextWrapping="Wrap"
-                                   LineHeight="19"/>
-                    </ScrollViewer>
-                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0" VerticalAlignment="Center">
-                        <TextBlock Text="&#xE73E;"
-                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                   FontSize="11"
-                                   Foreground="#059669"
-                                   Margin="0,0,6,0"
-                                   VerticalAlignment="Center"/>
-                        <TextBlock x:Name="FootHintText"
-                                   Text="升级后自动保留本地房间、密码与全部历史记录"
-                                   FontSize="11.5"
-                                   Foreground="#64748B"
-                                   VerticalAlignment="Center"/>
-                    </StackPanel>
-                </StackPanel>
+                               TextWrapping="Wrap"
+                               VerticalAlignment="Center"/>
+                </Grid>
             </Border>
 
             <!-- Inline Download Progress -->
