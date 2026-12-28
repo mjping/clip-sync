@@ -23,6 +23,8 @@ public partial class App : System.Windows.Application
     private TrayIconHost? _trayIcon;
     private CancellationTokenSource? _outboundPairCts;
     private readonly AppUpdateService _updateService = new();
+    private readonly AndroidAdbActivator _androidAdbActivator = new();
+    private bool _androidUsbActivating;
     private AppUpdateCheckResult? _pendingUpdate;
     private UpdateAvailableWindow? _updateDialog;
     private string? _startupPromptedVersion;
@@ -142,6 +144,7 @@ public partial class App : System.Windows.Application
         _mainWindow.CancelOutboundPairRequested += () => _outboundPairCts?.Cancel();
         _mainWindow.UpdateActionClicked += () => _ = HandleUpdateActionAsync();
         _mainWindow.AutoCheckUpdatesChanged += OnAutoCheckUpdatesChanged;
+        _mainWindow.AndroidUsbActivateClicked += () => _ = HandleAndroidUsbActivateAsync();
         _mainWindow.UnreadFilesCountChanged += count => _trayIcon?.SetUnreadFileCount(count);
         RefreshIdleUpdateUi();
 
@@ -1096,6 +1099,48 @@ public partial class App : System.Windows.Application
         {
             _updateBusy = false;
             _mainWindow?.ShowNotice($"应用更新失败：{ex.Message}");
+        }
+    }
+
+    private async Task HandleAndroidUsbActivateAsync()
+    {
+        if (_androidUsbActivating || _mainWindow is null) return;
+        _androidUsbActivating = true;
+        _mainWindow.UpdateAndroidUsbUi(
+            statusText: "正在准备 USB 一键激活...",
+            buttonText: "激活中...",
+            buttonEnabled: false,
+            isSuccess: null,
+            progressPercent: -1);
+
+        try
+        {
+            var progress = new Progress<AdbActivationProgress>(p =>
+            {
+                _mainWindow?.UpdateAndroidUsbUi(
+                    statusText: p.Message,
+                    buttonText: p.DownloadPercent.HasValue ? $"下载中 {p.DownloadPercent}%" : "激活中...",
+                    buttonEnabled: false,
+                    isSuccess: null,
+                    progressPercent: p.DownloadPercent ?? -1);
+            });
+
+            var result = await _androidAdbActivator.ActivateConnectedDevicesAsync(progress);
+            var statusMsg = string.IsNullOrWhiteSpace(result.Detail)
+                ? result.Summary
+                : $"{result.Summary}：{result.Detail}";
+
+            _mainWindow.UpdateAndroidUsbUi(
+                statusText: statusMsg,
+                buttonText: result.Success ? "再次激活" : "重试激活",
+                buttonEnabled: true,
+                isSuccess: result.Success,
+                progressPercent: null);
+            _mainWindow.ShowNotice(result.Summary);
+        }
+        finally
+        {
+            _androidUsbActivating = false;
         }
     }
 

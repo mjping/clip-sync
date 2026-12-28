@@ -20,6 +20,7 @@ using ClipSync.Protocol.Wire;
 using ClipSync.Windows.Network;
 using ClipSync.Windows.Storage;
 using QRCoder;
+using MediaBrush = System.Windows.Media.Brush;
 using MediaColor = System.Windows.Media.Color;
 
 namespace ClipSync.Windows.UI;
@@ -89,6 +90,7 @@ public partial class MainWindow : Window
     public event Action? CancelOutboundPairRequested;
     public event Action? UpdateActionClicked;
     public event Action<bool>? AutoCheckUpdatesChanged;
+    public event Action? AndroidUsbActivateClicked;
     public event Action<int>? UnreadFilesCountChanged;
 
     public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
@@ -932,6 +934,40 @@ public partial class MainWindow : Window
     }
 
     private void OnUpdateActionClick(object sender, RoutedEventArgs e) => UpdateActionClicked?.Invoke();
+
+    private void OnAndroidUsbActivateClick(object sender, RoutedEventArgs e) => AndroidUsbActivateClicked?.Invoke();
+
+    public void UpdateAndroidUsbUi(
+        string statusText,
+        string buttonText,
+        bool buttonEnabled,
+        bool? isSuccess = null,
+        int? progressPercent = null)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            AndroidUsbStatusText.Text = statusText;
+            AndroidUsbStatusText.Foreground = isSuccess switch
+            {
+                true => new SolidColorBrush(MediaColor.FromRgb(0x04, 0x78, 0x57)),
+                false => new SolidColorBrush(MediaColor.FromRgb(0xDC, 0x26, 0x26)),
+                null => (MediaBrush)FindResource("TextMutedBrush")
+            };
+            AndroidUsbActivateButton.Content = buttonText;
+            AndroidUsbActivateButton.IsEnabled = buttonEnabled;
+            if (progressPercent.HasValue)
+            {
+                AndroidUsbProgressBar.Visibility = Visibility.Visible;
+                AndroidUsbProgressBar.IsIndeterminate = progressPercent.Value < 0;
+                if (progressPercent.Value >= 0)
+                    AndroidUsbProgressBar.Value = Math.Clamp(progressPercent.Value, 0, 100);
+            }
+            else
+            {
+                AndroidUsbProgressBar.Visibility = Visibility.Collapsed;
+            }
+        });
+    }
 
     private void OnAutoCheckUpdatesChanged(object sender, RoutedEventArgs e)
     {

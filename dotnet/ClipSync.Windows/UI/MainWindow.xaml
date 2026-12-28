@@ -2012,6 +2012,68 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- Category 3.2: Android USB One-Click Background Sync Activator -->
+                            <Border Background="{StaticResource SurfaceBrush}"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="14"
+                                    Padding="18,16"
+                                    Margin="0,0,0,14"
+                                    Effect="{StaticResource CardShadow}">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock Text="手机后台同步激活"
+                                                           FontSize="14"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                                           VerticalAlignment="Center"/>
+                                                <Border Background="#E6F8F3"
+                                                        CornerRadius="6"
+                                                        Padding="7,2"
+                                                        Margin="8,0,0,0"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock Text="免装 Shizuku"
+                                                               FontSize="10.5"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="#047857"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock x:Name="AndroidUsbStatusText"
+                                                       Text="数据线连接手机并打开「USB 调试」，点击右侧按钮即可一键激活手机后台无感同步（免敲命令，激活后可拔线）"
+                                                       FontSize="11.5"
+                                                       Foreground="{StaticResource TextMutedBrush}"
+                                                       TextWrapping="Wrap"
+                                                       Margin="0,5,0,0"/>
+                                        </StackPanel>
+                                        <Button x:Name="AndroidUsbActivateButton"
+                                                Grid.Column="1"
+                                                Content="USB 一键激活"
+                                                Style="{StaticResource PrimaryButton}"
+                                                Height="32"
+                                                FontSize="12"
+                                                Padding="13,0"
+                                                VerticalAlignment="Center"
+                                                Click="OnAndroidUsbActivateClick"/>
+                                    </Grid>
+                                    <ProgressBar x:Name="AndroidUsbProgressBar"
+                                                 Minimum="0"
+                                                 Maximum="100"
+                                                 Value="0"
+                                                 Height="6"
+                                                 Margin="0,12,0,0"
+                                                 Visibility="Collapsed"
+                                                 Foreground="#10B981"
+                                                 Background="#E2E8F0"
+                                                 BorderThickness="0"/>
+                                </StackPanel>
+                            </Border>
+
                             <!-- Category 3.5: App Update -->
                             <Border Background="{StaticResource SurfaceBrush}"
                                     BorderBrush="{StaticResource BorderSubtleBrush}"
