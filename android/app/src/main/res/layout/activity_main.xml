@@ -2112,7 +2112,7 @@
                                 android:backgroundTint="@color/slate_soft"
                                 android:paddingHorizontal="9dp"
                                 android:paddingVertical="3dp"
-                                android:text="v2.1.3"
+                                android:text="v2.2.0"
                                 android:textColor="@color/slate_text"
                                 android:textSize="11sp"
                                 android:textStyle="bold" />
