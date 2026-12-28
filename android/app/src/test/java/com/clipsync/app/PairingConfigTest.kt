@@ -3,6 +3,7 @@ package com.clipsync.app
 import com.clipsync.app.data.AppConfig
 import com.clipsync.app.protocol.PairingInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -14,6 +15,18 @@ class PairingConfigTest {
         lanHint = "192.0.2.1:19527", lanUdpPort = 19528,
         autoStartOnBoot = true, syncEnabled = false, historyRetentionHours = 72
     )
+
+    @Test
+    fun relaySwitchPreservesLanAndOnlyUsesSavedServerSettings() {
+        val off = requireNotNull(current.withRelaySwitch(false, "unsaved.example.com", "unsaved"))
+        assertEquals(current.copy(relayEnabled = false), off)
+        assertEquals("", off.effectiveRelayUrl)
+        assertEquals("", off.effectiveRelayToken)
+        assertEquals(current, off.withRelaySwitch(true, current.relayUrl, current.relayToken))
+        assertNull(off.withRelaySwitch(true, "unsaved.example.com", current.relayToken))
+        assertNull(off.withRelaySwitch(true, current.relayUrl, "unsaved"))
+        assertNull(off.copy(relayUrl = "").withRelaySwitch(true, "", current.relayToken))
+    }
 
     @Test
     fun enteringKeyOnlyChangesTheKey() {

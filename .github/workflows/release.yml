@@ -20,6 +20,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -35,6 +37,23 @@ jobs:
           if (-not ($semver -match '^\d+\.\d+\.\d+')) { $semver = '2.0.0' }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "semver=$semver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Prepare update notes for both clients
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          mkdir -p publish
+          # Use annotated tag text, never the version bump commit of a lightweight tag.
+          notes="$(git for-each-ref --format='%(if:equals=tag)%(objecttype)%(then)%(contents)%(end)' "refs/tags/$TAG" |
+            sed '/^-----BEGIN .*SIGNATURE-----/,$d')"
+          if [[ -z "$notes" || "$notes" == "$TAG" || "$notes" == "ClipSync $TAG" || "$notes" == "Release $TAG" ]]; then
+            rev="$(git rev-parse -q --verify "refs/tags/$TAG^{commit}" || echo HEAD)"
+            previous="$(git describe --tags --match 'v[0-9]*' --abbrev=0 "$rev^" 2>/dev/null || true)"
+            notes="$(git log --no-merges --format=%s "${previous:+$previous..}$rev" |
+              sed -nE 's/^(feat|fix|perf|refactor)(\([^)]+\))?!?:[[:space:]]*/- /p')"
+          fi
+          printf '%s\n' "$notes" > publish/update-notes.md
 
       - name: Run .NET Protocol Tests
         run: dotnet test dotnet/ClipSync.Protocol.Tests/ClipSync.Protocol.Tests.csproj -c Release
@@ -81,11 +100,13 @@ jobs:
             --packDir publish/windows-raw `
             --mainExe ClipSync.exe `
             --channel win `
+            --releaseNotes publish/update-notes.md `
             --icon dotnet/ClipSync.Windows/Assets/app.ico `
             --outputDir publish/velopack
 
           Get-ChildItem publish/velopack | Format-Table Name, Length
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item publish/update-notes.md dist-win/ -Force
           Copy-Item publish/velopack/releases.win.json dist-win/ -Force
           if (Test-Path publish/velopack/RELEASES) { Copy-Item publish/velopack/RELEASES dist-win/ -Force }
           Get-ChildItem publish/velopack -Filter "ClipSyncApp-$ver-*.nupkg" | Copy-Item -Destination dist-win/ -Force
@@ -228,10 +249,8 @@ jobs:
           ANDROID_SHA="$(sha256sum ClipSync-Android.apk | awk '{print $1}')"
           ANDROID_SIZE="$(stat -c%s ClipSync-Android.apk)"
           RELAY_SHA="$(sha256sum ClipSync-Relay-linux-x64.tar.gz | awk '{print $1}')"
-          TAG_NOTES="$(git -C .. tag -l --format='%(contents)' "$TAG" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
-          if [ -z "$TAG_NOTES" ]; then
-            TAG_NOTES="ClipSync ${TAG} 正式发布"
-          fi
+          TAG_NOTES="$(cat update-notes.md)"
+          mv update-notes.md ../release-notes.md
 
           export VER TAG PUB_AT TAG_NOTES ANDROID_VER_CODE ANDROID_SHA ANDROID_SIZE RELAY_SHA
           python3 - <<'PY'
@@ -272,7 +291,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
-          cat << 'EOF' > release-notes.md
+          cat << 'EOF' >> release-notes.md
+
           ### 下载与更新说明
           - **`ClipSyncApp-win-Setup.exe`（推荐）**：Windows 安装版，免管理员权限、自动保留数据目录，后续在「系统设置 → 软件更新」支持 1~2MB 二进制差量自动更新
           - **`ClipSyncApp-win-Portable.zip`**：Windows 免安装便携版

@@ -305,22 +305,8 @@ class HybridSyncEngine(
         }
         keys = derived
 
-        // Start Relay client only when relay switch is enabled and URL is valid
-        val effectiveRelayUrl = config.effectiveRelayUrl
-        if (effectiveRelayUrl.startsWith("ws://", ignoreCase = true) ||
-            effectiveRelayUrl.startsWith("wss://", ignoreCase = true)
-        ) {
-            val client = createManagedClient(
-                endpointUrl = effectiveRelayUrl,
-                derived = derived,
-                config = config,
-                isLanDirect = false
-            )
-            relayClient = client
-            client.start()
-        } else {
-            settled.complete(Unit)
-        }
+        startRelayIfEnabled(config, derived)
+        if (relayClient == null) settled.complete(Unit)
 
         // Immediately try user's selected LAN endpoint if configured
         val preferredEndpoint = config.lanHint.trim().ifBlank { configStore.getLastLanEndpoint().orEmpty() }
@@ -328,6 +314,32 @@ class HybridSyncEngine(
             ensureLanClient(preferredEndpoint, derived, config)
         }
 
+        emitStatus()
+        emitDiscoveredDevices()
+        refreshLobbyRooms()
+    }
+
+    private fun startRelayIfEnabled(config: AppConfig, derived: DerivedKeys) {
+        val url = config.effectiveRelayUrl
+        if (url.isBlank()) return
+        val client = createManagedClient(url, derived, config, isLanDirect = false)
+        relayClient = client
+        client.start()
+    }
+
+    /** 仅切换中转通道，保留局域网会话和正在进行的局域网传输。 */
+    fun applyRelaySwitch(config: AppConfig) {
+        val previous = relayClient
+        relayClient = null
+        if (previous != null) {
+            previous.stop()
+            fileStreamManager.onChannelDisconnected("relay")
+        }
+        if (!config.relayEnabled) {
+            synchronized(lobbyGate) { relayLobbyRooms = emptyList() }
+            _relayLobbyNotice.value = null
+        }
+        keys?.let { startRelayIfEnabled(config, it) }
         emitStatus()
         emitDiscoveredDevices()
         refreshLobbyRooms()
@@ -516,6 +528,7 @@ class HybridSyncEngine(
         val activeRelay = relayClient
         if (activeRelay != null && activeRelay.isReady) {
             val viaConn = activeRelay.requestRoomsList()
+            if (configStore.current.effectiveRelayUrl != effectiveUrl) return
             if (viaConn != null) {
                 synchronized(lobbyGate) { relayLobbyRooms = viaConn }
                 _relayLobbyNotice.value = null
@@ -527,6 +540,7 @@ class HybridSyncEngine(
             relayUrl = effectiveUrl,
             relayToken = config.effectiveRelayToken.ifBlank { null }
         )
+        if (configStore.current.effectiveRelayUrl != effectiveUrl) return
         synchronized(lobbyGate) { relayLobbyRooms = fetched.rooms }
         _relayLobbyNotice.value = fetched.errorMessage
     }

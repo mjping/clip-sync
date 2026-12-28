@@ -58,6 +58,7 @@ import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.databinding.BottomSheetHistoryActionsBinding
 import com.clipsync.app.databinding.BottomSheetUpdateAvailableBinding
 import com.clipsync.app.databinding.BottomSheetWirelessAdbBinding
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
@@ -181,7 +182,6 @@ class MainActivity : AppCompatActivity() {
         PairingUri.parse(raw).mapCatching { info ->
             app.configStore.current.withScannedPairing(info)
         }.onSuccess { updated ->
-            loadConnectionFields(updated)
             switchRoomAndNotify(
                 updated = updated,
                 switchingLabel = "正在扫码进入房间「${updated.roomName}」...",
@@ -738,6 +738,8 @@ class MainActivity : AppCompatActivity() {
         binding.switchRelayEnabled.setOnCheckedChangeListener { _, isChecked ->
             binding.layoutRelayFields.visibility = if (isChecked) View.VISIBLE else View.GONE
             updateRelayUrlPreview(binding.etRelayUrl.text?.toString().orEmpty())
+            if (loadingSettingsUi || isChecked == app.configStore.current.relayEnabled) return@setOnCheckedChangeListener
+            applyRelaySwitch(isChecked)
         }
 
         binding.etRelayUrl.doAfterTextChanged { editable ->
@@ -2074,6 +2076,7 @@ class MainActivity : AppCompatActivity() {
         binding.switchRoomClipboardSync.alpha = interactiveAlpha
         binding.switchSyncEnabled.isEnabled = !switching
         binding.switchSyncEnabled.alpha = interactiveAlpha
+        binding.switchRelayEnabled.isEnabled = !switching
         binding.btnResumeClipboardSync.isEnabled = !switching
         binding.btnResumeClipboardSync.alpha = interactiveAlpha
         binding.btnScanQr.isEnabled = !switching
@@ -2099,7 +2102,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyPairingWithoutToast(updated: AppConfig) {
+        val previous = app.configStore.current
         app.configStore.save(updated)
+        if (previous.relayEnabled != updated.relayEnabled || previous.relayUrl != updated.relayUrl ||
+            previous.relayToken != updated.relayToken || previous.lanHint != updated.lanHint) {
+            loadConnectionFields(updated)
+        }
         loadRoomUi(updated)
         finishEditingKey()
         app.syncEngine.applyConfigAndRestart(updated)
@@ -2143,6 +2151,26 @@ class MainActivity : AppCompatActivity() {
             loadingSettingsUi = false
         }
         loadRoomUi(config)
+    }
+
+    private fun applyRelaySwitch(enabled: Boolean) {
+        val url = binding.etRelayUrl.text.toString()
+        val token = binding.etRelayToken.text.toString()
+        lifecycleScope.launch {
+            val ran = app.syncEngine.runRoomSwitchExclusive("正在切换中转连接...", waitForConnect = false) {
+                val updated = app.configStore.current.withRelaySwitch(enabled, url, token)
+                if (updated == null) {
+                    Toast.makeText(this@MainActivity, "请确认中转地址和口令，点「保存并重连」启用", Toast.LENGTH_LONG).show()
+                    return@runRoomSwitchExclusive
+                }
+                app.configStore.save(updated)
+                app.syncEngine.applyRelaySwitch(updated)
+            }
+            if (!ran) {
+                binding.switchRelayEnabled.isChecked = app.configStore.current.relayEnabled
+                binding.layoutRelayFields.visibility = if (binding.switchRelayEnabled.isChecked) View.VISIBLE else View.GONE
+            }
+        }
     }
 
     private fun saveSettingsFromUi() {
@@ -2359,6 +2387,7 @@ class MainActivity : AppCompatActivity() {
         val sheetBinding = BottomSheetUpdateAvailableBinding.inflate(layoutInflater)
         dialog.setContentView(sheetBinding.root)
         dialog.setOnShowListener {
+            dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
             dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
                 ?.setBackgroundColor(Color.TRANSPARENT)
         }
@@ -2379,8 +2408,8 @@ class MainActivity : AppCompatActivity() {
             check.viaRelay -> "中转加速"
             else -> "GitHub"
         }
-        sheetBinding.tvUpdateSheetNotes.text = check.releaseNotes?.takeIf { it.isNotBlank() }
-            ?: "ClipSync v$targetVer 包含功能增强与体验优化，推荐更新。"
+        sheetBinding.tvUpdateSheetNotes.text = check.releaseNotes.orEmpty()
+        sheetBinding.updateSheetNotesPanel.visibility = if (check.releaseNotes.isNullOrBlank()) View.GONE else View.VISIBLE
 
         val readyApk = downloadedUpdateApk?.takeIf { it.exists() }
         if (readyApk != null) {

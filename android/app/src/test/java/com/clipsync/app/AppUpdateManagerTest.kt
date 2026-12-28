@@ -165,6 +165,17 @@ class AppUpdateManagerTest {
     }
 
     @Test
+    fun updateDialogReceivesMultilineReleaseNotes() {
+        val manifest = """{"version":"99.0.0","notes":"  改进扫码进房\n优化中转开关  ","android":{"versionCode":990000}}"""
+        withStubHttpServer({ _, _ -> 200 to manifest }) { port ->
+            val manager = AppUpdateManager(githubDownloadBase = "http://127.0.0.1:$port/")
+            val result = runBlocking { manager.checkForUpdate(null, null) }
+            assertTrue(result.isAvailable)
+            assertEquals("改进扫码进房\n优化中转开关", result.releaseNotes)
+        }
+    }
+
+    @Test
     fun formatCheckingAndUpToDateStatus_showsRelayAccelerationLabel() = runBlocking {
         assertEquals("正在通过中转站加速检查更新...", AppUpdateManager.formatCheckingStatus("wss://clip.example.com/ws"))
         assertEquals("正在检查新版本...", AppUpdateManager.formatCheckingStatus(null))

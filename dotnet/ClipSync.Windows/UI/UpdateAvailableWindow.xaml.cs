@@ -8,7 +8,7 @@ namespace ClipSync.Windows.UI;
 
 /// <summary>
 /// 定制化的新版本提醒与在线升级弹窗，匹配 ClipSync 浅色陶瓷视觉风格，
-/// 支持展示版本对比、实时差量下载进度以及一键重启更新。
+/// 支持展示版本对比、更新内容、实时差量下载进度以及一键重启更新。
 /// </summary>
 public partial class UpdateAvailableWindow : Window
 {
@@ -27,6 +27,9 @@ public partial class UpdateAvailableWindow : Window
         TargetVersion = check.TargetVersion ?? string.Empty;
         CurrentVersionText.Text = $"v{check.CurrentVersion}";
         TargetVersionText.Text = $"v{TargetVersion}";
+        ReleaseNotesText.Text = check.ReleaseNotes?.Trim() ?? string.Empty;
+        ReleaseNotesPanel.Visibility = ReleaseNotesText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ReleaseNotesScroll.ScrollToTop();
 
         var source = string.IsNullOrWhiteSpace(check.SourceLabel) ? "在线源" : check.SourceLabel;
         if (check.IsInstalledMode)

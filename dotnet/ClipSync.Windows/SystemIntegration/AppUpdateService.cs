@@ -245,6 +245,7 @@ public sealed class AppUpdateService
                     IsDeltaAvailable = update.DeltasToTarget is { Length: > 0 },
                     CurrentVersion = CurrentVersion,
                     TargetVersion = targetVer,
+                    ReleaseNotes = update.TargetFullRelease.NotesMarkdown,
                     SourceLabel = label,
                     DownloadUrl = ReleasesPageUrl,
                     VelopackManager = mgr,

@@ -54,6 +54,13 @@ data class AppConfig(
     val effectiveRelayUrl: String get() = if (relayEnabled) RelayUrlNormalizer.normalizeOrEmpty(relayUrl) else ""
     val effectiveRelayToken: String get() = if (relayEnabled) relayToken.trim() else ""
 
+    /** 开关只改变中转启用状态。新填或修改过的服务器信息由「保存并重连」提交。 */
+    fun withRelaySwitch(enabled: Boolean, urlInput: String, tokenInput: String): AppConfig? {
+        if (!enabled) return copy(relayEnabled = false)
+        if (urlInput.trim() != relayUrl.trim() || tokenInput.trim() != relayToken.trim()) return null
+        return copy(relayEnabled = true).takeIf { it.effectiveRelayUrl.isNotBlank() }
+    }
+
     fun withPairingKey(
         input: String,
         newRoomName: String? = null,

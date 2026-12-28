@@ -129,8 +129,10 @@
 
     <!-- Release Notes Card -->
     <LinearLayout
+        android:id="@+id/updateSheetNotesPanel"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_weight="1"
         android:layout_marginTop="12dp"
         android:background="@drawable/bg_soft_container"
         android:orientation="vertical"
@@ -140,29 +142,35 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="更新说明"
+            android:text="更新内容"
             android:textColor="@color/text_muted"
             android:textSize="11.5sp"
             android:textStyle="bold" />
 
-        <TextView
-            android:id="@+id/tvUpdateSheetNotes"
+        <androidx.core.widget.NestedScrollView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_weight="1"
             android:layout_marginTop="6dp"
-            android:lineSpacingExtra="3dp"
-            android:text="包含功能增强与体验优化，推荐更新。"
-            android:textColor="@color/text_primary"
-            android:textSize="13sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="✓ 下载后自动校验 SHA-256，覆盖升级保留全部数据"
-            android:textColor="@color/accent_emerald_text"
-            android:textSize="11.5sp" />
+            android:scrollbars="vertical">
+            <TextView
+                android:id="@+id/tvUpdateSheetNotes"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:lineSpacingExtra="3dp"
+                android:paddingEnd="6dp"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+        </androidx.core.widget.NestedScrollView>
     </LinearLayout>
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="✓ 下载后自动校验 SHA-256，覆盖升级保留全部数据"
+        android:textColor="@color/accent_emerald_text"
+        android:textSize="11.5sp" />
 
     <!-- Inline Download Progress -->
     <LinearLayout

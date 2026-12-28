@@ -175,6 +175,15 @@
                 </Grid>
             </Border>
 
+            <StackPanel x:Name="ReleaseNotesPanel" Margin="2,2,2,14" Visibility="Collapsed">
+                <TextBlock Text="更新内容" FontSize="12" FontWeight="SemiBold" Foreground="#64748B"/>
+                <ScrollViewer x:Name="ReleaseNotesScroll" MaxHeight="144" Margin="0,6,0,0"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <TextBlock x:Name="ReleaseNotesText" Foreground="#1E293B" FontSize="13"
+                               LineHeight="21" TextWrapping="Wrap" Margin="0,0,6,0"/>
+                </ScrollViewer>
+            </StackPanel>
+
             <!-- Compact Data Retention Hint -->
             <Border Background="#F8FAFC"
                     BorderBrush="#E8EDF5"

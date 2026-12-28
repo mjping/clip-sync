@@ -778,7 +778,6 @@ public partial class MainWindow : Window
         DirectJoinRoomButton.IsEnabled = !busy;
         CreateNewRoomButton.IsEnabled = !busy;
         CopySyncKeyButton.IsEnabled = !busy && !string.IsNullOrWhiteSpace(_settings.SyncKey);
-        CopyPairingUriButton.IsEnabled = !busy;
         RoomClipboardSyncCheck.IsEnabled = !busy;
         SavedRoomsPanel.IsEnabled = !busy;
         SavedRoomsPanel.Opacity = busy ? 0.55 : 1.0;
@@ -2103,13 +2102,6 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(ep) || ep == "-" || ep.StartsWith("未检测", StringComparison.Ordinal)) return;
         System.Windows.Clipboard.SetText(ep);
         ShowNotice($"已复制局域网直连入口：{ep}");
-    }
-
-    private void OnCopyPairingUriClick(object sender, RoutedEventArgs e)
-    {
-        if (!GuardNotRoomBusy()) return;
-        if (string.IsNullOrWhiteSpace(_currentPairingUri)) return;
-        CopyPairingTextRequested?.Invoke(_currentPairingUri, "已复制房间链接");
     }
 
     private void OnAutoStartSettingChanged(object sender, RoutedEventArgs e)

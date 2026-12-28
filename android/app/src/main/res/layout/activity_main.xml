@@ -2002,6 +2002,7 @@
                                 style="@style/Widget.ClipSync.Switch"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
+                                android:saveEnabled="false"
                                 android:checked="false"
                                 android:text="启用跨网中转服务" />
                         </LinearLayout>
@@ -2023,7 +2024,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="6dp"
-                            android:text="跨网同步时，两端需使用同一中转地址和配对口令"
+                            android:text="关闭中转后，局域网内仍可直连。暂停同步请到「房间」关闭「本机同步剪贴板」。"
                             android:textColor="@color/text_muted"
                             android:textSize="11.5sp" />
 
@@ -2034,6 +2035,14 @@
                             android:layout_marginTop="12dp"
                             android:orientation="vertical"
                             android:visibility="gone">
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="8dp"
+                                android:text="首次配置或修改中转信息后，请点底部「保存并重连」。"
+                                android:textColor="@color/text_muted"
+                                android:textSize="11.5sp" />
 
                             <com.google.android.material.textfield.TextInputLayout
                                 android:id="@+id/tilRelayUrl"
@@ -2112,7 +2121,7 @@
                                 android:backgroundTint="@color/slate_soft"
                                 android:paddingHorizontal="9dp"
                                 android:paddingVertical="3dp"
-                                android:text="v2.2.0"
+                                android:text="v2.2.1"
                                 android:textColor="@color/slate_text"
                                 android:textSize="11sp"
                                 android:textStyle="bold" />

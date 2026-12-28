@@ -1420,10 +1420,7 @@
                                                LineHeight="19" Margin="0,8,0,6"/>
                                     <TextBlock Text="二维码包含当前房间密码，请勿分享给陌生人"
                                                FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"
-                                               TextWrapping="Wrap" LineHeight="18" Margin="0,0,0,12"/>
-                                    <Button x:Name="CopyPairingUriButton"
-                                            Content="复制房间链接" Style="{StaticResource PillButton}"
-                                            HorizontalAlignment="Left" Click="OnCopyPairingUriClick"/>
+                                               TextWrapping="Wrap" LineHeight="18"/>
                                 </StackPanel>
                             </Grid>
                         </Border>
@@ -2101,7 +2098,7 @@
                                                         Margin="8,0,0,0"
                                                         VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionText"
-                                                               Text="v2.2.0"
+                                                               Text="v2.2.1"
                                                                FontSize="11"
                                                                FontWeight="SemiBold"
                                                                Foreground="#475569"/>
