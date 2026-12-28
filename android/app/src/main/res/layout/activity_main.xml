@@ -1640,7 +1640,7 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- Category 1.2: Background Seamless Sync (Shizuku) -->
+                <!-- Category 1.2: Background Seamless Sync (Prominent 3-Segment Mode Selector) -->
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/cardSeamlessSync"
                     android:layout_width="match_parent"
@@ -1665,7 +1665,7 @@
                             android:orientation="horizontal">
 
                             <ImageView
-                                android:id="@+id/ivShizukuIcon"
+                                android:id="@+id/ivMonitorIcon"
                                 android:layout_width="18dp"
                                 android:layout_height="18dp"
                                 android:layout_marginEnd="7dp"
@@ -1683,7 +1683,7 @@
                                 android:textStyle="bold" />
 
                             <TextView
-                                android:id="@+id/tvShizukuStatusBadge"
+                                android:id="@+id/tvMonitorStatusBadge"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:background="@drawable/bg_pill_badge"
@@ -1697,24 +1697,84 @@
                         </LinearLayout>
 
                         <TextView
-                            android:id="@+id/tvShizukuDetail"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="11dp"
+                            android:layout_marginBottom="6dp"
+                            android:text="选择接入方式（效果相同，免装 Shizuku 可选前两种）"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11.5sp"
+                            android:textStyle="bold" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="38dp"
+                            android:background="@drawable/bg_segmented_track"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:padding="3dp">
+
+                            <TextView
+                                android:id="@+id/chipModeWireless"
+                                android:layout_width="0dp"
+                                android:layout_height="match_parent"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_segmented_active"
+                                android:clickable="true"
+                                android:focusable="true"
+                                android:gravity="center"
+                                android:maxLines="1"
+                                android:text="无线调试"
+                                android:textColor="@color/text_primary"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/chipModePcUsb"
+                                android:layout_width="0dp"
+                                android:layout_height="match_parent"
+                                android:layout_weight="1"
+                                android:clickable="true"
+                                android:focusable="true"
+                                android:gravity="center"
+                                android:maxLines="1"
+                                android:text="电脑 USB"
+                                android:textColor="@color/text_muted"
+                                android:textSize="12sp" />
+
+                            <TextView
+                                android:id="@+id/chipModeShizuku"
+                                android:layout_width="0dp"
+                                android:layout_height="match_parent"
+                                android:layout_weight="1"
+                                android:clickable="true"
+                                android:focusable="true"
+                                android:gravity="center"
+                                android:maxLines="1"
+                                android:text="Shizuku"
+                                android:textColor="@color/text_muted"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/tvMonitorDetail"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
+                            android:layout_marginTop="9dp"
                             android:lineSpacingExtra="2dp"
-                            android:text="开启后，手机在后台复制也能自动同步到电脑（需配合 Shizuku 使用）"
+                            android:text="无需安装 Shizuku，使用手机自带「无线调试」配对一次即可实现后台无感自动同步"
                             android:textColor="@color/text_muted"
                             android:textSize="12sp" />
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnShizukuAction"
+                            android:id="@+id/btnMonitorAction"
                             style="@style/Widget.Material3.Button.UnelevatedButton"
                             android:layout_width="match_parent"
                             android:layout_height="40dp"
                             android:layout_marginTop="12dp"
                             android:insetTop="0dp"
                             android:insetBottom="0dp"
-                            android:text="开启后台无感同步"
+                            android:text="配对并开启"
                             android:textColor="@color/accent_emerald_text"
                             android:textSize="13sp"
                             android:textStyle="bold"

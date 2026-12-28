@@ -13,6 +13,7 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.View
 import android.widget.CheckBox
 import android.widget.EditText
@@ -38,7 +39,15 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.R
+import com.clipsync.app.clipboard.AdbCommandBuilder
+import com.clipsync.app.clipboard.AdbPairingService
+import com.clipsync.app.clipboard.BackgroundMonitorStatus
+import com.clipsync.app.clipboard.BackgroundSyncMode
+import com.clipsync.app.clipboard.LocalCapturedClip
+import com.clipsync.app.clipboard.MonitorBadgeLevel
 import com.clipsync.app.clipboard.ShizukuClipboardBridge
+import com.clipsync.app.clipboard.WirelessAdbPairingRequiredException
+import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppConfig
 import com.clipsync.app.data.AppLogger
@@ -48,6 +57,7 @@ import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
 import com.clipsync.app.databinding.BottomSheetHistoryActionsBinding
 import com.clipsync.app.databinding.BottomSheetUpdateAvailableBinding
+import com.clipsync.app.databinding.BottomSheetWirelessAdbBinding
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
@@ -118,6 +128,10 @@ class MainActivity : AppCompatActivity() {
     private var activeUpdateSheet: BottomSheetDialog? = null
     private var activeUpdateSheetBinding: BottomSheetUpdateAvailableBinding? = null
     private var startupPromptedUpdateVersion: String? = null
+    private var pendingStartPairingAfterNotifPermission: Boolean = false
+    private var activeWirelessSheet: BottomSheetDialog? = null
+    private var activeWirelessSheetBinding: BottomSheetWirelessAdbBinding? = null
+    private var manualPairingExpanded: Boolean = false
 
     private val installPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -134,7 +148,21 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* optional notification permission */ }
+    ) { granted ->
+        if (!pendingStartPairingAfterNotifPermission) return@registerForActivityResult
+        pendingStartPairingAfterNotifPermission = false
+        if (granted) {
+            AdbPairingService.start(this)
+            Toast.makeText(this, "已开始搜索配对服务，请打开无线调试并查看通知栏", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(this, "未授予通知权限，可在下方展开「手动输入配对码」完成配对", Toast.LENGTH_LONG).show()
+            activeWirelessSheetBinding?.let { sb ->
+                manualPairingExpanded = true
+                sb.layoutManualPairing.visibility = View.VISIBLE
+                sb.ivManualPairingChevron.rotation = 180f
+            }
+        }
+    }
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -200,7 +228,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         applyExcludeFromRecents(app.configStore.current.excludeFromRecents)
-        app.shizukuBridge.refreshAndBind()
+        app.backgroundMonitor.refresh()
         refreshKeepAliveUi()
         val networkChanged = app.syncEngine.reconcileActiveNetwork()
         if (currentTab == MainTab.PAIRING &&
@@ -240,9 +268,9 @@ class MainActivity : AppCompatActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) return
-        // Foreground fallback: if Shizuku is not active, check clipboard once when returning to app
+        // Foreground fallback: if background clipboard monitor is not active, check clipboard once when returning to app
         val cfg = app.configStore.current
-        if (!app.shizukuBridge.status.value.monitorActive && cfg.syncEnabled && cfg.syncKey.isNotBlank()) {
+        if (!app.backgroundMonitor.status.value.active && cfg.syncEnabled && cfg.syncKey.isNotBlank()) {
             app.clipboardController.readForegroundClipboard()?.let { captured ->
                 app.syncEngine.publishLocalCapture(captured)
             }
@@ -556,7 +584,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnReconnect.setOnClickListener {
             if (!guardNotSwitchingRoom()) return@setOnClickListener
             app.syncEngine.triggerReconnectAndProbe()
-            app.shizukuBridge.refreshAndBind()
+            app.backgroundMonitor.refresh()
             Toast.makeText(this, "正在重新连接...", Toast.LENGTH_SHORT).show()
         }
 
@@ -593,8 +621,28 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnShizukuAction.setOnClickListener {
-            handleShizukuActionClick()
+        binding.btnMonitorAction.setOnClickListener {
+            handleMonitorPrimaryActionClick()
+        }
+
+        binding.chipModeWireless.setOnClickListener {
+            if (!BackgroundSyncMode.isWirelessAdbSupported()) {
+                Toast.makeText(this, "当前系统为 Android 10，不支持无线调试，请选择「电脑 USB」或「Shizuku」", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            app.backgroundMonitor.selectMode(BackgroundSyncMode.WIRELESS_ADB)
+        }
+
+        binding.chipModePcUsb.setOnClickListener {
+            app.backgroundMonitor.selectMode(BackgroundSyncMode.PC_ADB)
+        }
+
+        binding.chipModeShizuku.setOnClickListener {
+            app.backgroundMonitor.selectMode(BackgroundSyncMode.SHIZUKU)
+            val latest = app.backgroundMonitor.status.value
+            if (latest.shizukuRunning && !latest.shizukuGranted) {
+                app.backgroundMonitor.requestShizukuPermission()
+            }
         }
 
         binding.btnClearHistory.setOnClickListener {
@@ -1140,37 +1188,73 @@ class MainActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch {
-            app.shizukuBridge.status.collect { sh ->
-                val (badgeText, badgeBgRes, badgeFgRes, iconTintRes) = when {
-                    sh.monitorActive -> Quad("已开启", R.color.accent_emerald_soft, R.color.accent_emerald_text, R.color.accent_emerald_text)
-                    sh.binderAlive && !sh.permissionGranted -> Quad("待授权", R.color.amber_soft, R.color.amber_text, R.color.amber_text)
-                    sh.binderAlive -> Quad("连接中", R.color.amber_soft, R.color.amber_text, R.color.amber_text)
-                    sh.installed -> Quad("未启动", R.color.amber_soft, R.color.amber_text, R.color.amber_text)
-                    else -> Quad("未开启", R.color.slate_soft, R.color.slate_text, R.color.text_muted)
+            app.backgroundMonitor.status.collect { mon ->
+                val (badgeBgRes, badgeFgRes, iconTintRes) = when (mon.badgeLevel) {
+                    MonitorBadgeLevel.ACTIVE -> Triple(
+                        R.color.accent_emerald_soft,
+                        R.color.accent_emerald_text,
+                        R.color.accent_emerald_text
+                    )
+                    MonitorBadgeLevel.WARNING -> Triple(
+                        R.color.amber_soft,
+                        R.color.amber_text,
+                        R.color.amber_text
+                    )
+                    MonitorBadgeLevel.NEUTRAL -> Triple(
+                        R.color.slate_soft,
+                        R.color.slate_text,
+                        R.color.text_muted
+                    )
                 }
 
-                binding.tvShizukuStatusBadge.text = badgeText
-                binding.tvShizukuStatusBadge.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, badgeBgRes))
-                binding.tvShizukuStatusBadge.setTextColor(ContextCompat.getColor(this@MainActivity, badgeFgRes))
-                binding.ivShizukuIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, iconTintRes))
+                binding.tvMonitorStatusBadge.text = mon.badgeText
+                binding.tvMonitorStatusBadge.backgroundTintList =
+                    ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, badgeBgRes))
+                binding.tvMonitorStatusBadge.setTextColor(ContextCompat.getColor(this@MainActivity, badgeFgRes))
+                binding.ivMonitorIcon.imageTintList =
+                    ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, iconTintRes))
 
-                binding.tvShizukuDetail.text = when {
-                    sh.monitorActive -> "已开启，手机在任何应用复制都会自动同步到电脑"
-                    sh.binderAlive && !sh.permissionGranted -> "Shizuku 已运行，点击下方按钮授权即可开启手机后台自动同步"
-                    sh.binderAlive -> sh.message
-                    sh.installed -> "已安装 Shizuku，启动服务后即可开启手机后台自动同步"
-                    else -> "开启后，手机在后台复制也能自动同步到电脑（需配合 Shizuku 使用）"
+                applyFilterChipStyle(binding.chipModeWireless, mon.mode == BackgroundSyncMode.WIRELESS_ADB)
+                applyFilterChipStyle(binding.chipModePcUsb, mon.mode == BackgroundSyncMode.PC_ADB)
+                applyFilterChipStyle(binding.chipModeShizuku, mon.mode == BackgroundSyncMode.SHIZUKU)
+                binding.chipModeWireless.alpha = if (mon.wirelessAdbSupported) 1f else 0.45f
+                binding.chipModeShizuku.text = when {
+                    mon.shizukuRunning -> "Shizuku · 运行"
+                    mon.shizukuInstalled -> "Shizuku · 已装"
+                    else -> "Shizuku"
                 }
 
-                val actionText = when {
-                    !sh.installed -> "开启后台无感同步"
-                    !sh.binderAlive -> "启动 Shizuku 并开启"
-                    !sh.permissionGranted -> "授权开启后台无感同步"
-                    else -> "重新连接"
+                binding.tvMonitorDetail.text = mon.detailText
+
+                val actionText = mon.primaryActionText
+                binding.btnMonitorAction.visibility = if (actionText.isNullOrBlank()) View.GONE else View.VISIBLE
+                if (!actionText.isNullOrBlank()) {
+                    binding.btnMonitorAction.text = actionText
+                    binding.btnMonitorAction.isEnabled = !mon.connecting || mon.pairingSearching
+                    binding.btnMonitorAction.alpha = if (!mon.connecting || mon.pairingSearching) 1f else 0.55f
                 }
-                binding.btnShizukuAction.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
-                binding.btnShizukuAction.text = actionText
-                binding.layoutManualPush.visibility = if (sh.monitorActive) View.GONE else View.VISIBLE
+
+                binding.layoutManualPush.visibility = if (mon.active) View.GONE else View.VISIBLE
+
+                if (mon.active && mon.mode == BackgroundSyncMode.WIRELESS_ADB && activeWirelessSheet?.isShowing == true) {
+                    activeWirelessSheet?.dismiss()
+                    Toast.makeText(this@MainActivity, "内置无线调试已激活，后台自动同步已开启", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        lifecycleScope.launch {
+            combine(
+                AdbPairingService.isRunning,
+                AdbPairingService.statusMessage,
+                AdbPairingService.discoveredHost,
+                AdbPairingService.discoveredPort
+            ) { running, msg, host, port ->
+                Quad(running, msg, host, port)
+            }.collect { (running, msg, host, port) ->
+                activeWirelessSheetBinding?.let { sb ->
+                    renderWirelessPairingSheetState(sb, running, msg, host, port)
+                }
             }
         }
 
@@ -2534,21 +2618,413 @@ class MainActivity : AppCompatActivity() {
         return String.format(java.util.Locale.US, "%.1fMB", mb)
     }
 
+    private fun handleMonitorPrimaryActionClick() {
+        val mon = app.backgroundMonitor.status.value
+        if (mon.active) {
+            Toast.makeText(this, "后台无感同步已开启（${mon.mode.displayName}）", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        when (mon.mode) {
+            BackgroundSyncMode.WIRELESS_ADB -> {
+                if (!mon.wirelessAdbSupported) {
+                    app.backgroundMonitor.selectMode(BackgroundSyncMode.PC_ADB)
+                    showPcAdbGuideDialog()
+                    return
+                }
+                if (mon.pairingSearching) {
+                    showWirelessAdbGuideBottomSheet()
+                    return
+                }
+                if (mon.wirelessAdbPaired) {
+                    activateWirelessAdbWithFeedback()
+                } else {
+                    showWirelessAdbGuideBottomSheet()
+                }
+            }
+            BackgroundSyncMode.PC_ADB -> {
+                showPcAdbGuideDialog()
+            }
+            BackgroundSyncMode.SHIZUKU -> {
+                handleShizukuActionClick()
+            }
+        }
+    }
+
+    private fun showWirelessAdbGuideBottomSheet() {
+        activeWirelessSheet?.dismiss()
+        manualPairingExpanded = false
+
+        val sheetBinding = BottomSheetWirelessAdbBinding.inflate(layoutInflater)
+        val dialog = BottomSheetDialog(this)
+        dialog.setContentView(sheetBinding.root)
+        dialog.setOnShowListener {
+            dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+                ?.setBackgroundColor(Color.TRANSPARENT)
+        }
+        dialog.setOnDismissListener {
+            if (activeWirelessSheet === dialog) {
+                activeWirelessSheet = null
+                activeWirelessSheetBinding = null
+            }
+        }
+
+        val brand = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
+        val isXiaomiFamily = "xiaomi" in brand || "redmi" in brand || "poco" in brand
+        sheetBinding.tvHyperOsPairingTip.visibility = if (isXiaomiFamily) View.VISIBLE else View.GONE
+
+        renderWirelessPairingSheetState(
+            sheetBinding,
+            AdbPairingService.isRunning.value,
+            AdbPairingService.statusMessage.value,
+            AdbPairingService.discoveredHost.value,
+            AdbPairingService.discoveredPort.value
+        )
+
+        sheetBinding.btnOpenDevOptions.setOnClickListener {
+            openDeveloperOptions()
+        }
+
+        sheetBinding.btnTogglePairingSearch.setOnClickListener {
+            if (AdbPairingService.isRunning.value) {
+                AdbPairingService.stop(this)
+                Toast.makeText(this, "已停止搜索无线调试配对服务", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            startWirelessPairingSearchWithPermissionCheck()
+        }
+
+        sheetBinding.headerManualPairing.setOnClickListener {
+            manualPairingExpanded = !manualPairingExpanded
+            sheetBinding.layoutManualPairing.visibility = if (manualPairingExpanded) View.VISIBLE else View.GONE
+            sheetBinding.ivManualPairingChevron.animate()
+                .rotation(if (manualPairingExpanded) 180f else 0f)
+                .setDuration(150L)
+                .start()
+        }
+
+        sheetBinding.etManualPairingPort.doAfterTextChanged {
+            sheetBinding.tvManualPairingError.visibility = View.GONE
+        }
+        sheetBinding.etManualPairingCode.doAfterTextChanged {
+            sheetBinding.tvManualPairingError.visibility = View.GONE
+        }
+
+        sheetBinding.btnSubmitManualPairing.setOnClickListener {
+            val rawPort = sheetBinding.etManualPairingPort.text?.toString().orEmpty().trim()
+            val host = if (rawPort.contains(':')) rawPort.substringBeforeLast(':').trim() else "127.0.0.1"
+            val validated = AdbCommandBuilder.validatePairingInput(
+                hostRaw = host,
+                portRaw = rawPort,
+                codeRaw = sheetBinding.etManualPairingCode.text?.toString().orEmpty()
+            )
+            if (validated.isFailure) {
+                sheetBinding.tvManualPairingError.text = validated.exceptionOrNull()?.message ?: "参数无效"
+                sheetBinding.tvManualPairingError.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+
+            val params = validated.getOrThrow()
+            sheetBinding.tvManualPairingError.visibility = View.GONE
+            sheetBinding.btnSubmitManualPairing.isEnabled = false
+            sheetBinding.btnSubmitManualPairing.text = "配对并激活中..."
+            AdbPairingService.stop(this)
+
+            lifecycleScope.launch {
+                val res = app.backgroundMonitor.pairAndActivateWirelessAdb(
+                    host = params.host,
+                    port = params.port,
+                    pairingCode = params.pairingCode
+                )
+                if (!dialog.isShowing) return@launch
+                sheetBinding.btnSubmitManualPairing.isEnabled = true
+                sheetBinding.btnSubmitManualPairing.text = "配对并激活"
+                res.onSuccess {
+                    dialog.dismiss()
+                    Toast.makeText(this@MainActivity, "配对成功，后台无感同步已开启", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    sheetBinding.tvManualPairingError.text = err.message ?: "配对失败，请确认端口和配对码正确"
+                    sheetBinding.tvManualPairingError.visibility = View.VISIBLE
+                }
+            }
+        }
+
+        sheetBinding.btnWirelessSheetClose.setOnClickListener { dialog.dismiss() }
+
+        activeWirelessSheet = dialog
+        activeWirelessSheetBinding = sheetBinding
+        dialog.show()
+    }
+
+    private fun renderWirelessPairingSheetState(
+        sb: BottomSheetWirelessAdbBinding,
+        searching: Boolean,
+        statusMsg: String,
+        discoveredHost: String = "",
+        discoveredPort: Int = -1
+    ) {
+        if (discoveredPort in 1..65535) {
+            val endpoint = if (discoveredHost.isNotBlank()) "$discoveredHost:$discoveredPort" else discoveredPort.toString()
+            if (sb.etManualPairingPort.text?.toString().orEmpty().trim() != endpoint) {
+                sb.etManualPairingPort.setText(endpoint)
+            }
+            if (!manualPairingExpanded) {
+                manualPairingExpanded = true
+                sb.layoutManualPairing.visibility = View.VISIBLE
+                sb.ivManualPairingChevron.rotation = 180f
+            }
+        }
+        if (searching) {
+            sb.tvPairingLiveStatus.visibility = View.VISIBLE
+            sb.tvPairingLiveStatus.text = statusMsg.ifBlank {
+                "正在搜索配对服务，请打开「无线调试 → 使用配对码配对设备」"
+            }
+            sb.tvPairingLiveStatus.backgroundTintList =
+                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.amber_soft))
+            sb.tvPairingLiveStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_text))
+            sb.btnTogglePairingSearch.text = "停止搜索"
+            sb.btnTogglePairingSearch.backgroundTintList =
+                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.amber_text))
+        } else {
+            if (statusMsg.isNotBlank()) {
+                sb.tvPairingLiveStatus.visibility = View.VISIBLE
+                sb.tvPairingLiveStatus.text = statusMsg
+                sb.tvPairingLiveStatus.backgroundTintList =
+                    ColorStateList.valueOf(ContextCompat.getColor(this, R.color.slate_soft))
+                sb.tvPairingLiveStatus.setTextColor(ContextCompat.getColor(this, R.color.slate_text))
+            } else {
+                sb.tvPairingLiveStatus.visibility = View.GONE
+            }
+            sb.btnTogglePairingSearch.text = "开始搜索配对"
+            sb.btnTogglePairingSearch.backgroundTintList =
+                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_emerald))
+        }
+    }
+
+    private fun startWirelessPairingSearchWithPermissionCheck() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingStartPairingAfterNotifPermission = true
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        AdbPairingService.start(this)
+        Toast.makeText(this, "已开始搜索配对服务，请打开「无线调试 → 使用配对码配对设备」", Toast.LENGTH_LONG).show()
+    }
+
+    private fun activateWirelessAdbWithFeedback(explicitHost: String? = null, explicitPort: Int? = null) {
+        lifecycleScope.launch {
+            val res = app.backgroundMonitor.activateWirelessAdb(
+                explicitHost = explicitHost,
+                explicitPort = explicitPort
+            )
+            res.onSuccess {
+                Toast.makeText(this@MainActivity, "后台无感同步已开启（内置无线调试）", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                if (err is WirelessAdbPairingRequiredException) {
+                    Toast.makeText(this@MainActivity, err.message ?: "需要重新配对无线调试", Toast.LENGTH_LONG).show()
+                    showWirelessAdbGuideBottomSheet()
+                } else {
+                    showWirelessAdbRetryDialog(err.message ?: "未能自动连上无线调试服务")
+                }
+            }
+        }
+    }
+
+    private fun showWirelessAdbRetryDialog(errorMsg: String) {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle("请确认已开启「无线调试」")
+            .setMessage(
+                "$errorMsg\n\n" +
+                    "请检查：\n" +
+                    "1. 手机已连接 Wi-Fi\n" +
+                    "2. 「开发者选项 → 无线调试」开关已打开\n\n" +
+                    "开启后返回点击「重试启动」即可（如仍无法自动发现端口，可手动输入端口或重新配对）。"
+            )
+            .setPositiveButton("打开开发者选项") { _, _ ->
+                openDeveloperOptions()
+            }
+            .setNeutralButton("输入端口 / 重配") { _, _ ->
+                showWirelessAdbManualConnectDialog()
+            }
+            .setNegativeButton("重试启动") { _, _ ->
+                activateWirelessAdbWithFeedback()
+            }
+            .show()
+    }
+
+    private fun showWirelessAdbManualConnectDialog() {
+        val dp = resources.displayMetrics.density
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
+        }
+        val tvHint = TextView(this).apply {
+            text = "在系统「无线调试」主页面查看「IP 地址和端口」，输入端口号（或完整 IP:端口）直接连接。"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+            textSize = 12f
+        }
+        val etPort = EditText(this).apply {
+            hint = "如 41235 或 192.168.1.5:41235"
+            isSingleLine = true
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (10 * dp).toInt() }
+        }
+        val tvErr = TextView(this).apply {
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.rose_text))
+            textSize = 12f
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (4 * dp).toInt() }
+        }
+        etPort.doAfterTextChanged { tvErr.visibility = View.GONE }
+        container.addView(tvHint)
+        container.addView(etPort)
+        container.addView(tvErr)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("手动指定无线调试端口")
+            .setView(container)
+            .setPositiveButton("连接并启动", null)
+            .setNeutralButton("重新配对") { d, _ ->
+                d.dismiss()
+                app.backgroundMonitor.resetWirelessAdbPairedFlag()
+                showWirelessAdbGuideBottomSheet()
+            }
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.show()
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val raw = etPort.text?.toString().orEmpty().trim()
+            val portRes = AdbCommandBuilder.validateConnectPort(raw)
+            if (portRes.isFailure) {
+                tvErr.text = portRes.exceptionOrNull()?.message ?: "端口无效"
+                tvErr.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+            val explicitHost = if (raw.contains(':')) raw.substringBeforeLast(':').trim() else null
+            val port = portRes.getOrThrow()
+            dialog.dismiss()
+            activateWirelessAdbWithFeedback(explicitHost = explicitHost, explicitPort = port)
+        }
+    }
+
+    private fun showPcAdbGuideDialog() {
+        val cmd = app.backgroundMonitor.getPcAdbCommand()
+        val dp = resources.displayMetrics.density
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
+        }
+        val tvRecommendedTitle = TextView(this).apply {
+            text = "方式一：电脑端 ClipSync 一键激活（推荐，免敲命令）"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_emerald_text))
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+        }
+        val tvSteps = TextView(this).apply {
+            text = "1. 手机开启「开发者选项 → USB 调试」并用数据线连接电脑（首次点击允许）\n" +
+                "2. 打开 Windows 端 ClipSync →「系统设置」→「手机后台同步激活」点击「USB 一键激活」\n" +
+                "3. 激活成功后即可拔掉数据线（重启手机后需再次激活）"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            textSize = 12.5f
+            setLineSpacing(2f * dp, 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (6 * dp).toInt() }
+        }
+        val tvManualTitle = TextView(this).apply {
+            text = "方式二：命令行手动激活（需电脑已配置 adb）"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (12 * dp).toInt() }
+        }
+        val tvCmd = TextView(this).apply {
+            text = cmd
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextIsSelectable(true)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            setBackgroundResource(R.drawable.bg_soft_container)
+            setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (6 * dp).toInt() }
+        }
+        container.addView(tvRecommendedTitle)
+        container.addView(tvSteps)
+        container.addView(tvManualTitle)
+        container.addView(tvCmd)
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("电脑 USB 激活")
+            .setView(container)
+            .setPositiveButton("打开开发者选项") { _, _ ->
+                openDeveloperOptions()
+            }
+            .setNeutralButton("复制手动命令") { _, _ ->
+                app.clipboardController.copyFromHistoryLocally(
+                    ProtocolConstants.KIND_TEXT,
+                    ProtocolConstants.MIME_TEXT_PLAIN,
+                    cmd,
+                    null,
+                    null
+                )
+                Toast.makeText(this, "已复制手动 ADB 激活命令", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("关闭", null)
+        builder.show()
+    }
+
+    private fun openDeveloperOptions() {
+        val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val opened = runCatching {
+            startActivity(devIntent)
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            Toast.makeText(
+                this,
+                "请先在「系统设置 → 关于手机」连续点击版本号开启开发者选项，再进入「无线调试」",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     private fun handleShizukuActionClick() {
-        app.shizukuBridge.refreshAndBind()
-        val sh = app.shizukuBridge.status.value
+        app.backgroundMonitor.refresh()
+        val mon = app.backgroundMonitor.status.value
         when {
-            sh.monitorActive -> {
+            mon.active -> {
                 Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
             }
-            !sh.installed -> {
+            !mon.shizukuInstalled -> {
                 showShizukuInstallGuideDialog()
             }
-            !sh.binderAlive -> {
+            !mon.shizukuRunning -> {
                 showShizukuStartGuideDialog()
             }
-            !sh.permissionGranted -> {
-                app.shizukuBridge.requestPermissionIfNeeded()
+            !mon.shizukuGranted -> {
+                app.backgroundMonitor.requestShizukuPermission()
             }
             else -> {
                 Toast.makeText(this, "正在连接后台监听服务...", Toast.LENGTH_SHORT).show()
@@ -2557,15 +3033,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showShizukuInstallGuideDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("需要安装 Shizuku")
+        val builder = AlertDialog.Builder(this)
+            .setTitle("未检测到 Shizuku")
             .setMessage(
-                "受 Android 系统限制，应用无法直接在后台读取剪贴板。ClipSync 需要配合免费开源工具「Shizuku」才能实现手机后台无感同步。\n\n" +
-                    "开启步骤：\n" +
-                    "1. 下载并安装 Shizuku\n" +
-                    "2. 打开 Shizuku，按指引通过「无线调试」启动服务\n" +
-                    "3. 返回 ClipSync 点击授权即可\n\n" +
-                    "不安装也可正常使用：电脑→手机仍全自动同步，手机→电脑可用按钮、下拉磁贴或系统分享。"
+                "当前接入方式为「Shizuku 接入」，但手机尚未安装 Shizuku。\n\n" +
+                    "你可以：\n" +
+                    "• 直接切换为「内置无线调试」或「电脑 ADB」，无需安装 Shizuku 也能获得同等后台自动同步效果\n" +
+                    "• 或下载安装 Shizuku 并通过无线调试启动后返回授权"
             )
             .setPositiveButton("去下载 Shizuku") { _, _ ->
                 runCatching {
@@ -2575,17 +3049,20 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "无法打开浏览器，请自行搜索下载 Shizuku", Toast.LENGTH_LONG).show()
                 }
             }
-            .setNeutralButton("我已安装") { _, _ ->
-                app.shizukuBridge.refreshAndBind()
-                val latest = app.shizukuBridge.status.value
-                when {
-                    !latest.installed -> Toast.makeText(this, "暂未检测到 Shizuku，请先完成安装", Toast.LENGTH_SHORT).show()
-                    !latest.binderAlive -> showShizukuStartGuideDialog()
-                    !latest.permissionGranted -> app.shizukuBridge.requestPermissionIfNeeded()
-                }
+            .setNegativeButton("取消", null)
+
+        if (BackgroundSyncMode.isWirelessAdbSupported()) {
+            builder.setNeutralButton("改用内置无线调试") { _, _ ->
+                app.backgroundMonitor.selectMode(BackgroundSyncMode.WIRELESS_ADB)
+                showWirelessAdbGuideBottomSheet()
             }
-            .setNegativeButton("暂不开启", null)
-            .show()
+        } else {
+            builder.setNeutralButton("改用电脑 ADB") { _, _ ->
+                app.backgroundMonitor.selectMode(BackgroundSyncMode.PC_ADB)
+                showPcAdbGuideDialog()
+            }
+        }
+        builder.show()
     }
 
     private fun showShizukuStartGuideDialog() {
@@ -2605,12 +3082,12 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setNeutralButton("重新检测") { _, _ ->
-                app.shizukuBridge.refreshAndBind()
-                val latest = app.shizukuBridge.status.value
+                app.backgroundMonitor.refresh()
+                val latest = app.backgroundMonitor.status.value
                 when {
-                    latest.monitorActive -> Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
-                    latest.binderAlive && !latest.permissionGranted -> app.shizukuBridge.requestPermissionIfNeeded()
-                    !latest.binderAlive -> Toast.makeText(this, "Shizuku 仍未启动，请先在 Shizuku 中开启服务", Toast.LENGTH_SHORT).show()
+                    latest.active -> Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
+                    latest.shizukuRunning && !latest.shizukuGranted -> app.backgroundMonitor.requestShizukuPermission()
+                    !latest.shizukuRunning -> Toast.makeText(this, "Shizuku 仍未启动，请先在 Shizuku 中开启服务", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("取消", null)

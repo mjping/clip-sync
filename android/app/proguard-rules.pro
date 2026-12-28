@@ -1,3 +1,5 @@
 -keep class com.clipsync.app.clipboard.ShizukuClipboardUserService { *; }
+-keep class com.clipsync.app.clipboard.PrivilegedClipboardDaemon { *; }
+-keep class com.clipsync.app.clipboard.PrivilegedClipboardCore { *; }
 -keep class com.clipsync.app.IClipboardMonitorService** { *; }
 -keep class com.clipsync.app.IClipboardEventCallback** { *; }

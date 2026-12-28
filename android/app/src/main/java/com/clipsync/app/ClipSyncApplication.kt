@@ -3,8 +3,8 @@ package com.clipsync.app
 import android.app.Application
 import android.os.Build
 import com.clipsync.app.clipboard.AndroidClipboardController
+import com.clipsync.app.clipboard.BackgroundClipboardMonitorManager
 import com.clipsync.app.clipboard.LocalCapturedClip
-import com.clipsync.app.clipboard.ShizukuClipboardBridge
 import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppConfigStore
@@ -29,7 +29,7 @@ class ClipSyncApplication : Application() {
         private set
     lateinit var syncEngine: HybridSyncEngine
         private set
-    lateinit var shizukuBridge: ShizukuClipboardBridge
+    lateinit var backgroundMonitor: BackgroundClipboardMonitorManager
         private set
 
     override fun onCreate() {
@@ -46,14 +46,17 @@ class ClipSyncApplication : Application() {
         clipboardController = AndroidClipboardController(this, loopGuard, historyStore)
         syncEngine = HybridSyncEngine(this, configStore, historyStore, fileTransferStore, clipboardController)
 
-        shizukuBridge = ShizukuClipboardBridge(
+        backgroundMonitor = BackgroundClipboardMonitorManager(
             context = this,
+            configStore = configStore,
             onTextCaptured = { text, html, originEventId ->
                 val plainBytes = text.toByteArray(Charsets.UTF_8)
-                if (plainBytes.size > ProtocolConstants.MAX_TEXT_BYTES) return@ShizukuClipboardBridge
+                if (plainBytes.size > ProtocolConstants.MAX_TEXT_BYTES) return@BackgroundClipboardMonitorManager
                 val encoded = ClipboardPayload.encodeTextContent(text, html, null)
                 val sha = SyncCrypto.sha256Hex(encoded.data)
-                if (originEventId.isNotBlank() || loopGuard.shouldSuppress(originEventId, sha)) return@ShizukuClipboardBridge
+                if (originEventId.isNotBlank() || loopGuard.shouldSuppress(originEventId, sha)) {
+                    return@BackgroundClipboardMonitorManager
+                }
                 syncEngine.publishLocalCapture(
                     LocalCapturedClip(
                         kind = ProtocolConstants.KIND_TEXT,
@@ -67,9 +70,13 @@ class ClipSyncApplication : Application() {
                 )
             },
             onImageCaptured = { mime, bytes, originEventId ->
-                if (bytes.isEmpty() || bytes.size > ProtocolConstants.MAX_IMAGE_BYTES) return@ShizukuClipboardBridge
+                if (bytes.isEmpty() || bytes.size > ProtocolConstants.MAX_IMAGE_BYTES) {
+                    return@BackgroundClipboardMonitorManager
+                }
                 val sha = SyncCrypto.sha256Hex(bytes)
-                if (originEventId.isNotBlank() || loopGuard.shouldSuppress(originEventId, sha)) return@ShizukuClipboardBridge
+                if (originEventId.isNotBlank() || loopGuard.shouldSuppress(originEventId, sha)) {
+                    return@BackgroundClipboardMonitorManager
+                }
                 syncEngine.publishLocalCapture(
                     LocalCapturedClip(ProtocolConstants.KIND_IMAGE, mime, bytes, sha, null)
                 )

@@ -2,6 +2,7 @@ package com.clipsync.app.data
 
 import android.content.Context
 import android.os.Build
+import com.clipsync.app.clipboard.BackgroundSyncMode
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.protocol.PairingInfo
 import com.clipsync.app.protocol.ProtocolConstants
@@ -47,7 +48,8 @@ data class AppConfig(
     val syncEnabled: Boolean,
     val historyRetentionHours: Int = DEFAULT_HISTORY_RETENTION_HOURS,
     val excludeFromRecents: Boolean = false,
-    val autoCheckUpdatesOnStartup: Boolean = true
+    val autoCheckUpdatesOnStartup: Boolean = true,
+    val backgroundSyncMode: BackgroundSyncMode = BackgroundSyncMode.defaultForSdk()
 ) {
     val effectiveRelayUrl: String get() = if (relayEnabled) RelayUrlNormalizer.normalizeOrEmpty(relayUrl) else ""
     val effectiveRelayToken: String get() = if (relayEnabled) relayToken.trim() else ""
@@ -211,6 +213,9 @@ class AppConfigStore(context: Context) {
         )
         val excludeFromRecents = prefs.getBoolean("exclude_from_recents", false)
         val autoCheckUpdatesOnStartup = prefs.getBoolean("auto_check_updates_on_startup", true)
+        val backgroundSyncMode = BackgroundSyncMode.fromStorageValue(
+            prefs.getString("background_sync_mode", null)
+        )
 
         val base = AppConfig(
             deviceId = deviceId,
@@ -228,7 +233,8 @@ class AppConfigStore(context: Context) {
             syncEnabled = syncEnabled,
             historyRetentionHours = retentionHours,
             excludeFromRecents = excludeFromRecents,
-            autoCheckUpdatesOnStartup = autoCheckUpdatesOnStartup
+            autoCheckUpdatesOnStartup = autoCheckUpdatesOnStartup,
+            backgroundSyncMode = backgroundSyncMode
         )
         val migrated = if (base.syncKey.isNotBlank() &&
             base.savedRooms.none { it.syncKey.trim() == base.syncKey.trim() }
@@ -267,6 +273,16 @@ class AppConfigStore(context: Context) {
             .putBoolean("auto_check_updates_on_startup", normalized.autoCheckUpdatesOnStartup)
             .apply()
         _config.value = normalized
+    }
+
+    fun hasExplicitBackgroundSyncMode(): Boolean = prefs.contains("background_sync_mode")
+
+    fun saveBackgroundSyncMode(mode: BackgroundSyncMode) {
+        prefs.edit().putString("background_sync_mode", mode.storageValue).apply()
+        val cur = _config.value
+        if (cur.backgroundSyncMode != mode) {
+            _config.value = cur.copy(backgroundSyncMode = mode)
+        }
     }
 
     fun isAutoStartConfirmed(): Boolean = prefs.getBoolean("auto_start_confirmed", false)

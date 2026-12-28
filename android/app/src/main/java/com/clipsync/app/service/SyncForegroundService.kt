@@ -61,15 +61,19 @@ class SyncForegroundService : Service() {
         val app = application as ClipSyncApplication
         if (!startedEngine) {
             startedEngine = true
-            AppLogger.info("Service", "SyncForegroundService starting engine and Shizuku bridge.")
+            AppLogger.info("Service", "SyncForegroundService starting engine and background clipboard monitor.")
             app.syncEngine.start()
-            app.shizukuBridge.start()
+            app.backgroundMonitor.start()
         }
 
         scope.launch {
-            combine(app.syncEngine.status, app.shizukuBridge.status) { net, shizuku ->
+            combine(app.syncEngine.status, app.backgroundMonitor.status) { net, monitor ->
                 val title = "ClipSync · ${net.summaryText}"
-                val modeTag = if (shizuku.monitorActive) "双向后台自动同步中" else "电脑→手机自动同步"
+                val modeTag = if (monitor.active) {
+                    "双向后台自动同步中（${monitor.mode.shortLabel}）"
+                } else {
+                    "电脑→手机自动同步"
+                }
                 Pair(title, "$modeTag · ${net.detailText}")
             }.collect { (title, content) ->
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -83,7 +87,7 @@ class SyncForegroundService : Service() {
         when (intent?.action) {
             ACTION_RECONNECT -> {
                 app.syncEngine.triggerReconnectAndProbe()
-                app.shizukuBridge.refreshAndBind()
+                app.backgroundMonitor.refresh()
             }
             ACTION_CANCEL_FILE_TRANSFER -> {
                 val transferId = intent.getStringExtra(EXTRA_TRANSFER_ID)
@@ -153,7 +157,7 @@ class SyncForegroundService : Service() {
             "ClipSync 同步状态",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "显示局域网/中转连接与 Shizuku 监听状态"
+            description = "显示局域网/中转连接与后台剪贴板监听状态"
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)
@@ -190,6 +194,8 @@ class SyncForegroundService : Service() {
             .setContentTitle(title)
             .setContentText(content)
             .setStyle(NotificationCompat.BigTextStyle().bigText(content))
+            .setGroup("clipsync_status")
+            .setSortKey("9")
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(openPending)

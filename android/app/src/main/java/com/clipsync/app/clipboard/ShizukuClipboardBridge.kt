@@ -156,6 +156,29 @@ class ShizukuClipboardBridge(
         }
     }
 
+    fun probePassiveStatus(): ShizukuStatus {
+        val installed = isShizukuInstalled()
+        val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val granted = alive && runCatching {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        val cur = _status.value
+        val active = started && bound && alive && granted && cur.monitorActive
+        val msg = when {
+            active -> cur.message
+            !alive -> if (installed) "Shizuku 服务未启动" else "未安装 Shizuku"
+            !granted -> "Shizuku 已运行，待授权"
+            else -> "Shizuku 已就绪"
+        }
+        return ShizukuStatus(
+            installed = installed,
+            binderAlive = alive,
+            permissionGranted = granted,
+            monitorActive = active,
+            message = msg
+        )
+    }
+
     fun start() {
         if (started) return
         started = true
@@ -237,5 +260,6 @@ class ShizukuClipboardBridge(
         }
         monitorService = null
         bound = false
+        _status.value = probePassiveStatus().copy(monitorActive = false)
     }
 }

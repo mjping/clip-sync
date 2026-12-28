@@ -16,7 +16,7 @@
    - 监听 127.0.0.1:8787，自动生成高强度随机 CLIPSYNC_ACCESS_TOKEN（若仅私用且无需公开大厅，同时设 CLIPSYNC_ENABLE_ROOM_LOBBY=false）。
    - 参考 deploy/Caddyfile 或 deploy/nginx-ws.conf 配置 HTTPS 反向代理（转发 /ws WebSocket 与 /healthz）。
    - 启动并校验 https://<域名>/healthz 返回 {"status":"ok",...}。
-3. 完成后输出客户端可用的 wss://<域名>/ws 地址、访问令牌、Releases 下载链接，以及扫码进房和 Shizuku 授权步骤。
+3. 完成后输出客户端可用的 wss://<域名>/ws 地址、访问令牌、Releases 下载链接，以及扫码进房和后台无感同步（内置无线调试 / Shizuku / 电脑 ADB）激活步骤。
 ```
 
 ## 核心特性
@@ -25,13 +25,13 @@
 - **剪贴板与流式传文件**：实时同步文本与图片（≤ 10MB），文件走加密分片流式直传与完整性校验。
 - **房间大厅与扫码进房**：支持房间名管理、大厅公开/私密切换、一键扫码进房，以及临时关闭剪贴板（仅传文件）。
 - **端到端零明文加密**：单一口令经 HKDF-SHA256 派生密钥，载荷 AES-256-GCM 加密，中转站纯内存无数据库。
-- **Android 10+ 后台无感同步**：支持 Shizuku 后台监听，未激活时支持下拉磁贴 / 通知栏 / 系统分享兜底。
+- **Android 10+ 后台无感同步（免装 Shizuku 可用）**：手机端设置页直接提供「**无线调试** / **电脑 USB** / **Shizuku**」三段式一键切换；电脑端 Windows 客户端内置「**USB 一键激活**」（自动探测或按需下载官方 ADB，无需配环境变量、无需敲命令行），三种方式效果完全一致，未激活时支持下拉磁贴 / 通知栏 / 系统分享兜底。
 
 ## 快速开始
 
 1. 前往 [GitHub Releases](https://github.com/mjping/clip-sync/releases/latest) 下载 `ClipSync-Windows-win-x64.zip`（绿色免安装）与 `ClipSync-Android.apk`。
 2. （可选，跨网同步）部署自建中转站后，在客户端「系统设置」填入 `wss://你的域名/ws` 与访问令牌。
-3. 在 Windows「房间」页打开二维码，用手机扫码进房；手机端按提示授权 **Shizuku** 并忽略电池优化即可后台无感同步。
+3. 在 Windows「房间」页打开二维码，用手机扫码进房；手机端在「系统设置 → 后台无感同步」直接选择 **无线调试**（免电脑/免装 Shizuku）、**电脑 USB**（插线在 Windows 端点「USB 一键激活」）或 **Shizuku**，并忽略电池优化即可后台无感同步。
 
 ## 自建中转站
 
