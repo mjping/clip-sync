@@ -1,0 +1,146 @@
+<Window x:Class="ClipSync.Windows.UI.DeleteFileTransferWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="删除传输记录"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        SizeToContent="WidthAndHeight"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True"
+        FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"
+        TextOptions.TextFormattingMode="Ideal"
+        TextOptions.TextRenderingMode="ClearType"
+        PreviewKeyDown="OnWindowPreviewKeyDown">
+
+    <Border Margin="18"
+            Width="408"
+            Background="#FFFFFF"
+            BorderBrush="#DCE4F0"
+            BorderThickness="1"
+            CornerRadius="16"
+            Padding="20,18">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="26" ShadowDepth="6" Direction="270" Opacity="0.18" Color="#0F172A"/>
+        </Border.Effect>
+
+        <StackPanel>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Border Width="38" Height="38" CornerRadius="11" Background="#FEF2F2" Margin="0,0,12,0">
+                    <TextBlock Text="&#xE74D;"
+                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                               FontSize="16"
+                               Foreground="#DC2626"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"/>
+                </Border>
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="删除传输记录"
+                               FontSize="15.5"
+                               FontWeight="SemiBold"
+                               Foreground="#0F172A"/>
+                    <TextBlock Text="从文件传输历史中移除此条记录"
+                               FontSize="11.5"
+                               Foreground="#64748B"
+                               Margin="0,2,0,0"/>
+                </StackPanel>
+            </StackPanel>
+
+            <!-- File Info Preview -->
+            <Border Background="#F4F6FA"
+                    CornerRadius="10"
+                    Padding="12,10"
+                    Margin="0,14,0,0">
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="DirPill" CornerRadius="5" Padding="6,1.5" Margin="0,0,7,0" Background="#E6F8F3">
+                            <TextBlock x:Name="DirText" Text="发" FontSize="10.5" FontWeight="SemiBold" Foreground="#047857"/>
+                        </Border>
+                        <TextBlock x:Name="FileNameText"
+                                   Text="file.zip"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="#111827"
+                                   MaxWidth="300"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                    <TextBlock x:Name="FileMetaText"
+                               Text="1.2 MB · 局域网"
+                               FontSize="11.5"
+                               Foreground="#64748B"
+                               Margin="0,5,0,0"
+                               TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+            </Border>
+
+            <!-- Optional Delete Local File Checkbox -->
+            <Border x:Name="DeleteLocalFileCard"
+                    Background="#F8FAFC"
+                    BorderBrush="#E8EDF5"
+                    BorderThickness="1"
+                    CornerRadius="10"
+                    Padding="12,10"
+                    Margin="0,11,0,0">
+                <StackPanel>
+                    <CheckBox x:Name="DeleteLocalFileCheck"
+                              IsChecked="False"
+                              Cursor="Hand"
+                              Foreground="#1E293B"
+                              FontSize="12.5"
+                              FontWeight="Medium"
+                              Content="同时删除本地文件（移入回收站）"/>
+                    <TextBlock x:Name="LocalFilePathHint"
+                               Text=""
+                               FontSize="11"
+                               Foreground="#8A94A6"
+                               Margin="22,4,0,0"
+                               TextWrapping="Wrap"
+                               MaxHeight="34"
+                               TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+            </Border>
+
+            <DockPanel Margin="0,16,0,0" LastChildFill="False">
+                <Button x:Name="DeleteButton"
+                        DockPanel.Dock="Right"
+                        Content="删除"
+                        Height="34"
+                        FontSize="12.5"
+                        FontWeight="SemiBold"
+                        Foreground="#FFFFFF"
+                        Background="#DC2626"
+                        BorderThickness="0"
+                        Padding="20,0"
+                        Cursor="Hand"
+                        Click="OnDeleteClick">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Bg" CornerRadius="9" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Bg" Property="Background" Value="#B91C1C"/>
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Bg" Property="Background" Value="#991B1B"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+                <Button x:Name="CancelButton"
+                        DockPanel.Dock="Right"
+                        Content="取消"
+                        Style="{StaticResource PillButton}"
+                        Height="34"
+                        Padding="15,0"
+                        Margin="0,0,8,0"
+                        Click="OnCancelClick"/>
+            </DockPanel>
+        </StackPanel>
+    </Border>
+</Window>

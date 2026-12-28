@@ -1483,6 +1483,12 @@ public partial class MainWindow : Window
         if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
         if (item.IsInProgress) return;
 
+        var localFileExists = !string.IsNullOrWhiteSpace(item.LocalFilePath) && File.Exists(item.LocalFilePath);
+        var dialog = new DeleteFileTransferWindow(item, localFileExists) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+
+        var deleteLocalFile = dialog.DeleteLocalFile && localFileExists;
+
         item.TerminalStateChanged -= OnFileTransferTerminalStateChanged;
         if (!_files.Remove(item)) return;
 
@@ -1493,7 +1499,36 @@ public partial class MainWindow : Window
         }
 
         PersistFileTransfers();
-        ShowNotice($"已删除传输记录：{item.FileName}");
+
+        if (deleteLocalFile)
+        {
+            try
+            {
+                try
+                {
+                    Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
+                        item.LocalFilePath,
+                        Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                        Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+                }
+                catch
+                {
+                    if (File.Exists(item.LocalFilePath))
+                        File.Delete(item.LocalFilePath);
+                }
+
+                ShowNotice($"已删除传输记录并移除本地文件：{item.FileName}");
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("FileHistory", $"Failed to delete local file '{item.LocalFilePath}': {ex.Message}", ex);
+                ShowNotice($"已删除传输记录，但本地文件删除失败：{ex.Message}");
+            }
+        }
+        else
+        {
+            ShowNotice($"已删除传输记录：{item.FileName}");
+        }
     }
 
     private void OnOpenFileClick(object sender, RoutedEventArgs e)

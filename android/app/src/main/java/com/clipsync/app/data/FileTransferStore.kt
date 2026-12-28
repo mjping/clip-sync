@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
@@ -86,6 +87,19 @@ interface IncomingFileSink {
     fun commit(): Pair<String, String>
     fun abort()
 }
+
+/**
+ * 单条文件传输记录删除结果。
+ *
+ * @property removedRecord 是否成功从传输记录列表中移除
+ * @property deletedLocalFile 是否已删除对应的本地文件
+ * @property localFileDeleteFailed 勾选删除本地文件但实际删除失败
+ */
+data class RemoveFileTransferResult(
+    val removedRecord: Boolean,
+    val deletedLocalFile: Boolean = false,
+    val localFileDeleteFailed: Boolean = false
+)
 
 class FileTransferStore internal constructor(
     private val context: Context?,
@@ -258,18 +272,107 @@ class FileTransferStore internal constructor(
         }
     }
 
-    fun removeByEventId(eventId: String): Boolean {
-        if (eventId.isBlank()) return false
+    /** 判断该传输记录关联的本地文件是否仍存在且支持应用直接删除。 */
+    fun canDeleteLocalFile(item: FileTransferItem): Boolean {
+        if (item.isInProgress || item.isError || item.isCancelled || item.localUri.isBlank()) {
+            return false
+        }
+        val uriStr = item.localUri.trim()
+        if (uriStr.startsWith("file:", ignoreCase = true)) {
+            val file = parseLocalFileUri(uriStr) ?: return false
+            return file.exists() && file.isFile
+        }
+        val ctx = context ?: return false
+        val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return false
+        if (!"content".equals(uri.scheme, ignoreCase = true)) return false
+
+        val hasDeleteAccess = if (item.isIncoming) {
+            true
+        } else {
+            runCatching {
+                ctx.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
+            }.getOrDefault(false)
+        }
+        if (!hasDeleteAccess) return false
+        return contentUriExists(ctx, uri)
+    }
+
+    fun removeByEventId(eventId: String): Boolean =
+        deleteRecord(eventId, deleteLocalFile = false).removedRecord
+
+    /**
+     * 按 eventId 删除单条已结束的文件传输记录，并按需删除未被其他记录引用的本地文件。
+     */
+    fun deleteRecord(eventId: String, deleteLocalFile: Boolean = false): RemoveFileTransferResult {
+        if (eventId.isBlank()) return RemoveFileTransferResult(removedRecord = false)
+        val target: FileTransferItem
+        val stillReferencedByOther: Boolean
         synchronized(gate) {
             val current = _items.value
-            val target = current.firstOrNull { it.eventId == eventId } ?: return false
-            if (target.isInProgress) return false
+            val found = current.firstOrNull { it.eventId == eventId }
+                ?: return RemoveFileTransferResult(removedRecord = false)
+            if (found.isInProgress) return RemoveFileTransferResult(removedRecord = false)
             val kept = current.filterNot { it.eventId == eventId }
             _items.value = kept
             persistSnapshot(kept)
-            releaseDroppedUriPermissions(listOf(target), kept)
-            return true
+            releaseDroppedUriPermissions(listOf(found), kept)
+            target = found
+            stillReferencedByOther = found.localUri.isNotBlank() && kept.any { it.localUri == found.localUri }
         }
+
+        if (!deleteLocalFile || target.localUri.isBlank() || stillReferencedByOther) {
+            return RemoveFileTransferResult(removedRecord = true)
+        }
+
+        val deleted = deleteLocalFileQuietly(target)
+        return RemoveFileTransferResult(
+            removedRecord = true,
+            deletedLocalFile = deleted,
+            localFileDeleteFailed = !deleted
+        )
+    }
+
+    private fun deleteLocalFileQuietly(item: FileTransferItem): Boolean {
+        val uriStr = item.localUri.trim()
+        if (uriStr.startsWith("file:", ignoreCase = true)) {
+            val file = parseLocalFileUri(uriStr) ?: return false
+            return runCatching { !file.exists() || file.delete() }.getOrDefault(false)
+        }
+        val ctx = context ?: return false
+        val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return false
+        if (!"content".equals(uri.scheme, ignoreCase = true)) return false
+
+        val deletedByResolver = runCatching {
+            ctx.contentResolver.delete(uri, null, null) > 0
+        }.getOrDefault(false)
+        if (deletedByResolver) return true
+
+        val deletedByDoc = runCatching {
+            if (DocumentsContract.isDocumentUri(ctx, uri)) {
+                DocumentsContract.deleteDocument(ctx.contentResolver, uri)
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (deletedByDoc) return true
+
+        return !contentUriExists(ctx, uri)
+    }
+
+    private fun parseLocalFileUri(uriStr: String): File? = runCatching {
+        File(java.net.URI(uriStr))
+    }.getOrNull()
+
+    private fun contentUriExists(ctx: Context, uri: Uri): Boolean {
+        val opened = runCatching {
+            ctx.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+        }.getOrDefault(false)
+        if (opened) return true
+        return runCatching {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                it.moveToFirst()
+            } ?: false
+        }.getOrDefault(false)
     }
 
     fun clearFinished() {

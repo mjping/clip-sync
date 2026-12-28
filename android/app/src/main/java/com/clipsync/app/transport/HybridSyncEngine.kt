@@ -438,6 +438,9 @@ class HybridSyncEngine(
                                 rawScannedDevices.clear()
                                 for (d in scanned) {
                                     rawScannedDevices[d.deviceId] = d
+                                    if (d.isSameGroup && d.wsPort > 0) {
+                                        wakeInactiveLanClients(endpointFilter = d.endpoint)
+                                    }
                                 }
                                 emitDiscoveredDevices()
                             }
@@ -759,7 +762,14 @@ class HybridSyncEngine(
 
     fun startForegroundDiscoveryResponder() {
         val cfg = configStore.current
-        lanDiscovery.startForegroundResponder(scope, cfg.lanUdpPort) {
+        lanDiscovery.startForegroundResponder(
+            scope = scope,
+            udpPort = cfg.lanUdpPort,
+            getKeys = { keys },
+            onSignedPeerAnnounced = { host, wsPort, _ ->
+                wakeInactiveLanClients(endpointFilter = "$host:$wsPort")
+            }
+        ) {
             val cur = configStore.current
             LanDiscoveryClient.QuadIdentity(
                 deviceId = cur.deviceId,
@@ -768,6 +778,15 @@ class HybridSyncEngine(
                 roomVisibleInLobby = cur.roomVisibleInLobby
             )
         }
+    }
+
+    private fun wakeInactiveLanClients(endpointFilter: String? = null) {
+        if (isSwitchingRoom) return
+        if (!endpointFilter.isNullOrBlank()) {
+            lanClients[endpointFilter]?.wakeIfNotReady()
+            return
+        }
+        lanClients.values.forEach { it.wakeIfNotReady() }
     }
 
     fun stopForegroundDiscoveryResponder() {
@@ -1306,12 +1325,16 @@ class HybridSyncEngine(
                 emitDiscoveredDevices()
             },
             onPeersChanged = { peers ->
-                if (!isLanDirect) fileStreamManager.onRelayPeersUpdated(peers)
+                if (!isLanDirect) {
+                    fileStreamManager.onRelayPeersUpdated(peers)
+                    if (peers.isNotEmpty()) wakeInactiveLanClients()
+                }
                 emitStatus()
                 emitDiscoveredDevices()
             },
             onAuthenticated = { authOk ->
                 if (!isLanDirect) {
+                    if (authOk.peers.isNotEmpty()) wakeInactiveLanClients()
                     if (!authOk.publicRoomId.isNullOrBlank()) {
                         val cur = configStore.current
                         val next = cur.withCurrentRoomPublicId(authOk.publicRoomId)

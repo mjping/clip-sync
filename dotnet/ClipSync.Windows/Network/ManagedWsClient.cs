@@ -21,6 +21,7 @@ public enum WsClientState
 public sealed class ManagedWsClient : IAsyncDisposable
 {
     private static readonly int[] BackoffSeconds = [1, 2, 4, 8, 15, 30];
+    private static readonly TimeSpan LanAuthRetryInterval = TimeSpan.FromSeconds(30);
 
     private readonly Uri _endpoint;
     private readonly DerivedKeys _keys;
@@ -103,6 +104,15 @@ public sealed class ManagedWsClient : IAsyncDisposable
         var wake = Interlocked.Exchange(ref _reconnectWakeCts, null);
         try { wake?.Cancel(); } catch { }
         try { wake?.Dispose(); } catch { }
+    }
+
+    /// <summary>
+    /// 仅在连接处于认证失败休眠或退避等待时立即唤醒重连，不中断已就绪连接。
+    /// </summary>
+    public void WakeIfNotReady()
+    {
+        if (_state is WsClientState.AuthFailed or WsClientState.Reconnecting)
+            TriggerImmediateReconnect();
     }
 
     public async Task<bool> SendEnvelopeAsync(
@@ -255,8 +265,12 @@ public sealed class ManagedWsClient : IAsyncDisposable
         {
             if (_state == WsClientState.AuthFailed)
             {
-                await WaitReconnectSignalAsync(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+                var wait = _isLanDirect ? LanAuthRetryInterval : Timeout.InfiniteTimeSpan;
+                await WaitReconnectSignalAsync(wait, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) break;
                 attempt = 0;
+                if (_isLanDirect && _state == WsClientState.AuthFailed)
+                    SetState(WsClientState.Reconnecting, string.Empty);
                 continue;
             }
 

@@ -330,7 +330,11 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             {
                 _fileTransferManager?.OnRelayPeersUpdated(peers);
                 foreach (var p in peers)
+                {
                     _lanServer?.ProbePeerLiveness(p.DeviceId);
+                    if (_outboundLanPeers.TryGetValue(p.DeviceId, out var outbound))
+                        outbound.WakeIfNotReady();
+                }
                 EmitStatus();
             };
             _relayClient.SessionDisconnected += () => _fileTransferManager?.OnChannelDisconnected("relay");
@@ -355,6 +359,14 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                     EmitLobbyRooms();
                 }
                 _initialConnectSettledTcs.TrySetResult(true);
+                if (authOk.Peers is not null)
+                {
+                    foreach (var p in authOk.Peers)
+                    {
+                        if (_outboundLanPeers.TryGetValue(p.DeviceId, out var outbound))
+                            outbound.WakeIfNotReady();
+                    }
+                }
                 _ = HandleAuthenticatedAsync(client, authOk, isLanDirect: false, transportLabel: "中转");
                 _ = RefreshLobbyRoomsAsync();
             };
@@ -1614,6 +1626,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     {
         if (string.Equals(packet.DeviceId, _settings.DeviceId, StringComparison.Ordinal)) return;
         _sameGroupLanDeviceIds[packet.DeviceId] = 1;
+        if (_outboundLanPeers.TryGetValue(packet.DeviceId, out var outbound))
+            outbound.WakeIfNotReady();
         UpsertDiscoveredLanDevice(ip, packet, isVerifiedSameGroup: true);
     }
 

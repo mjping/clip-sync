@@ -251,6 +251,8 @@ class LanDiscoveryClient(private val context: Context) {
     fun startForegroundResponder(
         scope: CoroutineScope,
         udpPort: Int,
+        getKeys: () -> DerivedKeys? = { null },
+        onSignedPeerAnnounced: (host: String, wsPort: Int, deviceId: String) -> Unit = { _, _, _ -> },
         getIdentity: () -> QuadIdentity
     ) {
         if (responderJob?.isActive == true) return
@@ -271,8 +273,24 @@ class LanDiscoveryClient(private val context: Context) {
                     val pkt = DatagramPacket(buf, buf.size)
                     try {
                         socket.receive(pkt)
-                        val decoded = LanDiscoveryPacket.decodeOpenDiscovery(pkt.data, pkt.length) ?: continue
                         val id = getIdentity()
+                        val derived = getKeys()
+                        if (derived != null) {
+                            val signed = LanDiscoveryPacket.decodeAndVerify(pkt.data, pkt.length, derived)
+                            if (signed != null &&
+                                signed.deviceId != id.deviceId &&
+                                signed.t == LanDiscoveryPacket.TYPE_ANNOUNCE &&
+                                signed.wsPort > 0
+                            ) {
+                                val host = pkt.address.hostAddress
+                                if (!host.isNullOrBlank()) {
+                                    onSignedPeerAnnounced(host, signed.wsPort, signed.deviceId)
+                                }
+                                continue
+                            }
+                        }
+
+                        val decoded = LanDiscoveryPacket.decodeOpenDiscovery(pkt.data, pkt.length) ?: continue
                         if (decoded.deviceId == id.deviceId) continue
                         if (decoded.t == LanDiscoveryPacket.TYPE_DISCOVER_PROBE && id.roomVisibleInLobby) {
                             val reply = LanDiscoveryPacket.encodeOpenDiscovery(

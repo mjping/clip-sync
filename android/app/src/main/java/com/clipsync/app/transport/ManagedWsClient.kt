@@ -157,6 +157,13 @@ class ManagedWsClient(
         wakeSignal?.complete(Unit)
     }
 
+    /** 仅当连接处于认证失败休眠或退避等待时立即唤醒重试，不打断已就绪或正在握手的连接。 */
+    fun wakeIfNotReady() {
+        if (state == WsClientState.AuthFailed || state == WsClientState.Reconnecting) {
+            triggerImmediateReconnect(abortInFlightHandshake = false)
+        }
+    }
+
     fun forceResetConnection() {
         val oldActive = activeSocket
         val oldCurrent = currentSocket
@@ -290,8 +297,13 @@ class ManagedWsClient(
         val handshakeTimeoutMs = if (isLanDirect) 8_000L else 15_000L
         while (scope.isActive) {
             if (state == WsClientState.AuthFailed) {
-                awaitWake(Long.MAX_VALUE)
+                val waitMs = if (isLanDirect) ProtocolConstants.LAN_AUTH_RETRY_INTERVAL_MS else Long.MAX_VALUE
+                awaitWake(waitMs)
+                if (!scope.isActive) break
                 attempt = 0
+                if (isLanDirect && state == WsClientState.AuthFailed) {
+                    setState(WsClientState.Reconnecting, "")
+                }
                 continue
             }
 

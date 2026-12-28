@@ -55,7 +55,10 @@ import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.SavedRoom
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
+import com.clipsync.app.databinding.BottomSheetDeleteFileTransferBinding
 import com.clipsync.app.databinding.BottomSheetHistoryActionsBinding
+import com.clipsync.app.databinding.BottomSheetPcUsbGuideBinding
+import com.clipsync.app.databinding.BottomSheetShizukuGuideBinding
 import com.clipsync.app.databinding.BottomSheetUpdateAvailableBinding
 import com.clipsync.app.databinding.BottomSheetWirelessAdbBinding
 import com.google.android.material.bottomsheet.BottomSheetBehavior
@@ -367,7 +370,7 @@ class MainActivity : AppCompatActivity() {
                 app.syncEngine.cancelFileTransfer(item.eventId)
                 Toast.makeText(this, "正在取消传输 ${item.fileName}...", Toast.LENGTH_SHORT).show()
             },
-            onDelete = { item -> deleteFileTransferItem(item) }
+            onDelete = { item -> showDeleteFileTransferSheet(item) }
         )
         binding.rvFiles.layoutManager = LinearLayoutManager(this)
         binding.rvFiles.adapter = fileAdapter
@@ -500,16 +503,91 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun deleteFileTransferItem(item: FileTransferItem) {
+    private fun showDeleteFileTransferSheet(item: FileTransferItem) {
         if (item.isInProgress) return
         lifecycleScope.launch {
-            val removed = withContext(Dispatchers.IO) {
-                app.fileTransferStore.removeByEventId(item.eventId)
+            val canDeleteLocal = withContext(Dispatchers.IO) {
+                app.fileTransferStore.canDeleteLocalFile(item)
             }
-            if (removed) {
-                Toast.makeText(this@MainActivity, "已删除传输记录", Toast.LENGTH_SHORT).show()
+            if (isFinishing || isDestroyed) return@launch
+
+            val sheetBinding = BottomSheetDeleteFileTransferBinding.inflate(layoutInflater)
+            val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+            val dirBg = ContextCompat.getColor(
+                this@MainActivity,
+                if (item.isIncoming) R.color.blue_soft else R.color.accent_emerald_soft
+            )
+            val dirFg = ContextCompat.getColor(
+                this@MainActivity,
+                if (item.isIncoming) R.color.blue_text else R.color.accent_emerald_text
+            )
+            sheetBinding.tvDeleteFileDir.text = if (item.isIncoming) "收" else "发"
+            sheetBinding.tvDeleteFileDir.backgroundTintList = ColorStateList.valueOf(dirBg)
+            sheetBinding.tvDeleteFileDir.setTextColor(dirFg)
+            sheetBinding.tvDeleteFileName.text = item.fileName
+            val timeStr = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                .format(java.util.Date(item.timeMillis))
+            sheetBinding.tvDeleteFileMeta.text =
+                "${com.clipsync.app.data.FileTransferStore.formatSize(item.byteSize)} · ${item.senderName} · $timeStr"
+
+            sheetBinding.cbDeleteLocalFile.isChecked = false
+            if (canDeleteLocal) {
+                sheetBinding.layoutDeleteLocalFileOption.visibility = View.VISIBLE
+                sheetBinding.tvDeleteRecordOnlyHint.visibility = View.GONE
+                sheetBinding.layoutDeleteLocalFileOption.setOnClickListener {
+                    sheetBinding.cbDeleteLocalFile.isChecked = !sheetBinding.cbDeleteLocalFile.isChecked
+                }
+            } else {
+                sheetBinding.layoutDeleteLocalFileOption.visibility = View.GONE
+                sheetBinding.tvDeleteRecordOnlyHint.visibility = View.VISIBLE
+                sheetBinding.tvDeleteRecordOnlyHint.text =
+                    if (!item.isIncoming && item.localUri.isNotBlank() && !item.isError && !item.isCancelled) {
+                        "仅删除此条发送记录，不会影响手机中的原文件"
+                    } else {
+                        "仅删除此条传输记录"
+                    }
+            }
+
+            sheetBinding.btnDeleteFileCancel.setOnClickListener { dialog.dismiss() }
+            sheetBinding.btnDeleteFileConfirm.setOnClickListener {
+                val deleteLocal = canDeleteLocal && sheetBinding.cbDeleteLocalFile.isChecked
+                dialog.dismiss()
+                performDeleteFileTransferItem(item, deleteLocal)
+            }
+            dialog.show()
+        }
+    }
+
+    private fun performDeleteFileTransferItem(item: FileTransferItem, deleteLocalFile: Boolean) {
+        if (item.isInProgress) return
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                app.fileTransferStore.deleteRecord(item.eventId, deleteLocalFile)
+            }
+            if (!res.removedRecord) return@launch
+            val msg = when {
+                res.deletedLocalFile -> "已删除传输记录并移除本地文件"
+                res.localFileDeleteFailed -> "已删除传输记录，但本地文件删除失败"
+                else -> "已删除传输记录"
+            }
+            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun createCeramicBottomSheet(contentView: View): BottomSheetDialog {
+        val dialog = BottomSheetDialog(this)
+        dialog.setContentView(contentView)
+        dialog.setOnShowListener {
+            val sheet = dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+            sheet?.setBackgroundColor(Color.TRANSPARENT)
+            if (sheet != null) {
+                val behavior = BottomSheetBehavior.from(sheet)
+                behavior.state = BottomSheetBehavior.STATE_EXPANDED
+                behavior.skipCollapsed = true
             }
         }
+        return dialog
     }
 
     private fun attachLeftSwipeDelete(
@@ -618,11 +696,9 @@ class MainActivity : AppCompatActivity() {
             canSwipe = { pos -> fileAdapter.getItemAt(pos)?.isInProgress == false }
         ) { pos ->
             val item = fileAdapter.getItemAt(pos)
-            if (item == null || item.isInProgress) {
-                if (pos != RecyclerView.NO_POSITION) fileAdapter.notifyItemChanged(pos)
-                return@attachLeftSwipeDelete
-            }
-            deleteFileTransferItem(item)
+            if (pos != RecyclerView.NO_POSITION) fileAdapter.notifyItemChanged(pos)
+            if (item == null || item.isInProgress) return@attachLeftSwipeDelete
+            showDeleteFileTransferSheet(item)
         }
     }
 
@@ -3019,75 +3095,26 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPcAdbGuideDialog() {
         val cmd = app.backgroundMonitor.getPcAdbCommand()
-        val dp = resources.displayMetrics.density
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
-        }
-        val tvRecommendedTitle = TextView(this).apply {
-            text = "方式一：电脑端 ClipSync 一键激活（推荐，免敲命令）"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_emerald_text))
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-        }
-        val tvSteps = TextView(this).apply {
-            text = "1. 手机开启「开发者选项 → USB 调试」并用数据线连接电脑（首次点击允许）\n" +
-                "2. 打开 Windows 端 ClipSync →「系统设置」→「手机后台同步激活」点击「USB 一键激活」\n" +
-                "3. 激活成功后即可拔掉数据线（重启手机后需再次激活）"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-            textSize = 12.5f
-            setLineSpacing(2f * dp, 1f)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (6 * dp).toInt() }
-        }
-        val tvManualTitle = TextView(this).apply {
-            text = "方式二：命令行手动激活（需电脑已配置 adb）"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
-            textSize = 11.5f
-            setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (12 * dp).toInt() }
-        }
-        val tvCmd = TextView(this).apply {
-            text = cmd
-            typeface = Typeface.MONOSPACE
-            textSize = 11f
-            setTextIsSelectable(true)
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-            setBackgroundResource(R.drawable.bg_soft_container)
-            setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (6 * dp).toInt() }
-        }
-        container.addView(tvRecommendedTitle)
-        container.addView(tvSteps)
-        container.addView(tvManualTitle)
-        container.addView(tvCmd)
+        val sheetBinding = BottomSheetPcUsbGuideBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
 
-        val builder = AlertDialog.Builder(this)
-            .setTitle("电脑 USB 激活")
-            .setView(container)
-            .setPositiveButton("打开开发者选项") { _, _ ->
-                openDeveloperOptions()
-            }
-            .setNeutralButton("复制手动命令") { _, _ ->
-                app.clipboardController.copyFromHistoryLocally(
-                    ProtocolConstants.KIND_TEXT,
-                    ProtocolConstants.MIME_TEXT_PLAIN,
-                    cmd,
-                    null,
-                    null
-                )
-                Toast.makeText(this, "已复制手动 ADB 激活命令", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("关闭", null)
-        builder.show()
+        sheetBinding.tvPcUsbCommand.text = cmd
+        sheetBinding.btnPcUsbCopyCmd.setOnClickListener {
+            app.clipboardController.copyFromHistoryLocally(
+                ProtocolConstants.KIND_TEXT,
+                ProtocolConstants.MIME_TEXT_PLAIN,
+                cmd,
+                null,
+                null
+            )
+            Toast.makeText(this, "已复制手动 ADB 激活命令", Toast.LENGTH_SHORT).show()
+        }
+        sheetBinding.btnPcUsbOpenDev.setOnClickListener {
+            dialog.dismiss()
+            openDeveloperOptions()
+        }
+        sheetBinding.btnPcUsbClose.setOnClickListener { dialog.dismiss() }
+        dialog.show()
     }
 
     private fun openDeveloperOptions() {
@@ -3133,64 +3160,84 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showShizukuInstallGuideDialog() {
-        val builder = AlertDialog.Builder(this)
-            .setTitle("未检测到 Shizuku")
-            .setMessage(
-                "当前接入方式为「Shizuku 接入」，但手机尚未安装 Shizuku。\n\n" +
-                    "你可以：\n" +
-                    "• 直接切换为「内置无线调试」或「电脑 ADB」，无需安装 Shizuku 也能获得同等后台自动同步效果\n" +
-                    "• 或下载安装 Shizuku 并通过无线调试启动后返回授权"
-            )
-            .setPositiveButton("去下载 Shizuku") { _, _ ->
-                runCatching {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/zh-hans/download/"))
-                    startActivity(intent)
-                }.onFailure {
-                    Toast.makeText(this, "无法打开浏览器，请自行搜索下载 Shizuku", Toast.LENGTH_LONG).show()
-                }
+        val sheetBinding = BottomSheetShizukuGuideBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+        sheetBinding.tvShizukuSheetTitle.text = "未检测到 Shizuku"
+        sheetBinding.tvShizukuSheetSubtitle.text = "当前接入方式为 Shizuku，手机尚未安装该应用"
+        sheetBinding.tvShizukuSheetSectionTitle.text = "你可以选择以下任一方式"
+        sheetBinding.tvShizukuSheetBody.text =
+            "• 直接切换为「内置无线调试」或「电脑 USB」，无需安装 Shizuku 也能获得同等后台自动同步效果\n" +
+            "• 或前往下载安装 Shizuku，启动服务后返回 ClipSync 授权开启"
+
+        sheetBinding.btnShizukuSheetPrimary.text = "去下载 Shizuku"
+        sheetBinding.btnShizukuSheetPrimary.setOnClickListener {
+            dialog.dismiss()
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/zh-hans/download/"))
+                startActivity(intent)
+            }.onFailure {
+                Toast.makeText(this, "无法打开浏览器，请自行搜索下载 Shizuku", Toast.LENGTH_LONG).show()
             }
-            .setNegativeButton("取消", null)
+        }
 
         if (BackgroundSyncMode.isWirelessAdbSupported()) {
-            builder.setNeutralButton("改用内置无线调试") { _, _ ->
+            sheetBinding.btnShizukuSheetSecondary.text = "改用内置无线调试"
+            sheetBinding.btnShizukuSheetSecondary.setOnClickListener {
+                dialog.dismiss()
                 app.backgroundMonitor.selectMode(BackgroundSyncMode.WIRELESS_ADB)
                 showWirelessAdbGuideBottomSheet()
             }
         } else {
-            builder.setNeutralButton("改用电脑 ADB") { _, _ ->
+            sheetBinding.btnShizukuSheetSecondary.text = "改用电脑 USB"
+            sheetBinding.btnShizukuSheetSecondary.setOnClickListener {
+                dialog.dismiss()
                 app.backgroundMonitor.selectMode(BackgroundSyncMode.PC_ADB)
                 showPcAdbGuideDialog()
             }
         }
-        builder.show()
+
+        sheetBinding.btnShizukuSheetClose.setOnClickListener { dialog.dismiss() }
+        dialog.show()
     }
 
     private fun showShizukuStartGuideDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("请先启动 Shizuku")
-            .setMessage(
-                "检测到手机已安装 Shizuku，但服务尚未启动。\n\n" +
-                    "请打开 Shizuku，按页面提示通过「无线调试」启动服务，显示「正在运行」后返回 ClipSync 即可授权开启。"
-            )
-            .setPositiveButton("打开 Shizuku") { _, _ ->
-                val launchIntent = packageManager.getLaunchIntentForPackage(ShizukuClipboardBridge.SHIZUKU_PACKAGE_NAME)
-                if (launchIntent != null) {
-                    runCatching { startActivity(launchIntent) }
-                        .onFailure { Toast.makeText(this, "无法打开 Shizuku，请从桌面手动打开", Toast.LENGTH_SHORT).show() }
-                } else {
-                    Toast.makeText(this, "请从手机桌面打开 Shizuku", Toast.LENGTH_SHORT).show()
-                }
+        val sheetBinding = BottomSheetShizukuGuideBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+        sheetBinding.tvShizukuSheetTitle.text = "请先启动 Shizuku"
+        sheetBinding.tvShizukuSheetSubtitle.text = "检测到已安装 Shizuku，但后台服务尚未运行"
+        sheetBinding.tvShizukuSheetSectionTitle.text = "启动步骤"
+        sheetBinding.tvShizukuSheetBody.text =
+            "1. 点击下方「打开 Shizuku」，按页面提示通过「无线调试」启动服务\n" +
+            "2. 看到 Shizuku 显示「正在运行」后返回 ClipSync\n" +
+            "3. 点击「重新检测」并允许授权即可开启后台无感同步"
+
+        sheetBinding.btnShizukuSheetPrimary.text = "打开 Shizuku"
+        sheetBinding.btnShizukuSheetPrimary.setOnClickListener {
+            dialog.dismiss()
+            val launchIntent = packageManager.getLaunchIntentForPackage(ShizukuClipboardBridge.SHIZUKU_PACKAGE_NAME)
+            if (launchIntent != null) {
+                runCatching { startActivity(launchIntent) }
+                    .onFailure { Toast.makeText(this, "无法打开 Shizuku，请从桌面手动打开", Toast.LENGTH_SHORT).show() }
+            } else {
+                Toast.makeText(this, "请从手机桌面打开 Shizuku", Toast.LENGTH_SHORT).show()
             }
-            .setNeutralButton("重新检测") { _, _ ->
-                app.backgroundMonitor.refresh()
-                val latest = app.backgroundMonitor.status.value
-                when {
-                    latest.active -> Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
-                    latest.shizukuRunning && !latest.shizukuGranted -> app.backgroundMonitor.requestShizukuPermission()
-                    !latest.shizukuRunning -> Toast.makeText(this, "Shizuku 仍未启动，请先在 Shizuku 中开启服务", Toast.LENGTH_SHORT).show()
-                }
+        }
+
+        sheetBinding.btnShizukuSheetSecondary.text = "重新检测"
+        sheetBinding.btnShizukuSheetSecondary.setOnClickListener {
+            dialog.dismiss()
+            app.backgroundMonitor.refresh()
+            val latest = app.backgroundMonitor.status.value
+            when {
+                latest.active -> Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
+                latest.shizukuRunning && !latest.shizukuGranted -> app.backgroundMonitor.requestShizukuPermission()
+                !latest.shizukuRunning -> Toast.makeText(this, "Shizuku 仍未启动，请先在 Shizuku 中开启服务", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("取消", null)
-            .show()
+        }
+
+        sheetBinding.btnShizukuSheetClose.setOnClickListener { dialog.dismiss() }
+        dialog.show()
     }
 }

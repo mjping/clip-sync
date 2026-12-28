@@ -180,6 +180,52 @@ class FileTransferStoreTest {
     }
 
     @Test
+    fun deleteRecord_optionallyDeletesLocalFileAndRespectsSharedReferences() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files").apply { mkdirs() }
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+        val keepFile = File(fallbackDir, "keep-me.pdf").apply { writeText("keep") }
+        val deleteFile = File(fallbackDir, "delete-me.pdf").apply { writeText("gone") }
+        val sharedFile = File(fallbackDir, "shared.pdf").apply { writeText("shared") }
+
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        val keepItem = sampleItem("f-keep", localUri = keepFile.toURI().toString())
+        val deleteItem = sampleItem("f-del", localUri = deleteFile.toURI().toString())
+        val shared1 = sampleItem("f-shared-1", localUri = sharedFile.toURI().toString())
+        val shared2 = sampleItem("f-shared-2", localUri = sharedFile.toURI().toString())
+        store.add(keepItem)
+        store.add(deleteItem)
+        store.add(shared1)
+        store.add(shared2)
+
+        assertTrue(store.canDeleteLocalFile(keepItem))
+        assertTrue(store.canDeleteLocalFile(deleteItem))
+
+        // 不勾选删除本地文件：仅移除记录
+        val resKeep = store.deleteRecord("f-keep", deleteLocalFile = false)
+        assertTrue(resKeep.removedRecord)
+        assertFalse(resKeep.deletedLocalFile)
+        assertTrue(keepFile.exists())
+
+        // 勾选删除本地文件：同时删掉磁盘文件
+        val resDel = store.deleteRecord("f-del", deleteLocalFile = true)
+        assertTrue(resDel.removedRecord)
+        assertTrue(resDel.deletedLocalFile)
+        assertFalse(resDel.localFileDeleteFailed)
+        assertFalse(deleteFile.exists())
+
+        // 仍有其他记录引用同一文件时不误删，删除最后一条引用时再删
+        val resShared1 = store.deleteRecord("f-shared-1", deleteLocalFile = true)
+        assertTrue(resShared1.removedRecord)
+        assertFalse(resShared1.deletedLocalFile)
+        assertTrue(sharedFile.exists())
+
+        val resShared2 = store.deleteRecord("f-shared-2", deleteLocalFile = true)
+        assertTrue(resShared2.removedRecord)
+        assertTrue(resShared2.deletedLocalFile)
+        assertFalse(sharedFile.exists())
+    }
+
+    @Test
     fun maxItemsTrim_prefersDroppingFinishedItemsAndPersistsCap() = withTempDir { dir ->
         val fallbackDir = File(dir, "received_files")
         val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)

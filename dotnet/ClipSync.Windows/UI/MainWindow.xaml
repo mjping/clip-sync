@@ -1012,7 +1012,7 @@
                                                     Foreground="#94A3B8"
                                                     Cursor="Hand"
                                                     Focusable="False"
-                                                    ToolTip="删除此条记录（不删除本地文件）"
+                                                    ToolTip="删除此条传输记录"
                                                     Tag="{Binding}"
                                                     Click="OnDeleteFileTransferItemClick">
                                                 <Button.Template>
@@ -2141,7 +2141,7 @@
                                                         Margin="8,0,0,0"
                                                         VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionText"
-                                                               Text="v2.2.4"
+                                                               Text="v2.2.5"
                                                                FontSize="11"
                                                                FontWeight="SemiBold"
                                                                Foreground="#475569"/>
