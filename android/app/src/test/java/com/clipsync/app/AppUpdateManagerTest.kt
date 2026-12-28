@@ -1,11 +1,21 @@
 package com.clipsync.app
 
+import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.update.AppUpdateManager
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
  * Android 应用内更新工具单元测试：验证中转站更新地址派生、源优先级排序与版本号比较逻辑。
@@ -29,6 +39,18 @@ class AppUpdateManagerTest {
         assertEquals(
             "https://clip.example.com/updates/",
             AppUpdateManager.deriveRelayUpdatesBaseUrl("wss://clip.example.com:443/ws")
+        )
+        assertEquals(
+            "https://clip.example.com/updates/",
+            AppUpdateManager.deriveRelayUpdatesBaseUrl("wss://clip.example.com/WS/")
+        )
+        assertEquals(
+            "https://clip.example.com/updates/",
+            AppUpdateManager.deriveRelayUpdatesBaseUrl("wss://clip.example.com/ws?k=v")
+        )
+        assertEquals(
+            "http://[::1]:19528/updates/",
+            AppUpdateManager.deriveRelayUpdatesBaseUrl("ws://[::1]:19528/ws")
         )
         assertNull(AppUpdateManager.deriveRelayUpdatesBaseUrl(""))
         assertNull(AppUpdateManager.deriveRelayUpdatesBaseUrl("ftp://invalid.host/ws"))
@@ -92,5 +114,122 @@ class AppUpdateManagerTest {
         assertEquals(sig1, sig2)
         assertEquals(64, sig1.length)
         assertTrue(sig1.all { it in '0'..'9' || it in 'a'..'f' })
+    }
+
+    private fun withStubHttpServer(
+        handler: (path: String, headers: Map<String, String>) -> Pair<Int, String>,
+        block: (port: Int) -> Unit
+    ) {
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val worker = thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                runCatching {
+                    socket.use { s ->
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                        val requestLine = reader.readLine() ?: return@use
+                        val path = requestLine.split(' ').getOrNull(1) ?: "/"
+                        val headers = HashMap<String, String>()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            val colon = line.indexOf(':')
+                            if (colon > 0) {
+                                headers[line.substring(0, colon).trim().lowercase(Locale.ROOT)] =
+                                    line.substring(colon + 1).trim()
+                            }
+                        }
+                        val (status, body) = handler(path, headers)
+                        val bodyBytes = body.toByteArray(Charsets.UTF_8)
+                        val statusText = if (status == 200) "OK" else "Error"
+                        val resp = buildString {
+                            append("HTTP/1.1 $status $statusText\r\n")
+                            append("Content-Type: application/json\r\n")
+                            append("Content-Length: ${bodyBytes.size}\r\n")
+                            append("Connection: close\r\n\r\n")
+                        }
+                        val out = s.getOutputStream()
+                        out.write(resp.toByteArray(Charsets.UTF_8))
+                        if (bodyBytes.isNotEmpty()) out.write(bodyBytes)
+                        out.flush()
+                    }
+                }
+            }
+        }
+        try {
+            block(server.localPort)
+        } finally {
+            runCatching { server.close() }
+            worker.join(1_000L)
+        }
+    }
+
+    @Test
+    fun formatCheckingAndUpToDateStatus_showsRelayAccelerationLabel() = runBlocking {
+        assertEquals("正在通过中转站加速检查更新...", AppUpdateManager.formatCheckingStatus("wss://clip.example.com/ws"))
+        assertEquals("正在检查新版本...", AppUpdateManager.formatCheckingStatus(null))
+
+        val capturedPath = AtomicReference<String>()
+        val capturedTs = AtomicReference<String?>()
+        val capturedAuth = AtomicReference<String?>()
+        val manifestBody = """{"version":"${BuildConfig.VERSION_NAME}","android":{"versionCode":${BuildConfig.VERSION_CODE}}}"""
+
+        withStubHttpServer({ path, headers ->
+            capturedPath.set(path)
+            capturedTs.set(headers[SyncCrypto.UPDATE_TS_HEADER.lowercase(Locale.ROOT)])
+            capturedAuth.set(headers[SyncCrypto.UPDATE_AUTH_HEADER.lowercase(Locale.ROOT)])
+            Pair(200, manifestBody)
+        }) { port ->
+            val token = "my-relay-token"
+            val manager = AppUpdateManager(githubDownloadBase = "http://127.0.0.1:1/unreachable/")
+            val res = runBlocking { manager.checkForUpdate("ws://127.0.0.1:$port/ws", token) }
+
+            assertNull(res.errorMessage)
+            assertFalse(res.isAvailable)
+            assertTrue(res.viaRelay)
+            assertEquals("中转站加速", res.sourceLabel)
+            assertEquals("/updates/latest.json", capturedPath.get())
+            val ts = capturedTs.get()?.toLongOrNull()
+            assertNotNull(ts)
+            assertEquals(
+                SyncCrypto.computeUpdateProxySignature(token, ts!!, "latest.json"),
+                capturedAuth.get()
+            )
+            assertEquals(
+                "当前已是最新版本 v${BuildConfig.VERSION_NAME}（通过中转站加速检查）",
+                AppUpdateManager.formatUpToDateStatus(res)
+            )
+        }
+    }
+
+    @Test
+    fun checkForUpdate_fallsBackToGithubWithoutRelayAuthHeadersWhenRelayFails() = runBlocking {
+        val fallbackAuthHeader = AtomicReference<String?>("sentinel")
+        val fallbackTsHeader = AtomicReference<String?>("sentinel")
+        val manifestBody = """{"version":"${BuildConfig.VERSION_NAME}","android":{"versionCode":${BuildConfig.VERSION_CODE}}}"""
+
+        withStubHttpServer({ path, headers ->
+            if (path == "/updates/latest.json") {
+                Pair(502, "")
+            } else {
+                fallbackTsHeader.set(headers[SyncCrypto.UPDATE_TS_HEADER.lowercase(Locale.ROOT)])
+                fallbackAuthHeader.set(headers[SyncCrypto.UPDATE_AUTH_HEADER.lowercase(Locale.ROOT)])
+                Pair(200, manifestBody)
+            }
+        }) { port ->
+            val manager = AppUpdateManager(githubDownloadBase = "http://127.0.0.1:$port/github/")
+            val res = runBlocking { manager.checkForUpdate("ws://127.0.0.1:$port/ws", "relay-secret") }
+
+            assertNull(res.errorMessage)
+            assertFalse(res.isAvailable)
+            assertFalse(res.viaRelay)
+            assertEquals("GitHub", res.sourceLabel)
+            assertNull(fallbackTsHeader.get())
+            assertNull(fallbackAuthHeader.get())
+            assertEquals(
+                "当前已是最新版本 v${BuildConfig.VERSION_NAME}（通过GitHub检查）",
+                AppUpdateManager.formatUpToDateStatus(res)
+            )
+        }
     }
 }

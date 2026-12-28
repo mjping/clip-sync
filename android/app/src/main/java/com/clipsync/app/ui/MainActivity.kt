@@ -2285,8 +2285,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val sourceLabel = if (check.viaRelay) "中转站加速" else "GitHub 发布源"
-        sheetBinding.tvUpdateSheetSubtitle.text = "已通过${sourceLabel}检测到新版本"
+        sheetBinding.tvUpdateSheetSubtitle.text = "已通过${check.sourceLabel}检测到新版本"
         sheetBinding.tvUpdateSheetCurrentVer.text = "v${check.currentVersion}"
         sheetBinding.tvUpdateSheetTargetVer.text = "v$targetVer"
         val sizePart = if (check.sizeBytes > 0L) formatCompactBytes(check.sizeBytes) else ""
@@ -2337,14 +2336,14 @@ class MainActivity : AppCompatActivity() {
         if (updateInProgress) return
         updateInProgress = true
         binding.tvAppVersionBadge.text = "v${appUpdateManager.currentVersion}"
+        val relayUrl = resolveEffectiveRelayUrlForUpdate()
+        val relayToken = resolveEffectiveRelayTokenForUpdate()
         if (manual) {
-            binding.tvUpdateStatus.text = "正在检查新版本..."
+            binding.tvUpdateStatus.text = AppUpdateManager.formatCheckingStatus(relayUrl)
             binding.progressAppUpdate.visibility = View.GONE
             applyUpdateButtonStyle(text = "检查中...", enabled = false, emphasized = false)
         }
 
-        val relayUrl = resolveEffectiveRelayUrlForUpdate()
-        val relayToken = resolveEffectiveRelayTokenForUpdate()
         updateJob?.cancel()
         updateJob = lifecycleScope.launch {
             try {
@@ -2362,9 +2361,8 @@ class MainActivity : AppCompatActivity() {
                 if (res.isAvailable && !res.latestVersion.isNullOrBlank()) {
                     latestUpdateCheck = res
                     downloadedUpdateApk = null
-                    val sourceHint = if (res.viaRelay) "经中转站加速" else "GitHub 发布源"
                     val sizeHint = if (res.sizeBytes > 0L) " · ${formatCompactBytes(res.sizeBytes)}" else ""
-                    binding.tvUpdateStatus.text = "发现新版本 v${res.latestVersion}$sizeHint（$sourceHint），下载后将校验 SHA-256 并覆盖安装"
+                    binding.tvUpdateStatus.text = "发现新版本 v${res.latestVersion}$sizeHint（通过${res.sourceLabel}检查），下载后将校验 SHA-256 并覆盖安装"
                     binding.progressAppUpdate.visibility = View.GONE
                     applyUpdateButtonStyle(text = "下载 v${res.latestVersion}", enabled = true, emphasized = true)
                     if (manual) {
@@ -2377,11 +2375,14 @@ class MainActivity : AppCompatActivity() {
                     latestUpdateCheck = null
                     downloadedUpdateApk = null
                     if (manual) {
-                        val verText = res.latestVersion?.let { "（最新 v$it）" }.orEmpty()
-                        binding.tvUpdateStatus.text = "当前已是最新版本 v${res.currentVersion}$verText"
+                        binding.tvUpdateStatus.text = AppUpdateManager.formatUpToDateStatus(res)
                         binding.progressAppUpdate.visibility = View.GONE
                         applyUpdateButtonStyle(text = "检查更新", enabled = true, emphasized = false)
-                        Toast.makeText(this@MainActivity, "当前已是最新版本", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "当前已是最新版本（通过${res.sourceLabel}检查）",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             } finally {
@@ -2394,7 +2395,8 @@ class MainActivity : AppCompatActivity() {
         if (updateInProgress) return
         updateInProgress = true
         val ver = check.latestVersion.orEmpty()
-        binding.tvUpdateStatus.text = "正在下载 v$ver 安装包..."
+        val initialDownloadHint = "正在通过${check.sourceLabel}下载 v$ver 安装包..."
+        binding.tvUpdateStatus.text = initialDownloadHint
         binding.progressAppUpdate.visibility = View.VISIBLE
         binding.progressAppUpdate.progress = 0
         applyUpdateButtonStyle(text = "下载中 0%", enabled = false, emphasized = true)
@@ -2402,7 +2404,7 @@ class MainActivity : AppCompatActivity() {
         activeUpdateSheetBinding?.let { sb ->
             sb.tvUpdateSheetError.visibility = View.GONE
             sb.layoutUpdateSheetProgress.visibility = View.VISIBLE
-            sb.tvUpdateSheetProgressLabel.text = "正在下载 v$ver 安装包..."
+            sb.tvUpdateSheetProgressLabel.text = initialDownloadHint
             sb.tvUpdateSheetProgressPct.text = "0%"
             sb.progressUpdateSheet.progress = 0
             sb.btnUpdateSheetAction.isEnabled = false
@@ -2420,19 +2422,25 @@ class MainActivity : AppCompatActivity() {
                     check = check,
                     effectiveRelayUrl = relayUrl,
                     effectiveRelayToken = relayToken
-                ) { pct, downloaded, total ->
+                ) { pct, downloaded, total, viaRelay ->
                     runOnUiThread {
                         binding.progressAppUpdate.progress = pct
-                        val sizePart = if (total > 0L) {
-                            "${formatCompactBytes(downloaded)} / ${formatCompactBytes(total)}"
+                        val sourceLabel = AppUpdateManager.formatSourceLabel(viaRelay)
+                        val progressText = if (downloaded > 0L) {
+                            val sizePart = if (total > 0L) {
+                                "${formatCompactBytes(downloaded)} / ${formatCompactBytes(total)}"
+                            } else {
+                                formatCompactBytes(downloaded)
+                            }
+                            "正在通过${sourceLabel}下载 v$ver（$sizePart）..."
                         } else {
-                            formatCompactBytes(downloaded)
+                            "正在通过${sourceLabel}下载 v$ver 安装包..."
                         }
-                        binding.tvUpdateStatus.text = "正在下载 v$ver（$sizePart）..."
+                        binding.tvUpdateStatus.text = progressText
                         applyUpdateButtonStyle(text = "下载中 $pct%", enabled = false, emphasized = true)
                         activeUpdateSheetBinding?.let { sb ->
                             sb.layoutUpdateSheetProgress.visibility = View.VISIBLE
-                            sb.tvUpdateSheetProgressLabel.text = "正在下载 v$ver（$sizePart）..."
+                            sb.tvUpdateSheetProgressLabel.text = progressText
                             sb.tvUpdateSheetProgressPct.text = "$pct%"
                             sb.progressUpdateSheet.progress = pct
                             sb.btnUpdateSheetAction.text = "下载中 $pct%"

@@ -86,7 +86,11 @@ data class UpdateCheckResult(
     val sourceBaseUrl: String? = null,
     val viaRelay: Boolean = false,
     val errorMessage: String? = null
-)
+) {
+    /** 更新源展示标签（与 Windows 端保持一致：`中转站加速` 或 `GitHub`）。 */
+    val sourceLabel: String
+        get() = AppUpdateManager.formatSourceLabel(viaRelay)
+}
 
 /**
  * 更新下载源候选条目。
@@ -112,7 +116,7 @@ class AppUpdateManager(
 
     private val manifestClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -185,6 +189,10 @@ class AppUpdateManager(
                         localVersion = currentVersion,
                         localVersionCode = currentVersionCode
                     )
+                    AppLogger.info(
+                        "AppUpdate",
+                        "check ok via ${if (candidate.viaRelay) "relay" else "github"}: latest=$remoteVersion available=$available"
+                    )
                     return@withContext UpdateCheckResult(
                         isAvailable = available,
                         currentVersion = currentVersion,
@@ -222,7 +230,7 @@ class AppUpdateManager(
         check: UpdateCheckResult,
         effectiveRelayUrl: String?,
         effectiveRelayToken: String? = null,
-        onProgress: (percent: Int, downloadedBytes: Long, totalBytes: Long) -> Unit
+        onProgress: (percent: Int, downloadedBytes: Long, totalBytes: Long, viaRelay: Boolean) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val fileName = sanitizeApkFileName(check.apkFileName)
         val candidates = buildOrderedDownloadSources(check.sourceBaseUrl, effectiveRelayUrl, githubDownloadBase)
@@ -262,6 +270,7 @@ class AppUpdateManager(
                     var lastReportTimeMs = 0L
 
                     if (partFile.exists()) partFile.delete()
+                    onProgress(0, 0L, totalBytes, candidate.viaRelay)
                     FileOutputStream(partFile).use { fos ->
                         body.byteStream().use { input ->
                             val buf = ByteArray(32 * 1024)
@@ -280,7 +289,7 @@ class AppUpdateManager(
                                 if (pct != lastReportedPct && (now - lastReportTimeMs >= 120L || pct == 100)) {
                                     lastReportedPct = pct
                                     lastReportTimeMs = now
-                                    onProgress(pct, downloaded, totalBytes)
+                                    onProgress(pct, downloaded, totalBytes, candidate.viaRelay)
                                 }
                             }
                             fos.flush()
@@ -307,7 +316,7 @@ class AppUpdateManager(
                         partFile.copyTo(targetFile, overwrite = true)
                         partFile.delete()
                     }
-                    onProgress(100, downloaded, totalBytes.coerceAtLeast(downloaded))
+                    onProgress(100, downloaded, totalBytes.coerceAtLeast(downloaded), candidate.viaRelay)
                     return@withContext Result.success(targetFile)
                 }
             } catch (ex: Exception) {
@@ -463,6 +472,21 @@ class AppUpdateManager(
                 DEFAULT_APK_FILE_NAME
             }
         }
+
+        /** 格式化更新源展示标签（与 Windows 端保持一致）。 */
+        fun formatSourceLabel(viaRelay: Boolean): String = if (viaRelay) "中转站加速" else "GitHub"
+
+        /** 格式化“正在检查更新”状态文案。 */
+        fun formatCheckingStatus(effectiveRelayUrl: String?): String =
+            if (deriveRelayUpdatesBaseUrl(effectiveRelayUrl) != null) {
+                "正在通过中转站加速检查更新..."
+            } else {
+                "正在检查新版本..."
+            }
+
+        /** 格式化“当前已是最新版本”状态文案，明确展示实际命中的检查通道。 */
+        fun formatUpToDateStatus(result: UpdateCheckResult): String =
+            "当前已是最新版本 v${result.currentVersion}（通过${result.sourceLabel}检查）"
 
         /** 将 HTTP 状态码转换为用户友好的中文提示。 */
         fun formatFriendlyHttpError(statusCode: Int): String = when (statusCode) {
