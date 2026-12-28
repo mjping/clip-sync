@@ -936,6 +936,285 @@ public class RelayIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task UpdateProxy_StreamsBinaryBeforeUpstreamCompletes_AndCachesForSubsequentRequests()
+    {
+        var tempCacheDir = Path.Combine(Path.GetTempPath(), $"clipsync-update-stream-test-{Guid.NewGuid():N}");
+        var upstreamHits = 0;
+        var chunk1 = Enumerable.Repeat((byte)0x41, 4096).ToArray();
+        var chunk2 = Enumerable.Repeat((byte)0x42, 4096).ToArray();
+        var releaseSecondChunk = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var fakeHandler = new FakeUpstreamHandler(_ =>
+        {
+            Interlocked.Increment(ref upstreamHits);
+            var stream = new GatedTwoChunkStream(chunk1, chunk2, releaseSecondChunk.Task);
+            var content = new StreamContent(stream);
+            content.Headers.ContentLength = chunk1.Length + chunk2.Length;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        });
+
+        try
+        {
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureServices(services =>
+                {
+                    var opts = new RelayOptions
+                    {
+                        EnableUpdateProxy = true,
+                        UpdateCacheDir = tempCacheDir,
+                        UpdateUpstreamBaseUrl = "https://updates.example.test/releases/",
+                        UpdateManifestTtlSeconds = 300
+                    };
+                    services.RemoveAll<RelayOptions>();
+                    services.AddSingleton(opts);
+                    services.RemoveAll<UpdateProxyService>();
+                    services.AddSingleton(sp => new UpdateProxyService(
+                        opts,
+                        sp.GetRequiredService<ILogger<UpdateProxyService>>(),
+                        new HttpClient(fakeHandler)));
+                });
+            });
+
+            using var client = factory.CreateClient();
+
+            // Client MUST receive chunk1 BEFORE upstream is even allowed to emit chunk2 (true streaming pass-through)
+            using var resp1 = await client.GetAsync("/updates/ClipSync-Android.apk", HttpCompletionOption.ResponseHeadersRead);
+            Assert.Equal(HttpStatusCode.OK, resp1.StatusCode);
+            Assert.Equal(chunk1.Length + chunk2.Length, resp1.Content.Headers.ContentLength);
+
+            await using var bodyStream = await resp1.Content.ReadAsStreamAsync();
+            var receivedFirst = new byte[chunk1.Length];
+            var readSoFar = 0;
+            using var firstChunkCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (readSoFar < chunk1.Length)
+            {
+                var n = await bodyStream.ReadAsync(receivedFirst.AsMemory(readSoFar), firstChunkCts.Token);
+                Assert.True(n > 0);
+                readSoFar += n;
+            }
+            Assert.Equal(chunk1, receivedFirst);
+            Assert.False(releaseSecondChunk.Task.IsCompleted);
+
+            // Now let upstream emit chunk2 and finish
+            releaseSecondChunk.TrySetResult(true);
+            var receivedSecond = new byte[chunk2.Length];
+            readSoFar = 0;
+            while (readSoFar < chunk2.Length)
+            {
+                var n = await bodyStream.ReadAsync(receivedSecond.AsMemory(readSoFar), firstChunkCts.Token);
+                Assert.True(n > 0);
+                readSoFar += n;
+            }
+            Assert.Equal(chunk2, receivedSecond);
+            Assert.Equal(0, await bodyStream.ReadAsync(new byte[16], firstChunkCts.Token));
+
+            // Subsequent request must be served from disk cache without hitting upstream again
+            var cachedBytes = await client.GetByteArrayAsync("/updates/ClipSync-Android.apk");
+            Assert.Equal(chunk1.Concat(chunk2).ToArray(), cachedBytes);
+            Assert.Equal(1, upstreamHits);
+        }
+        finally
+        {
+            releaseSecondChunk.TrySetResult(true);
+            if (Directory.Exists(tempCacheDir))
+                Directory.Delete(tempCacheDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task UpdateProxy_ContinuesCachingInBackgroundWhenClientDisconnectsMidStream()
+    {
+        var tempCacheDir = Path.Combine(Path.GetTempPath(), $"clipsync-update-abort-test-{Guid.NewGuid():N}");
+        var upstreamHits = 0;
+        var chunk1 = Enumerable.Repeat((byte)0x51, 2048).ToArray();
+        var chunk2 = Enumerable.Repeat((byte)0x52, 2048).ToArray();
+        var releaseSecondChunk = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var fakeHandler = new FakeUpstreamHandler(_ =>
+        {
+            Interlocked.Increment(ref upstreamHits);
+            var stream = new GatedTwoChunkStream(chunk1, chunk2, releaseSecondChunk.Task);
+            var content = new StreamContent(stream);
+            content.Headers.ContentLength = chunk1.Length + chunk2.Length;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        });
+
+        try
+        {
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureServices(services =>
+                {
+                    var opts = new RelayOptions
+                    {
+                        EnableUpdateProxy = true,
+                        UpdateCacheDir = tempCacheDir,
+                        UpdateUpstreamBaseUrl = "https://updates.example.test/releases/",
+                        UpdateManifestTtlSeconds = 300
+                    };
+                    services.RemoveAll<RelayOptions>();
+                    services.AddSingleton(opts);
+                    services.RemoveAll<UpdateProxyService>();
+                    services.AddSingleton(sp => new UpdateProxyService(
+                        opts,
+                        sp.GetRequiredService<ILogger<UpdateProxyService>>(),
+                        new HttpClient(fakeHandler)));
+                });
+            });
+
+            using var client = factory.CreateClient();
+
+            // Client 1 reads partial chunk1 and aborts the connection mid-stream
+            using (var abortCts = new CancellationTokenSource())
+            {
+                using var resp1 = await client.GetAsync("/updates/ClipSync-Android.apk", HttpCompletionOption.ResponseHeadersRead, abortCts.Token);
+                await using var stream1 = await resp1.Content.ReadAsStreamAsync(abortCts.Token);
+                var buf = new byte[512];
+                var n = await stream1.ReadAsync(buf, abortCts.Token);
+                Assert.True(n > 0);
+                abortCts.Cancel();
+            }
+
+            // Upstream continues and finishes caching even after Client 1 aborted
+            releaseSecondChunk.TrySetResult(true);
+
+            // Client 2 receives the full cached artifact without a second upstream hit
+            var fullBytes = await client.GetByteArrayAsync("/updates/ClipSync-Android.apk");
+            Assert.Equal(chunk1.Concat(chunk2).ToArray(), fullBytes);
+            Assert.Equal(1, upstreamHits);
+        }
+        finally
+        {
+            releaseSecondChunk.TrySetResult(true);
+            if (Directory.Exists(tempCacheDir))
+                Directory.Delete(tempCacheDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task UpdateProxy_PrewarmsAndroidApkOnLatestManifestRefresh_AndInvalidatesOnNewSha()
+    {
+        var tempCacheDir = Path.Combine(Path.GetTempPath(), $"clipsync-update-prewarm-test-{Guid.NewGuid():N}");
+        var apkV1 = "apk-payload-v1"u8.ToArray();
+        var apkV2 = "apk-payload-v2-newer"u8.ToArray();
+        var shaV1 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(apkV1)).ToLowerInvariant();
+        var shaV2 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(apkV2)).ToLowerInvariant();
+
+        var serveV2 = false;
+        var apkFetches = 0;
+        var v1Prewarmed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var v2Prewarmed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var fakeHandler = new FakeUpstreamHandler(req =>
+        {
+            var fileName = Path.GetFileName(req.RequestUri!.AbsolutePath);
+            if (fileName == "latest.json")
+            {
+                var ver = serveV2 ? "2.2.7" : "2.2.6";
+                var sha = serveV2 ? shaV2 : shaV1;
+                var json = $$"""{"version":"{{ver}}","android":{"versionCode":20206,"fileName":"ClipSync-Android.apk","sha256":"{{sha}}"} }""";
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
+            }
+            if (fileName == "ClipSync-Android.apk")
+            {
+                var hits = Interlocked.Increment(ref apkFetches);
+                var payload = serveV2 ? apkV2 : apkV1;
+                if (hits == 1) v1Prewarmed.TrySetResult(true);
+                else if (hits == 2) v2Prewarmed.TrySetResult(true);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        try
+        {
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureServices(services =>
+                {
+                    var opts = new RelayOptions
+                    {
+                        EnableUpdateProxy = true,
+                        UpdateCacheDir = tempCacheDir,
+                        UpdateUpstreamBaseUrl = "https://updates.example.test/releases/",
+                        UpdateManifestTtlSeconds = 300
+                    };
+                    services.RemoveAll<RelayOptions>();
+                    services.AddSingleton(opts);
+                    services.RemoveAll<UpdateProxyService>();
+                    services.AddSingleton(sp => new UpdateProxyService(
+                        opts,
+                        sp.GetRequiredService<ILogger<UpdateProxyService>>(),
+                        new HttpClient(fakeHandler)));
+                });
+            });
+
+            using var client = factory.CreateClient();
+
+            // 1. Checking latest.json automatically triggers background prewarm of ClipSync-Android.apk
+            var m1 = await client.GetAsync("/updates/latest.json");
+            Assert.Equal(HttpStatusCode.OK, m1.StatusCode);
+            await v1Prewarmed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var downloadedV1 = await client.GetByteArrayAsync("/updates/ClipSync-Android.apk");
+            Assert.Equal(apkV1, downloadedV1);
+            Assert.Equal(1, apkFetches);
+
+            // 2. Simulate manifest cache expiry & new release with different SHA-256
+            serveV2 = true;
+            File.SetLastWriteTimeUtc(Path.Combine(tempCacheDir, "latest.json"), DateTime.UtcNow.AddHours(-1));
+
+            var m2 = await client.GetAsync("/updates/latest.json");
+            Assert.Equal(HttpStatusCode.OK, m2.StatusCode);
+            await v2Prewarmed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var downloadedV2 = await client.GetByteArrayAsync("/updates/ClipSync-Android.apk");
+            Assert.Equal(apkV2, downloadedV2);
+            Assert.Equal(2, apkFetches);
+        }
+        finally
+        {
+            if (Directory.Exists(tempCacheDir))
+                Directory.Delete(tempCacheDir, recursive: true);
+        }
+    }
+
+    private sealed class GatedTwoChunkStream(byte[] firstChunk, byte[] secondChunk, Task gate) : Stream
+    {
+        private int _stage;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => firstChunk.Length + secondChunk.Length;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_stage == 0)
+            {
+                _stage = 1;
+                firstChunk.CopyTo(buffer);
+                return firstChunk.Length;
+            }
+            if (_stage == 1)
+            {
+                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                _stage = 2;
+                secondChunk.CopyTo(buffer);
+                return secondChunk.Length;
+            }
+            return 0;
+        }
+    }
+
     private sealed class FakeUpstreamHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

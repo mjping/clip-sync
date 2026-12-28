@@ -762,7 +762,7 @@ class MainActivity : AppCompatActivity() {
         binding.chipModeShizuku.setOnClickListener {
             app.backgroundMonitor.selectMode(BackgroundSyncMode.SHIZUKU)
             val latest = app.backgroundMonitor.status.value
-            if (latest.shizukuRunning && !latest.shizukuGranted) {
+            if (!latest.active && latest.shizukuRunning && !latest.shizukuGranted) {
                 app.backgroundMonitor.requestShizukuPermission()
             }
         }
@@ -1365,7 +1365,7 @@ class MainActivity : AppCompatActivity() {
 
                 binding.layoutManualPush.visibility = if (mon.active) View.GONE else View.VISIBLE
 
-                if (mon.active && mon.mode == BackgroundSyncMode.WIRELESS_ADB && activeWirelessSheet?.isShowing == true) {
+                if (mon.selectedModeActive && mon.mode == BackgroundSyncMode.WIRELESS_ADB && activeWirelessSheet?.isShowing == true) {
                     activeWirelessSheet?.dismiss()
                     Toast.makeText(this@MainActivity, "内置无线调试已激活，后台自动同步已开启", Toast.LENGTH_SHORT).show()
                 }
@@ -2796,7 +2796,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleMonitorPrimaryActionClick() {
         val mon = app.backgroundMonitor.status.value
-        if (mon.active) {
+        if (mon.selectedModeActive) {
             Toast.makeText(this, "后台无感同步已开启（${mon.mode.displayName}）", Toast.LENGTH_SHORT).show()
             return
         }
@@ -3141,7 +3141,7 @@ class MainActivity : AppCompatActivity() {
         app.backgroundMonitor.refresh()
         val mon = app.backgroundMonitor.status.value
         when {
-            mon.active -> {
+            mon.selectedModeActive -> {
                 Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
             }
             !mon.shizukuInstalled -> {
@@ -3186,14 +3186,18 @@ class MainActivity : AppCompatActivity() {
             sheetBinding.btnShizukuSheetSecondary.setOnClickListener {
                 dialog.dismiss()
                 app.backgroundMonitor.selectMode(BackgroundSyncMode.WIRELESS_ADB)
-                showWirelessAdbGuideBottomSheet()
+                if (!app.backgroundMonitor.status.value.selectedModeActive) {
+                    showWirelessAdbGuideBottomSheet()
+                }
             }
         } else {
             sheetBinding.btnShizukuSheetSecondary.text = "改用电脑 USB"
             sheetBinding.btnShizukuSheetSecondary.setOnClickListener {
                 dialog.dismiss()
                 app.backgroundMonitor.selectMode(BackgroundSyncMode.PC_ADB)
-                showPcAdbGuideDialog()
+                if (!app.backgroundMonitor.status.value.selectedModeActive) {
+                    showPcAdbGuideDialog()
+                }
             }
         }
 
@@ -3231,8 +3235,9 @@ class MainActivity : AppCompatActivity() {
             app.backgroundMonitor.refresh()
             val latest = app.backgroundMonitor.status.value
             when {
-                latest.active -> Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
+                latest.selectedModeActive -> Toast.makeText(this, "后台无感同步已开启", Toast.LENGTH_SHORT).show()
                 latest.shizukuRunning && !latest.shizukuGranted -> app.backgroundMonitor.requestShizukuPermission()
+                latest.shizukuRunning && latest.shizukuGranted -> app.backgroundMonitor.selectMode(BackgroundSyncMode.SHIZUKU)
                 !latest.shizukuRunning -> Toast.makeText(this, "Shizuku 仍未启动，请先在 Shizuku 中开启服务", Toast.LENGTH_SHORT).show()
             }
         }

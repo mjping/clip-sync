@@ -99,11 +99,7 @@ app.MapMethods("/updates/{fileName}", ["GET", "HEAD"], async (HttpContext http, 
         }
     }
 
-    var (filePath, statusCode) = await proxy.GetOrFetchAsync(fileName, ct).ConfigureAwait(false);
-    if (filePath is null)
-        return Results.StatusCode(statusCode);
-
-    return Results.File(filePath, UpdateProxyService.GetContentType(fileName), enableRangeProcessing: true);
+    return await proxy.HandleRequestAsync(http, fileName, ct).ConfigureAwait(false);
 });
 
 app.Map("/ws", (HttpContext ctx, RelayConnectionHandler handler) => handler.HandleAsync(ctx));

@@ -24,6 +24,16 @@ enum class MonitorBadgeLevel {
     NEUTRAL
 }
 
+/**
+ * 切换后台无感同步接入方式时的决策结果。
+ */
+enum class ModeSwitchDecision {
+    /** 立即切换并持久化（当前无活跃监听、同后端切换或目标后端已就绪） */
+    SWITCH_NOW,
+    /** 仅切换卡片视图预览目标方式，保持当前已激活的后台监听继续运行，不覆盖持久化模式 */
+    PREVIEW_ONLY
+}
+
 data class BackgroundMonitorStatus(
     val mode: BackgroundSyncMode,
     val active: Boolean,
@@ -39,7 +49,11 @@ data class BackgroundMonitorStatus(
     val wirelessAdbPaired: Boolean,
     val daemonAlive: Boolean,
     val pairingSearching: Boolean,
-    val activeUid: Int = -1
+    val activeUid: Int = -1,
+    /** 当前真正在后台运行的监听模式（未激活时为 null）；浏览未就绪页签时可能与 [mode] 不同 */
+    val activeMode: BackgroundSyncMode? = if (active) mode else null,
+    /** 当前卡片选中的页签模式本身是否已处于激活状态 */
+    val selectedModeActive: Boolean = active
 )
 
 /**
@@ -58,6 +72,44 @@ class BackgroundClipboardMonitorManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val started = AtomicBoolean(false)
     private val activatingWireless = MutableStateFlow(false)
+    private val previewMode = MutableStateFlow<BackgroundSyncMode?>(null)
+    private val pendingShizukuSwitch = AtomicBoolean(false)
+
+    companion object {
+        /**
+         * 判断点击目标接入方式时应立即切换后端，还是仅预览页签以保护正在运行的后台监听。
+         */
+        internal fun decideModeSwitch(
+            currentPersistedMode: BackgroundSyncMode,
+            targetMode: BackgroundSyncMode,
+            daemonActive: Boolean,
+            shizukuActive: Boolean,
+            daemonBinderAlive: Boolean,
+            shizukuRunning: Boolean,
+            shizukuGranted: Boolean
+        ): ModeSwitchDecision {
+            if (targetMode == currentPersistedMode) return ModeSwitchDecision.SWITCH_NOW
+            if (!daemonActive && !shizukuActive) return ModeSwitchDecision.SWITCH_NOW
+
+            return when (targetMode) {
+                BackgroundSyncMode.SHIZUKU -> {
+                    if (shizukuRunning && shizukuGranted) {
+                        ModeSwitchDecision.SWITCH_NOW
+                    } else {
+                        ModeSwitchDecision.PREVIEW_ONLY
+                    }
+                }
+                BackgroundSyncMode.WIRELESS_ADB,
+                BackgroundSyncMode.PC_ADB -> {
+                    if (daemonActive || daemonBinderAlive) {
+                        ModeSwitchDecision.SWITCH_NOW
+                    } else {
+                        ModeSwitchDecision.PREVIEW_ONLY
+                    }
+                }
+            }
+        }
+    }
 
     val shizukuBridge = ShizukuClipboardBridge(
         context = context,
@@ -84,7 +136,8 @@ class BackgroundClipboardMonitorManager(
 
     private val _status = MutableStateFlow(
         buildSnapshot(
-            mode = configStore.current.backgroundSyncMode,
+            persistedMode = configStore.current.backgroundSyncMode,
+            previewedMode = null,
             sh = passiveShizukuProbe.value,
             daemon = adbDaemonBridge.status.value,
             pairingSearching = AdbPairingService.isRunning.value,
@@ -104,26 +157,59 @@ class BackgroundClipboardMonitorManager(
                 combine(
                     AdbPairingService.isRunning,
                     AdbPairingService.statusMessage,
-                    activatingWireless
-                ) { searching, pairMsg, activating -> Triple(searching, pairMsg, activating) }
-            ) { cfg, activeSh, passiveSh, daemon, triple ->
-                val effectiveSh = if (cfg.backgroundSyncMode == BackgroundSyncMode.SHIZUKU) {
-                    activeSh
-                } else {
-                    passiveSh
+                    activatingWireless,
+                    previewMode
+                ) { searching, pairMsg, activating, preview ->
+                    PreviewCombineState(searching, pairMsg, activating, preview)
                 }
+            ) { cfg, activeSh, passiveSh, daemon, ui ->
+                if (pendingShizukuSwitch.get() && activeSh.monitorActive) {
+                    pendingShizukuSwitch.set(false)
+                    previewMode.value = null
+                    if (cfg.backgroundSyncMode != BackgroundSyncMode.SHIZUKU) {
+                        configStore.saveBackgroundSyncMode(BackgroundSyncMode.SHIZUKU)
+                    }
+                    adbDaemonBridge.setMonitoringEnabled(false)
+                    AppLogger.info(tag, "Shizuku activated; completed seamless switch from ADB daemon to SHIZUKU.")
+                }
+
+                val useActiveSh = cfg.backgroundSyncMode == BackgroundSyncMode.SHIZUKU || pendingShizukuSwitch.get()
+                val effectiveSh = if (useActiveSh) activeSh else passiveSh
                 buildSnapshot(
-                    mode = cfg.backgroundSyncMode,
+                    persistedMode = cfg.backgroundSyncMode,
+                    previewedMode = ui.previewMode,
                     sh = effectiveSh,
                     daemon = daemon,
-                    pairingSearching = triple.first,
-                    pairingStatusMsg = triple.second,
-                    wirelessActivating = triple.third
+                    pairingSearching = ui.pairingSearching,
+                    pairingStatusMsg = ui.pairingStatusMsg,
+                    wirelessActivating = ui.wirelessActivating
                 )
             }.collect { snap ->
                 _status.value = snap
             }
         }
+    }
+
+    private data class PreviewCombineState(
+        val pairingSearching: Boolean,
+        val pairingStatusMsg: String,
+        val wirelessActivating: Boolean,
+        val previewMode: BackgroundSyncMode?
+    )
+
+    private fun emitSnapshotNow() {
+        val persisted = configStore.current.backgroundSyncMode
+        val useActiveSh = persisted == BackgroundSyncMode.SHIZUKU || pendingShizukuSwitch.get()
+        val effectiveSh = if (useActiveSh) shizukuBridge.status.value else passiveShizukuProbe.value
+        _status.value = buildSnapshot(
+            persistedMode = persisted,
+            previewedMode = previewMode.value,
+            sh = effectiveSh,
+            daemon = adbDaemonBridge.status.value,
+            pairingSearching = AdbPairingService.isRunning.value,
+            pairingStatusMsg = AdbPairingService.statusMessage.value,
+            wirelessActivating = activatingWireless.value
+        )
     }
 
     fun start() {
@@ -157,6 +243,37 @@ class BackgroundClipboardMonitorManager(
 
     fun selectMode(targetMode: BackgroundSyncMode) {
         val currentMode = configStore.current.backgroundSyncMode
+        val daemonStatus = adbDaemonBridge.status.value
+        val daemonActive = daemonStatus.daemonAlive && daemonStatus.monitorActive
+        val shizukuActive = currentMode == BackgroundSyncMode.SHIZUKU && shizukuBridge.status.value.monitorActive
+        val shProbe = shizukuBridge.probePassiveStatus()
+        passiveShizukuProbe.value = shProbe
+
+        val decision = decideModeSwitch(
+            currentPersistedMode = currentMode,
+            targetMode = targetMode,
+            daemonActive = daemonActive,
+            shizukuActive = shizukuActive,
+            daemonBinderAlive = adbDaemonBridge.isDaemonBinderAlive(),
+            shizukuRunning = shProbe.binderAlive,
+            shizukuGranted = shProbe.permissionGranted
+        )
+
+        if (decision == ModeSwitchDecision.PREVIEW_ONLY) {
+            if (targetMode != BackgroundSyncMode.WIRELESS_ADB) {
+                AdbPairingService.stop(context)
+            }
+            previewMode.value = targetMode
+            AppLogger.info(
+                tag,
+                "Previewing unready mode $targetMode while keeping active backend ($currentMode) running."
+            )
+            emitSnapshotNow()
+            return
+        }
+
+        pendingShizukuSwitch.set(false)
+        previewMode.value = null
         configStore.saveBackgroundSyncMode(targetMode)
         if (targetMode != BackgroundSyncMode.WIRELESS_ADB) {
             AdbPairingService.stop(context)
@@ -165,9 +282,20 @@ class BackgroundClipboardMonitorManager(
             AppLogger.info(tag, "Switching background sync mode: $currentMode -> $targetMode")
         }
         applyActiveBackend(targetMode)
+        emitSnapshotNow()
     }
 
     fun requestShizukuPermission() {
+        val daemonCurrentlyActive = adbDaemonBridge.status.value.let { it.daemonAlive && it.monitorActive }
+        if (daemonCurrentlyActive) {
+            // 保持已有 ADB 守护进程持续运行，直到 Shizuku 真正授权并绑定成功后再无缝交接
+            previewMode.value = BackgroundSyncMode.SHIZUKU
+            pendingShizukuSwitch.set(true)
+            shizukuBridge.start()
+            shizukuBridge.requestPermissionIfNeeded()
+            emitSnapshotNow()
+            return
+        }
         if (configStore.current.backgroundSyncMode != BackgroundSyncMode.SHIZUKU) {
             selectMode(BackgroundSyncMode.SHIZUKU)
         }
@@ -184,19 +312,25 @@ class BackgroundClipboardMonitorManager(
     ): String {
         val currentMode = configStore.current.backgroundSyncMode
         val shizukuCurrentlyActive = currentMode == BackgroundSyncMode.SHIZUKU && shizukuBridge.status.value.monitorActive
+        val inferred = if (launchSource == "wireless_adb") {
+            BackgroundSyncMode.WIRELESS_ADB
+        } else {
+            BackgroundSyncMode.PC_ADB
+        }
+        val userIntendsSwitchToAdb = activatingWireless.value ||
+            previewMode.value == BackgroundSyncMode.WIRELESS_ADB ||
+            previewMode.value == BackgroundSyncMode.PC_ADB
 
-        // Sync active mode with the actual launch source whenever Shizuku is not actively monitoring
-        val shouldMonitorNow = if (shizukuCurrentlyActive) {
+        // Sync active mode with the actual launch source whenever Shizuku is not actively monitoring,
+        // or when the user explicitly activated Wireless/PC ADB while previewing it.
+        val shouldMonitorNow = if (shizukuCurrentlyActive && !userIntendsSwitchToAdb) {
             false
         } else {
-            val inferred = if (launchSource == "wireless_adb") {
-                BackgroundSyncMode.WIRELESS_ADB
-            } else {
-                BackgroundSyncMode.PC_ADB
-            }
+            pendingShizukuSwitch.set(false)
+            previewMode.value = null
             if (currentMode != inferred) {
                 AppLogger.info(tag, "Daemon attached (source=$launchSource); aligning mode $currentMode -> $inferred")
-                if (currentMode == BackgroundSyncMode.SHIZUKU) {
+                if (currentMode == BackgroundSyncMode.SHIZUKU || shizukuCurrentlyActive) {
                     shizukuBridge.stop()
                 }
                 configStore.saveBackgroundSyncMode(inferred)
@@ -344,6 +478,60 @@ class BackgroundClipboardMonitorManager(
     }
 
     private fun buildSnapshot(
+        persistedMode: BackgroundSyncMode,
+        previewedMode: BackgroundSyncMode?,
+        sh: ShizukuStatus,
+        daemon: AdbDaemonStatus,
+        pairingSearching: Boolean,
+        pairingStatusMsg: String,
+        wirelessActivating: Boolean
+    ): BackgroundMonitorStatus {
+        val viewedMode = previewedMode ?: persistedMode
+        val daemonActive = daemon.daemonAlive && daemon.monitorActive
+        val runningMode: BackgroundSyncMode? = when {
+            sh.monitorActive -> BackgroundSyncMode.SHIZUKU
+            daemonActive -> when {
+                persistedMode == BackgroundSyncMode.WIRELESS_ADB || persistedMode == BackgroundSyncMode.PC_ADB -> persistedMode
+                daemon.launchSource == "wireless_adb" -> BackgroundSyncMode.WIRELESS_ADB
+                else -> BackgroundSyncMode.PC_ADB
+            }
+            else -> null
+        }
+
+        val base = buildSingleModeSnapshot(
+            mode = viewedMode,
+            sh = sh,
+            daemon = daemon,
+            pairingSearching = pairingSearching,
+            pairingStatusMsg = pairingStatusMsg,
+            wirelessActivating = wirelessActivating
+        )
+
+        if (runningMode != null && !base.active) {
+            val actionText = if (viewedMode == BackgroundSyncMode.SHIZUKU && sh.binderAlive && !sh.permissionGranted) {
+                "授权并切换至 Shizuku"
+            } else {
+                base.primaryActionText
+            }
+            return base.copy(
+                active = true,
+                badgeText = "${runningMode.shortLabel} 运行中",
+                badgeLevel = MonitorBadgeLevel.ACTIVE,
+                detailText = "当前仍由「${runningMode.shortLabel}」后台自动同步中（未中断）。${base.detailText}",
+                primaryActionText = actionText,
+                activeUid = if (daemonActive) daemon.daemonUid else base.activeUid,
+                activeMode = runningMode,
+                selectedModeActive = false
+            )
+        }
+
+        return base.copy(
+            activeMode = if (base.active) (runningMode ?: viewedMode) else null,
+            selectedModeActive = base.active
+        )
+    }
+
+    private fun buildSingleModeSnapshot(
         mode: BackgroundSyncMode,
         sh: ShizukuStatus,
         daemon: AdbDaemonStatus,

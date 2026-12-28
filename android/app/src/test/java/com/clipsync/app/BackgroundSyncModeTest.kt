@@ -1,7 +1,9 @@
 package com.clipsync.app
 
 import com.clipsync.app.clipboard.AdbCommandBuilder
+import com.clipsync.app.clipboard.BackgroundClipboardMonitorManager
 import com.clipsync.app.clipboard.BackgroundSyncMode
+import com.clipsync.app.clipboard.ModeSwitchDecision
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -82,5 +84,100 @@ class BackgroundSyncModeTest {
         assertNull(AdbCommandBuilder.parsePort("abc"))
         assertTrue(AdbCommandBuilder.validateConnectPort("41235").isSuccess)
         assertTrue(AdbCommandBuilder.validateConnectPort("99999").isFailure)
+    }
+
+    @Test
+    fun decideModeSwitch_previewsUnreadyModeWithoutInterruptingActiveBackend() {
+        // ADB 后台监听运行中，点击未安装/未运行/未授权的 Shizuku 应仅预览，不停止当前监听
+        assertEquals(
+            ModeSwitchDecision.PREVIEW_ONLY,
+            BackgroundClipboardMonitorManager.decideModeSwitch(
+                currentPersistedMode = BackgroundSyncMode.PC_ADB,
+                targetMode = BackgroundSyncMode.SHIZUKU,
+                daemonActive = true,
+                shizukuActive = false,
+                daemonBinderAlive = true,
+                shizukuRunning = false,
+                shizukuGranted = false
+            )
+        )
+        assertEquals(
+            ModeSwitchDecision.PREVIEW_ONLY,
+            BackgroundClipboardMonitorManager.decideModeSwitch(
+                currentPersistedMode = BackgroundSyncMode.WIRELESS_ADB,
+                targetMode = BackgroundSyncMode.SHIZUKU,
+                daemonActive = true,
+                shizukuActive = false,
+                daemonBinderAlive = true,
+                shizukuRunning = true,
+                shizukuGranted = false
+            )
+        )
+
+        // Shizuku 已运行且已授权时，允许直接切换
+        assertEquals(
+            ModeSwitchDecision.SWITCH_NOW,
+            BackgroundClipboardMonitorManager.decideModeSwitch(
+                currentPersistedMode = BackgroundSyncMode.PC_ADB,
+                targetMode = BackgroundSyncMode.SHIZUKU,
+                daemonActive = true,
+                shizukuActive = false,
+                daemonBinderAlive = true,
+                shizukuRunning = true,
+                shizukuGranted = true
+            )
+        )
+
+        // Shizuku 正在后台运行时，点击未启动守护进程的无线调试/电脑 USB 应仅预览，不停止 Shizuku
+        assertEquals(
+            ModeSwitchDecision.PREVIEW_ONLY,
+            BackgroundClipboardMonitorManager.decideModeSwitch(
+                currentPersistedMode = BackgroundSyncMode.SHIZUKU,
+                targetMode = BackgroundSyncMode.WIRELESS_ADB,
+                daemonActive = false,
+                shizukuActive = true,
+                daemonBinderAlive = false,
+                shizukuRunning = true,
+                shizukuGranted = true
+            )
+        )
+        assertEquals(
+            ModeSwitchDecision.PREVIEW_ONLY,
+            BackgroundClipboardMonitorManager.decideModeSwitch(
+                currentPersistedMode = BackgroundSyncMode.SHIZUKU,
+                targetMode = BackgroundSyncMode.PC_ADB,
+                daemonActive = false,
+                shizukuActive = true,
+                daemonBinderAlive = false,
+                shizukuRunning = true,
+                shizukuGranted = true
+            )
+        )
+
+        // 当前无活跃后台监听，或切回原模式/同 ADB 后端时直接切换
+        assertEquals(
+            ModeSwitchDecision.SWITCH_NOW,
+            BackgroundClipboardMonitorManager.decideModeSwitch(
+                currentPersistedMode = BackgroundSyncMode.PC_ADB,
+                targetMode = BackgroundSyncMode.SHIZUKU,
+                daemonActive = false,
+                shizukuActive = false,
+                daemonBinderAlive = false,
+                shizukuRunning = false,
+                shizukuGranted = false
+            )
+        )
+        assertEquals(
+            ModeSwitchDecision.SWITCH_NOW,
+            BackgroundClipboardMonitorManager.decideModeSwitch(
+                currentPersistedMode = BackgroundSyncMode.PC_ADB,
+                targetMode = BackgroundSyncMode.WIRELESS_ADB,
+                daemonActive = true,
+                shizukuActive = false,
+                daemonBinderAlive = true,
+                shizukuRunning = false,
+                shizukuGranted = false
+            )
+        )
     }
 }

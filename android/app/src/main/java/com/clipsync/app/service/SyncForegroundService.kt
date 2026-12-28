@@ -69,8 +69,9 @@ class SyncForegroundService : Service() {
         scope.launch {
             combine(app.syncEngine.status, app.backgroundMonitor.status) { net, monitor ->
                 val title = "ClipSync · ${net.summaryText}"
+                val activeMode = monitor.activeMode ?: monitor.mode
                 val modeTag = if (monitor.active) {
-                    "双向后台自动同步中（${monitor.mode.shortLabel}）"
+                    "双向后台自动同步中（${activeMode.shortLabel}）"
                 } else {
                     "电脑→手机自动同步"
                 }

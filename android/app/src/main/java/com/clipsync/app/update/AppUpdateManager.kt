@@ -125,8 +125,8 @@ class AppUpdateManager(
         .build()
 
     private val downloadClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(DOWNLOAD_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(DOWNLOAD_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -368,6 +368,8 @@ class AppUpdateManager(
     companion object {
         const val DEFAULT_APK_FILE_NAME = "ClipSync-Android.apk"
         const val DEFAULT_GITHUB_DOWNLOAD_BASE = "https://github.com/mjping/clip-sync/releases/latest/download/"
+        const val DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 15L
+        const val DOWNLOAD_READ_TIMEOUT_SECONDS = 180L
 
         /**
          * 将规范化后的中转 WebSocket 地址（`ws://` / `wss://`）转换为对应的 HTTP 更新代理基地址 `/updates/`。

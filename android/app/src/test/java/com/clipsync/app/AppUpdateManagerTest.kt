@@ -243,4 +243,10 @@ class AppUpdateManagerTest {
             )
         }
     }
+
+    @Test
+    fun downloadTimeouts_accommodateRelayColdCacheFetch() {
+        assertTrue(AppUpdateManager.DOWNLOAD_READ_TIMEOUT_SECONDS >= 180L)
+        assertTrue(AppUpdateManager.DOWNLOAD_CONNECT_TIMEOUT_SECONDS >= 12L)
+    }
 }
