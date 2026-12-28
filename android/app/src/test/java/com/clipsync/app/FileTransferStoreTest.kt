@@ -223,6 +223,17 @@ class FileTransferStoreTest {
         assertTrue(resShared2.removedRecord)
         assertTrue(resShared2.deletedLocalFile)
         assertFalse(sharedFile.exists())
+
+        // 发送记录绝不允许删除本地原文件（即便 deleteLocalFile=true 也仅删除传输记录）
+        val outgoingFile = File(fallbackDir, "outgoing-source.pdf").apply { writeText("source") }
+        val outgoingItem = sampleItem("f-out", isIncoming = false, localUri = outgoingFile.toURI().toString())
+        store.add(outgoingItem)
+        assertFalse(store.canDeleteLocalFile(outgoingItem))
+        val resOut = store.deleteRecord("f-out", deleteLocalFile = true)
+        assertTrue(resOut.removedRecord)
+        assertFalse(resOut.deletedLocalFile)
+        assertFalse(resOut.localFileDeleteFailed)
+        assertTrue(outgoingFile.exists())
     }
 
     @Test

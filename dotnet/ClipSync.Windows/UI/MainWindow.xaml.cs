@@ -1483,11 +1483,16 @@ public partial class MainWindow : Window
         if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
         if (item.IsInProgress) return;
 
-        var localFileExists = !string.IsNullOrWhiteSpace(item.LocalFilePath) && File.Exists(item.LocalFilePath);
-        var dialog = new DeleteFileTransferWindow(item, localFileExists) { Owner = this };
+        var canDeleteLocalFile =
+            item.IsIncoming &&
+            !item.IsError &&
+            !item.IsCancelled &&
+            !string.IsNullOrWhiteSpace(item.LocalFilePath) &&
+            File.Exists(item.LocalFilePath);
+        var dialog = new DeleteFileTransferWindow(item, canDeleteLocalFile) { Owner = this };
         if (dialog.ShowDialog() != true) return;
 
-        var deleteLocalFile = dialog.DeleteLocalFile && localFileExists;
+        var deleteLocalFile = dialog.DeleteLocalFile && canDeleteLocalFile;
 
         item.TerminalStateChanged -= OnFileTransferTerminalStateChanged;
         if (!_files.Remove(item)) return;

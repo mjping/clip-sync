@@ -76,7 +76,7 @@
                 </StackPanel>
             </Border>
 
-            <!-- Optional Delete Local File Checkbox -->
+            <!-- Optional Delete Local File Checkbox (only for received files) -->
             <Border x:Name="DeleteLocalFileCard"
                     Background="#F8FAFC"
                     BorderBrush="#E8EDF5"
@@ -102,6 +102,14 @@
                                TextTrimming="CharacterEllipsis"/>
                 </StackPanel>
             </Border>
+
+            <TextBlock x:Name="DeleteRecordOnlyHint"
+                       Text=""
+                       FontSize="11.5"
+                       Foreground="#8A94A6"
+                       Margin="2,10,2,0"
+                       TextWrapping="Wrap"
+                       Visibility="Collapsed"/>
 
             <DockPanel Margin="0,16,0,0" LastChildFill="False">
                 <Button x:Name="DeleteButton"

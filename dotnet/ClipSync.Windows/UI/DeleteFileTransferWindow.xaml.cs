@@ -15,7 +15,7 @@ public partial class DeleteFileTransferWindow : Window
         DeleteLocalFileCard.Visibility == Visibility.Visible &&
         DeleteLocalFileCheck.IsChecked == true;
 
-    public DeleteFileTransferWindow(FileTransferItem item, bool localFileExists)
+    public DeleteFileTransferWindow(FileTransferItem item, bool canDeleteLocalFile)
     {
         InitializeComponent();
 
@@ -29,15 +29,20 @@ public partial class DeleteFileTransferWindow : Window
         FileNameText.Text = item.FileName;
         FileMetaText.Text = $"{item.SizeLabel} · {item.SenderName} · {item.TimeLabel}";
 
-        if (localFileExists)
+        if (item.IsIncoming && canDeleteLocalFile)
         {
             DeleteLocalFileCard.Visibility = Visibility.Visible;
-            var prefix = item.IsIncoming ? "本地文件：" : "原文件：";
-            LocalFilePathHint.Text = $"{prefix}{item.LocalFilePath}";
+            DeleteRecordOnlyHint.Visibility = Visibility.Collapsed;
+            LocalFilePathHint.Text = $"本地文件：{item.LocalFilePath}";
         }
         else
         {
             DeleteLocalFileCard.Visibility = Visibility.Collapsed;
+            DeleteRecordOnlyHint.Visibility = Visibility.Visible;
+            DeleteRecordOnlyHint.Text =
+                !item.IsIncoming && !string.IsNullOrWhiteSpace(item.LocalFilePath) && !item.IsError && !item.IsCancelled
+                    ? "仅删除此条发送记录，不会影响电脑中的原文件"
+                    : "仅删除此条传输记录";
         }
     }
 

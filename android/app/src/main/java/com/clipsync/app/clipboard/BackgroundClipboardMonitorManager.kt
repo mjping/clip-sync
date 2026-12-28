@@ -9,8 +9,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -23,6 +26,17 @@ enum class MonitorBadgeLevel {
     WARNING,
     NEUTRAL
 }
+
+/**
+ * 后台无感同步接入方式切换成功事件。
+ *
+ * @property mode 切换后的生效接入方式
+ * @property active 切换后该方式是否已处于后台运行状态
+ */
+data class ModeSwitchEvent(
+    val mode: BackgroundSyncMode,
+    val active: Boolean
+)
 
 /**
  * 切换后台无感同步接入方式时的决策结果。
@@ -74,6 +88,10 @@ class BackgroundClipboardMonitorManager(
     private val activatingWireless = MutableStateFlow(false)
     private val previewMode = MutableStateFlow<BackgroundSyncMode?>(null)
     private val pendingShizukuSwitch = AtomicBoolean(false)
+    private val _modeSwitchedEvents = MutableSharedFlow<ModeSwitchEvent>(extraBufferCapacity = 4)
+
+    /** 后台无感同步接入方式实际切换成功事件（不含启动初始化与未就绪页签预览）。 */
+    val modeSwitchedEvents: SharedFlow<ModeSwitchEvent> = _modeSwitchedEvents.asSharedFlow()
 
     companion object {
         /**
@@ -166,11 +184,15 @@ class BackgroundClipboardMonitorManager(
                 if (pendingShizukuSwitch.get() && activeSh.monitorActive) {
                     pendingShizukuSwitch.set(false)
                     previewMode.value = null
-                    if (cfg.backgroundSyncMode != BackgroundSyncMode.SHIZUKU) {
+                    val changed = cfg.backgroundSyncMode != BackgroundSyncMode.SHIZUKU
+                    if (changed) {
                         configStore.saveBackgroundSyncMode(BackgroundSyncMode.SHIZUKU)
                     }
                     adbDaemonBridge.setMonitoringEnabled(false)
                     AppLogger.info(tag, "Shizuku activated; completed seamless switch from ADB daemon to SHIZUKU.")
+                    if (changed) {
+                        _modeSwitchedEvents.tryEmit(ModeSwitchEvent(BackgroundSyncMode.SHIZUKU, active = true))
+                    }
                 }
 
                 val useActiveSh = cfg.backgroundSyncMode == BackgroundSyncMode.SHIZUKU || pendingShizukuSwitch.get()
@@ -278,11 +300,15 @@ class BackgroundClipboardMonitorManager(
         if (targetMode != BackgroundSyncMode.WIRELESS_ADB) {
             AdbPairingService.stop(context)
         }
-        if (currentMode != targetMode) {
+        val modeChanged = currentMode != targetMode
+        if (modeChanged) {
             AppLogger.info(tag, "Switching background sync mode: $currentMode -> $targetMode")
         }
         applyActiveBackend(targetMode)
         emitSnapshotNow()
+        if (modeChanged) {
+            _modeSwitchedEvents.tryEmit(ModeSwitchEvent(targetMode, active = _status.value.selectedModeActive))
+        }
     }
 
     fun requestShizukuPermission() {
@@ -323,6 +349,7 @@ class BackgroundClipboardMonitorManager(
 
         // Sync active mode with the actual launch source whenever Shizuku is not actively monitoring,
         // or when the user explicitly activated Wireless/PC ADB while previewing it.
+        var switchedToMode: BackgroundSyncMode? = null
         val shouldMonitorNow = if (shizukuCurrentlyActive && !userIntendsSwitchToAdb) {
             false
         } else {
@@ -334,6 +361,7 @@ class BackgroundClipboardMonitorManager(
                     shizukuBridge.stop()
                 }
                 configStore.saveBackgroundSyncMode(inferred)
+                switchedToMode = inferred
             }
             true
         }
@@ -342,7 +370,7 @@ class BackgroundClipboardMonitorManager(
             adbDaemonBridge.setWirelessAdbPaired(true)
         }
 
-        return adbDaemonBridge.onDaemonAttached(
+        val token = adbDaemonBridge.onDaemonAttached(
             monitorBinder = monitorBinder,
             daemonUid = daemonUid,
             daemonPid = daemonPid,
@@ -351,6 +379,11 @@ class BackgroundClipboardMonitorManager(
             appVersionCode = appVersionCode,
             startMonitoringNow = shouldMonitorNow
         )
+        if (switchedToMode != null) {
+            emitSnapshotNow()
+            _modeSwitchedEvents.tryEmit(ModeSwitchEvent(switchedToMode, active = shouldMonitorNow))
+        }
+        return token
     }
 
     suspend fun activateWirelessAdb(

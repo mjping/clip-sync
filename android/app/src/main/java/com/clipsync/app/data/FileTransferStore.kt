@@ -272,9 +272,9 @@ class FileTransferStore internal constructor(
         }
     }
 
-    /** 判断该传输记录关联的本地文件是否仍存在且支持应用直接删除。 */
+    /** 判断该传输记录关联的本地文件是否仍存在且支持应用直接删除（仅允许删除收到的文件副本，保护发送的原文件）。 */
     fun canDeleteLocalFile(item: FileTransferItem): Boolean {
-        if (item.isInProgress || item.isError || item.isCancelled || item.localUri.isBlank()) {
+        if (!item.isIncoming || item.isInProgress || item.isError || item.isCancelled || item.localUri.isBlank()) {
             return false
         }
         val uriStr = item.localUri.trim()
@@ -285,15 +285,6 @@ class FileTransferStore internal constructor(
         val ctx = context ?: return false
         val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return false
         if (!"content".equals(uri.scheme, ignoreCase = true)) return false
-
-        val hasDeleteAccess = if (item.isIncoming) {
-            true
-        } else {
-            runCatching {
-                ctx.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
-            }.getOrDefault(false)
-        }
-        if (!hasDeleteAccess) return false
         return contentUriExists(ctx, uri)
     }
 
@@ -320,7 +311,7 @@ class FileTransferStore internal constructor(
             stillReferencedByOther = found.localUri.isNotBlank() && kept.any { it.localUri == found.localUri }
         }
 
-        if (!deleteLocalFile || target.localUri.isBlank() || stillReferencedByOther) {
+        if (!deleteLocalFile || !target.isIncoming || target.localUri.isBlank() || stillReferencedByOther) {
             return RemoveFileTransferResult(removedRecord = true)
         }
 

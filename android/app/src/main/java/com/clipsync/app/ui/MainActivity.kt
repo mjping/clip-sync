@@ -1373,6 +1373,18 @@ class MainActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch {
+            app.backgroundMonitor.modeSwitchedEvents.collect { event ->
+                if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return@collect
+                val msg = if (event.active) {
+                    "已切换为「${event.mode.shortLabel}」，后台自动同步运行中"
+                } else {
+                    "已切换为「${event.mode.shortLabel}」"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        lifecycleScope.launch {
             combine(
                 AdbPairingService.isRunning,
                 AdbPairingService.statusMessage,
