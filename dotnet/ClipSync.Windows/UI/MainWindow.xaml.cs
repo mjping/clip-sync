@@ -70,6 +70,9 @@ public partial class MainWindow : Window
     public event Action? TogglePauseClicked;
     public event Action<bool>? SyncEnabledChanged;
     public event Action<AppSettings>? SettingsSaved;
+    public event Action<int>? RetentionHoursChanged;
+    public event Action<string>? DownloadDirectorySelected;
+    public event Action<bool>? RelayEnabledChanged;
     public event Action<string, string, bool>? CreateRoomCompleted;
     public event Action<string, bool>? DirectJoinRoomRequested;
     public event Action<SavedRoom>? SwitchSavedRoomRequested;
@@ -124,6 +127,8 @@ public partial class MainWindow : Window
 
         AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
         LoadSettingsIntoForm(initialSettings);
+        foreach (var field in new[] { DeviceNameBox, RelayUrlBox, RelayTokenBox, LanWsPortBox, LanUdpPortBox, FileDownloadDirBox })
+            field.TextChanged += (_, _) => RefreshSettingsSaveButton();
         foreach (var persistedFile in FileTransferHistoryStore.Load(downloadDir: initialSettings.FileDownloadDir))
         {
             _files.Add(persistedFile);
@@ -788,6 +793,7 @@ public partial class MainWindow : Window
         ScanLanButton.IsEnabled = !busy && !_isLanScanning;
         SelectFilesButton.IsEnabled = !busy;
         SaveSettingsButton.IsEnabled = !busy;
+        RelayEnabledCheck.IsEnabled = !busy;
         PauseButton.IsEnabled = !busy;
         ReconnectButton.IsEnabled = !busy;
     }
@@ -885,7 +891,15 @@ public partial class MainWindow : Window
             {
                 _loadingSettingsForm = false;
             }
+            RefreshSettingsSaveButton();
         });
+    }
+
+    public void SetAutoStartChecked(bool enabled)
+    {
+        _loadingSettingsForm = true;
+        try { AutoStartCheck.IsChecked = enabled; }
+        finally { _loadingSettingsForm = false; }
     }
 
     public void UpdateAppUpdateUi(
@@ -972,7 +986,6 @@ public partial class MainWindow : Window
     {
         if (_loadingSettingsForm) return;
         var enabled = AutoCheckUpdatesCheck.IsChecked == true;
-        _settings.AutoCheckUpdatesOnStartup = enabled;
         AutoCheckUpdatesChanged?.Invoke(enabled);
     }
 
@@ -1018,6 +1031,16 @@ public partial class MainWindow : Window
         {
             Retention7dBtn.IsChecked = true;
         }
+    }
+
+    private void OnRetentionChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _loadingSettingsForm) return;
+        var hours = ReadSelectedRetentionHours();
+        if (hours == _settings.HistoryRetentionHours) return;
+        RetentionHoursChanged?.Invoke(hours);
+        UpdateHistoryEmptyState();
+        _ = PruneExpiredHistoryAsync();
     }
 
     private int ReadSelectedRetentionHours() =>
@@ -1123,6 +1146,7 @@ public partial class MainWindow : Window
         FilesView.Visibility = NavFiles.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         PairingView.Visibility = NavPairing.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         SettingsView.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        RefreshSettingsSaveButton();
 
         PageTitleText.Text = NavClipboard.IsChecked == true
             ? "剪贴板"
@@ -1521,7 +1545,10 @@ public partial class MainWindow : Window
         };
         if (dlg.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
         {
+            DownloadDirectorySelected?.Invoke(dlg.FolderName);
             FileDownloadDirBox.Text = dlg.FolderName;
+            FileDirHintText.Text = $"保存至 {dlg.FolderName}";
+            RefreshSettingsSaveButton();
         }
     }
 
@@ -2130,10 +2157,13 @@ public partial class MainWindow : Window
     private void OnRelayEnabledChanged(object sender, RoutedEventArgs e)
     {
         if (RelayConfigPanel is null) return;
-        RelayConfigPanel.Visibility = RelayEnabledCheck.IsChecked == true
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        var enabled = RelayEnabledCheck.IsChecked == true;
+        RelayConfigPanel.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
         UpdateRelayUrlPreview();
+        if (!IsInitialized || _loadingSettingsForm) return;
+        if (enabled != _settings.RelayEnabled)
+            RelayEnabledChanged?.Invoke(enabled);
+        RefreshSettingsSaveButton();
     }
 
     private void OnRelayUrlTextChanged(object sender, TextChangedEventArgs e)
@@ -2148,7 +2178,7 @@ public partial class MainWindow : Window
         var raw = RelayUrlBox.Text.Trim();
         if (string.IsNullOrEmpty(raw))
         {
-            RelayUrlPreviewText.Text = "填域名或 IP:端口即可";
+            RelayUrlPreviewText.Text = "填写域名或 IP:端口后，点右上角「保存」连接";
             RelayUrlPreviewText.Foreground = new SolidColorBrush(MediaColor.FromRgb(138, 148, 166));
             return;
         }
@@ -2172,13 +2202,28 @@ public partial class MainWindow : Window
         AdvancedChevronIcon.Text = show ? "\uE70E" : "\uE70D";
     }
 
+    private bool RelayInputsChanged => _settings.RelayEnabled &&
+        (RelayUrlBox.Text.Trim() != _settings.RelayUrl || RelayTokenBox.Text.Trim() != _settings.RelayToken);
+
+    private void RefreshSettingsSaveButton()
+    {
+        if (!IsInitialized || _loadingSettingsForm) return;
+        var changed = NavSettings.IsChecked == true &&
+            (DeviceNameBox.Text.Trim() != _settings.DeviceName ||
+             FileDownloadDirBox.Text.Trim() != _settings.FileDownloadDir ||
+             LanWsPortBox.Text.Trim() != _settings.LanWsPort.ToString() ||
+             LanUdpPortBox.Text.Trim() != _settings.LanUdpPort.ToString() ||
+             RelayInputsChanged);
+        SaveSettingsButton.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private void OnSaveSettingsClick(object sender, RoutedEventArgs e)
     {
         if (!GuardNotRoomBusy("正在切换房间，请稍后再保存设置")) return;
-        var relayEnabled = RelayEnabledCheck.IsChecked == true;
         var relayUrl = RelayUrlBox.Text.Trim();
-        if (relayEnabled && !RelayUrlNormalizer.TryNormalize(relayUrl, out _, out var relayErr))
+        if (RelayInputsChanged && !RelayUrlNormalizer.TryNormalize(relayUrl, out _, out var relayErr))
         {
+            RelayUrlBox.Focus();
             ShowNotice(relayErr ?? "已开启中转服务，请填写有效的域名或 IP:端口");
             return;
         }
@@ -2201,23 +2246,15 @@ public partial class MainWindow : Window
 
         var updated = _settings.Clone();
         updated.DeviceName = string.IsNullOrWhiteSpace(DeviceNameBox.Text) ? Environment.MachineName : DeviceNameBox.Text.Trim();
-        updated.RelayEnabled = relayEnabled;
-        updated.RelayUrl = relayUrl;
-        updated.RelayToken = RelayTokenBox.Text.Trim();
+        if (updated.RelayEnabled)
+        {
+            updated.RelayUrl = relayUrl;
+            updated.RelayToken = RelayTokenBox.Text.Trim();
+        }
         updated.LanWsPort = wsPort;
         updated.LanUdpPort = udpPort;
         updated.FileDownloadDir = downloadDir;
-        updated.AutoStart = AutoStartCheck.IsChecked == true;
-        updated.AutoCheckUpdatesOnStartup = AutoCheckUpdatesCheck.IsChecked == true;
-        updated.HistoryRetentionHours = ReadSelectedRetentionHours();
-        updated.TakeOverSystemWinV = TakeOverWinVCheck.IsChecked == true;
-        updated.AlternatePopupShortcut = ReadSelectedAlternateShortcut();
-        updated.LastFileTargetDeviceId = string.IsNullOrWhiteSpace(_selectedFileTargetId)
-            ? _settings.LastFileTargetDeviceId
-            : _selectedFileTargetId;
-
         SettingsSaved?.Invoke(updated);
-        ShowNotice("设置已保存并重新连接");
     }
 
     private void ApplyWindows11ChromePolish()

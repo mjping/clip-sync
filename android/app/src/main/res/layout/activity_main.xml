@@ -37,6 +37,23 @@
             android:textSize="19sp"
             android:textStyle="bold" />
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnSaveSettings"
+            style="@style/Widget.Material3.Button.UnelevatedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:layout_marginEnd="8dp"
+            android:insetTop="2dp"
+            android:insetBottom="2dp"
+            android:paddingHorizontal="18dp"
+            android:text="保存"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:visibility="gone"
+            app:backgroundTint="@color/rose_text"
+            app:cornerRadius="12dp" />
+
         <!-- Compact Status Pill -->
         <LinearLayout
             android:id="@+id/statusPill"
@@ -2040,7 +2057,7 @@
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:layout_marginBottom="8dp"
-                                android:text="首次配置或修改中转信息后，请点底部「保存并重连」。"
+                                android:text="填写或修改中转信息后，点右上角「保存」并重连。"
                                 android:textColor="@color/text_muted"
                                 android:textSize="11.5sp" />
 
@@ -2121,7 +2138,7 @@
                                 android:backgroundTint="@color/slate_soft"
                                 android:paddingHorizontal="9dp"
                                 android:paddingVertical="3dp"
-                                android:text="v2.2.1"
+                                android:text="v2.2.2"
                                 android:textColor="@color/slate_text"
                                 android:textSize="11sp"
                                 android:textStyle="bold" />
@@ -2371,19 +2388,6 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnSaveSettings"
-                    style="@style/Widget.Material3.Button.UnelevatedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="46dp"
-                    android:insetTop="0dp"
-                    android:insetBottom="0dp"
-                    android:text="保存并重连"
-                    android:textColor="#FFFFFF"
-                    android:textSize="14sp"
-                    android:textStyle="bold"
-                    app:backgroundTint="@color/accent_emerald"
-                    app:cornerRadius="12dp" />
             </LinearLayout>
         </ScrollView>
     </FrameLayout>

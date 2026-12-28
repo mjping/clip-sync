@@ -176,7 +176,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     private LanWsServer? _lanServer;
     private LanUdpDiscovery? _udpDiscovery;
-    private ManagedWsClient? _relayClient;
+    private volatile ManagedWsClient? _relayClient;
     private FileStreamTransferManager? _fileTransferManager;
     private EncryptedBlobEnvelope? _latestEnvelope;
     private SyncHistoryItem? _pendingBackfillItem;
@@ -282,11 +282,35 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         _udpDiscovery.OpenPeerDiscovered += OnOpenLanPeerDiscovered;
         _udpDiscovery.Start();
 
+        StartRelayIfEnabled();
+        NetworkChange.NetworkAddressChanged += OnOsNetworkChanged;
+        NetworkChange.NetworkAvailabilityChanged += OnOsNetworkAvailabilityChanged;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+        EmitStatus();
+    }
+
+    // 中转开关只调整中转连接，局域网会话和文件传输继续运行。
+    public async Task ApplyRelaySwitchAsync()
+    {
+        if (_relayClient is { } previous)
+        {
+            await previous.DisposeAsync().ConfigureAwait(false);
+            _relayClient = null;
+        }
+        if (_disposed) return;
+        StartRelayIfEnabled();
+        EmitStatus();
+        _ = RefreshLobbyRoomsAsync();
+    }
+
+    private void StartRelayIfEnabled()
+    {
         if (!string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl) &&
             Uri.TryCreate(_settings.EffectiveRelayUrl, UriKind.Absolute, out var relayUri) &&
             relayUri.Scheme is "ws" or "wss")
         {
-            _relayClient = new ManagedWsClient(
+            var client = new ManagedWsClient(
                 relayUri,
                 _keys,
                 _settings.DeviceId,
@@ -295,6 +319,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 _settings.EffectiveRelayToken,
                 GetLatestMetaTuple,
                 () => (_roomName, _roomVisibleInLobby));
+            _relayClient = client;
             _relayClient.StateChanged += (state, _) =>
             {
                 if (state is WsClientState.AuthFailed or WsClientState.Reconnecting)
@@ -330,7 +355,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                     EmitLobbyRooms();
                 }
                 _initialConnectSettledTcs.TrySetResult(true);
-                _ = HandleAuthenticatedAsync(_relayClient, authOk, isLanDirect: false, transportLabel: "中转");
+                _ = HandleAuthenticatedAsync(client, authOk, isLanDirect: false, transportLabel: "中转");
                 _ = RefreshLobbyRoomsAsync();
             };
             _relayClient.RoomMetaSynced += (syncedName, syncedVisible) =>
@@ -342,7 +367,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 _ = RefreshLobbyRoomsAsync();
             };
             _relayClient.EnvelopeReceived += env =>
-                _ = HandleIncomingEnvelopeAsync(env, "中转", (ack, ct) => _relayClient.SendControlAsync(ack, ct));
+                _ = HandleIncomingEnvelopeAsync(env, "中转", (ack, ct) => client.SendControlAsync(ack, ct));
             _relayClient.FileOfferReceived += offer =>
             {
                 var ch = GetRelayStreamChannel();
@@ -358,12 +383,6 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         {
             _initialConnectSettledTcs.TrySetResult(true);
         }
-
-        NetworkChange.NetworkAddressChanged += OnOsNetworkChanged;
-        NetworkChange.NetworkAvailabilityChanged += OnOsNetworkAvailabilityChanged;
-        SystemEvents.PowerModeChanged += OnPowerModeChanged;
-
-        EmitStatus();
     }
 
     /// <summary>
@@ -476,11 +495,11 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             catch { }
         }
 
-        if (includeRelay && _relayClient is { IsReady: true })
+        if (includeRelay && _relayClient is { IsReady: true } relay)
         {
             try
             {
-                await _relayClient.SendControlAsync(msg, ct).ConfigureAwait(false);
+                await relay.SendControlAsync(msg, ct).ConfigureAwait(false);
                 sentAny = true;
             }
             catch { }
@@ -526,9 +545,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         if (IsRoomNameTakenInKnownOtherRooms(normalized))
             return (false, $"房间名「{normalized}」已被其他房间占用，请换一个名称");
 
-        if (_relayClient is { IsReady: true })
+        if (_relayClient is { IsReady: true } relay)
         {
-            var res = await _relayClient.CheckRoomNameAvailableAsync(normalized, ct).ConfigureAwait(false);
+            var res = await relay.CheckRoomNameAvailableAsync(normalized, ct).ConfigureAwait(false);
             if (res is not null && !res.Available)
                 return (false, res.Message ?? $"房间名「{normalized}」已被其他房间占用，请换一个名称");
         }
@@ -675,9 +694,10 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             return;
         }
 
-        if (_relayClient is { IsReady: true })
+        if (_relayClient is { IsReady: true } relay)
         {
-            var viaConn = await _relayClient.RequestRoomsListAsync(ct).ConfigureAwait(false);
+            var viaConn = await relay.RequestRoomsListAsync(ct).ConfigureAwait(false);
+            if (_settings.EffectiveRelayUrl != effectiveUrl) return;
             if (viaConn is not null)
             {
                 lock (_lobbyGate)
@@ -690,6 +710,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
 
         var fetched = await RoomLobbyClient.FetchRelayRoomsAsync(relayUri, _settings.EffectiveRelayToken, ct).ConfigureAwait(false);
+        if (_settings.EffectiveRelayUrl != effectiveUrl) return;
         lock (_lobbyGate)
         {
             _relayLobbyRooms = fetched.Rooms;
@@ -880,8 +901,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var lanEndpoint = lanIp is not null ? $"{lanIp}:{_settings.LanWsPort}" : null;
 
         var lanPeers = GetConnectedLanPeerIds();
-        var relayState = _relayClient?.State;
-        var relayPeers = _relayClient?.Peers ?? [];
+        var relay = _relayClient;
+        var relayState = relay?.State;
+        var relayPeers = relay?.Peers ?? [];
         var onlineFileTargets = BuildOnlineFileTargets();
         var relayDisplayPeers = relayPeers
             .Select(p => new RelayPeerDisplayItem(
@@ -892,13 +914,13 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             .OrderByDescending(p => !p.AlsoOnLan)
             .ThenBy(p => p.DeviceName, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        var (relayLevel, relayBadge, relayDetail) = ComputeRelayStatus(relayState, relayPeers, _relayClient?.LastError);
+        var (relayLevel, relayBadge, relayDetail) = ComputeRelayStatus(relayState, relayPeers, relay?.LastError);
 
         if (!_syncEnabled)
             return new SyncStatusSnapshot(TrayStatusLevel.Paused, "剪贴板已暂停", "仅传文件，点击恢复开启剪贴板", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
 
         if (relayState == WsClientState.AuthFailed)
-            return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", _relayClient?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
+            return new SyncStatusSnapshot(TrayStatusLevel.Error, "中转认证失败", relay?.LastError ?? "请检查中转访问令牌或允许组配置", _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
 
         if (lanPeers.Count > 0)
         {
@@ -914,7 +936,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             return new SyncStatusSnapshot(TrayStatusLevel.LanDirect, $"局域网直连 ({lanPeers.Count}台)", detail, _keys.GroupId, lanEndpoint, relayLevel, relayBadge, relayDetail, relayDisplayPeers, onlineFileTargets);
         }
 
-        if (_relayClient is not null)
+        if (relay is not null)
         {
             if (relayState == WsClientState.Ready)
             {
@@ -935,7 +957,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             return new SyncStatusSnapshot(
                 relayLevel == RelayStatusLevel.Error ? TrayStatusLevel.Error : TrayStatusLevel.Connecting,
                 relayLevel == RelayStatusLevel.Error ? "中转连接失败" : "中转连接中...",
-                string.IsNullOrWhiteSpace(_relayClient.LastError) ? "正在连接中转服务" : _relayClient.LastError,
+                string.IsNullOrWhiteSpace(relay.LastError) ? "正在连接中转服务" : relay.LastError,
                 _keys.GroupId,
                 lanEndpoint,
                 relayLevel,
@@ -970,7 +992,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         IReadOnlyList<PeerInfo> relayPeers,
         string? lastError)
     {
-        if (_relayClient is null)
+        if (relayState is null && _settings.RelayEnabled && string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl))
+            return (RelayStatusLevel.Disabled, "待配置", "填写中转地址并保存后连接");
+        if (relayState is null)
             return (RelayStatusLevel.Disabled, "未开启", "未开启跨网中转（仅局域网直连）");
 
         var err = lastError?.Trim() ?? string.Empty;
@@ -1137,9 +1161,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             merged[peerId] = new FileTargetDevice(peerId, name, platform, HasLan: true, HasRelay: false);
         }
 
-        if (_relayClient is { IsReady: true })
+        if (_relayClient is { IsReady: true } relay)
         {
-            foreach (var peer in _relayClient.Peers)
+            foreach (var peer in relay.Peers)
             {
                 if (string.Equals(peer.DeviceId, _settings.DeviceId, StringComparison.Ordinal)) continue;
                 var name = string.IsNullOrWhiteSpace(peer.DeviceName) ? peer.DeviceId : peer.DeviceName;
@@ -1194,8 +1218,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             });
         }
 
-        var relayReady = _relayClient is { IsReady: true };
-        var relayPeerIds = (_relayClient?.Peers ?? []).Select(p => p.DeviceId).ToHashSet(StringComparer.Ordinal);
+        var relay = _relayClient;
+        var relayReady = relay is { IsReady: true };
+        var relayPeerIds = (relay?.Peers ?? []).Select(p => p.DeviceId).ToHashSet(StringComparer.Ordinal);
         var hasNonLanPeers = relayPeerIds.Any(id => !lanPeerIds.Contains(id));
         var sentToRelay = false;
 
@@ -1205,7 +1230,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
         if (shouldSendRelayNow)
         {
-            sentToRelay = await _relayClient!.SendEnvelopeAsync(
+            sentToRelay = await relay!.SendEnvelopeAsync(
                 envelope,
                 excludeDeviceIds: lanPeerIds.Count > 0 ? lanPeerIds.ToList() : null,
                 isBackfill: false,
@@ -1243,9 +1268,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             var failedLanPeers = lanPeerIds.Where(id => !ackedLanPeers.Contains(id)).ToList();
             foreach (var failedId in failedLanPeers)
                 _lanServer?.ProbePeerLiveness(failedId);
-            if (failedLanPeers.Count > 0 && _relayClient is { IsReady: true })
+            if (failedLanPeers.Count > 0 && _relayClient is { IsReady: true } fallbackRelay)
             {
-                var fallbackOk = await _relayClient.SendEnvelopeAsync(
+                var fallbackOk = await fallbackRelay.SendEnvelopeAsync(
                     envelope,
                     excludeDeviceIds: ackedLanPeers.Count > 0 ? ackedLanPeers.ToList() : null,
                     isBackfill: false,
@@ -1740,15 +1765,15 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     private StreamTransportChannel? GetRelayStreamChannel()
     {
-        if (_relayClient is not { IsReady: true }) return null;
-        var peerIds = _relayClient.Peers.Select(p => p.DeviceId).ToList();
+        if (_relayClient is not { IsReady: true } relay) return null;
+        var peerIds = relay.Peers.Select(p => p.DeviceId).ToList();
         return new StreamTransportChannel(
             "relay",
             "中转",
             IsLan: false,
             peerIds,
-            _relayClient.SendTextRawAsync,
-            _relayClient.SendBinaryFrameAsync);
+            relay.SendTextRawAsync,
+            relay.SendBinaryFrameAsync);
     }
 
     private EncryptedBlobEnvelope? GetLatestEnvelope()

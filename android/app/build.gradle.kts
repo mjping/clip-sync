@@ -14,8 +14,8 @@ android {
         targetSdk = 35
         val envVerCode = System.getenv("CLIPSYNC_VERSION_CODE")?.trim()?.toIntOrNull()
         val envVerName = System.getenv("CLIPSYNC_VERSION_NAME")?.trim()?.trimStart('v', 'V')
-        versionCode = envVerCode ?: 20201
-        versionName = if (!envVerName.isNullOrBlank()) envVerName else "2.2.1"
+        versionCode = envVerCode ?: 20202
+        versionName = if (!envVerName.isNullOrBlank()) envVerName else "2.2.2"
     }
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")

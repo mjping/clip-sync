@@ -90,6 +90,17 @@ public partial class App : System.Windows.Application
         _mainWindow.TogglePauseClicked += TogglePause;
         _mainWindow.SyncEnabledChanged += SetSyncEnabled;
         _mainWindow.SettingsSaved += OnSettingsSaved;
+        _mainWindow.RetentionHoursChanged += hours =>
+        {
+            _settings.HistoryRetentionHours = hours;
+            AppSettingsStore.Save(_settings);
+        };
+        _mainWindow.DownloadDirectorySelected += directory =>
+        {
+            _settings.FileDownloadDir = directory;
+            AppSettingsStore.Save(_settings);
+        };
+        _mainWindow.RelayEnabledChanged += OnRelayEnabledChanged;
         _mainWindow.CreateRoomCompleted += OnCreateRoomCompleted;
         _mainWindow.DirectJoinRoomRequested += OnDirectJoinRoomRequested;
         _mainWindow.SwitchSavedRoomRequested += OnSwitchSavedRoomRequested;
@@ -412,7 +423,7 @@ public partial class App : System.Windows.Application
         AppSettingsStore.Save(_settings);
         _trayIcon?.SetAutoStart(enabled);
         if (reloadForm)
-            _mainWindow?.LoadSettingsIntoForm(_settings);
+            _mainWindow?.SetAutoStartChecked(enabled);
 
         _mainWindow?.ShowNotice(ok
             ? (enabled ? "已开启随 Windows 开机自启" : "已关闭随 Windows 开机自启")
@@ -491,36 +502,29 @@ public partial class App : System.Windows.Application
         await GlobalShortcutHost.PasteIntoWindowAsync(targetHwnd).ConfigureAwait(false);
     }
 
+    private async void OnRelayEnabledChanged(bool enabled)
+    {
+        await RunExclusiveRoomSwitchAsync("正在切换中转连接...", async () =>
+        {
+            _settings.RelayEnabled = enabled;
+            AppSettingsStore.Save(_settings);
+            if (_syncEngine is not null)
+                await _syncEngine.ApplyRelaySwitchAsync();
+        }, waitForInitialConnect: false);
+    }
+
     private async void OnSettingsSaved(AppSettings updated)
     {
         if (!GuardNotSwitchingRoom("正在切换房间，请稍后再保存设置")) return;
 
-        var shortcutChanged =
-            updated.TakeOverSystemWinV != _settings.TakeOverSystemWinV ||
-            !string.Equals(updated.AlternatePopupShortcut, _settings.AlternatePopupShortcut, StringComparison.OrdinalIgnoreCase);
-
-        await RunExclusiveRoomSwitchAsync("正在应用设置并重新连接...", async () =>
+        var saved = await RunExclusiveRoomSwitchAsync("正在应用设置并重新连接...", async () =>
         {
-            AppLogger.Info("App", $"Settings saved: device={updated.DeviceId}, lanWsPort={updated.LanWsPort}, lanUdpPort={updated.LanUdpPort}, relayEnabled={updated.RelayEnabled}, relayConfigured={!string.IsNullOrWhiteSpace(updated.EffectiveRelayUrl)}, takeOverWinV={updated.TakeOverSystemWinV}, altShortcut={updated.AlternatePopupShortcut}");
+            AppSettingsStore.Save(updated);
             _settings = updated;
-            AutoStartHelper.SetEnabled(_settings.AutoStart);
-            AppSettingsStore.Save(_settings);
-            _trayIcon?.SetAutoStart(_settings.AutoStart);
             _mainWindow?.LoadSettingsIntoForm(_settings);
-
-            if (shortcutChanged && _shortcutHost is not null)
-            {
-                var res = await _shortcutHost.ApplyConfigurationAsync(
-                    _settings.TakeOverSystemWinV,
-                    _settings.AlternatePopupShortcut,
-                    allowExplorerRestart: true,
-                    onExplorerRestarted: () => Dispatcher.Invoke(() => _trayIcon?.RefreshAfterExplorerRestart())).ConfigureAwait(true);
-                if (res.ErrorMessage is not null)
-                    _mainWindow?.ShowNotice(res.ErrorMessage);
-            }
-
             await RestartSyncEngineAsync().ConfigureAwait(true);
         }).ConfigureAwait(true);
+        if (saved) _mainWindow?.ShowNotice("设置已保存并重新连接");
     }
 
     private async void OnCreateRoomCompleted(string roomName, string password, bool visibleInLobby)

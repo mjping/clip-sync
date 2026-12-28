@@ -253,6 +253,36 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                    <Button x:Name="SaveSettingsButton"
+                            Visibility="Collapsed"
+                            Content="保存"
+                            ToolTip="保存输入框中的更改并重新连接"
+                            Style="{StaticResource PrimaryButton}"
+                            Background="#DC2626"
+                            Margin="0,0,14,0"
+                            Height="34"
+                            Padding="22,0"
+                            Click="OnSaveSettingsClick">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Bg" CornerRadius="10" Background="{TemplateBinding Background}"
+                                        Padding="{TemplateBinding Padding}">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Bg" Property="Background" Value="#B91C1C"/>
+                                    </Trigger>
+                                    <Trigger Property="IsPressed" Value="True">
+                                        <Setter TargetName="Bg" Property="Background" Value="#991B1B"/>
+                                    </Trigger>
+                                    <Trigger Property="IsEnabled" Value="False">
+                                        <Setter TargetName="Bg" Property="Opacity" Value="0.45"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
                     <Button Content="&#xE921;"
                             Style="{StaticResource TitleBarIconButton}"
                             ToolTip="最小化"
@@ -1707,13 +1737,7 @@
 
                 <!-- ==================== View 4: Categorized Scalable Settings ==================== -->
                 <Grid x:Name="SettingsView" Visibility="Collapsed" Margin="22,2,14,12">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
-
-                    <ScrollViewer Grid.Row="0"
-                                  VerticalScrollBarVisibility="Auto"
+                    <ScrollViewer VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled">
                         <StackPanel Margin="0,0,8,10">
 
@@ -1745,7 +1769,7 @@
                                             Height="36"
                                             HorizontalAlignment="Left"
                                             Margin="0,0,0,12">
-                                        <StackPanel Orientation="Horizontal">
+                                        <StackPanel Orientation="Horizontal" RadioButton.Checked="OnRetentionChanged">
                                             <RadioButton x:Name="Retention24hBtn"
                                                          GroupName="HistoryRetention"
                                                          Style="{StaticResource SegmentedTabButton}"
@@ -2098,7 +2122,7 @@
                                                         Margin="8,0,0,0"
                                                         VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionText"
-                                                               Text="v2.2.1"
+                                                               Text="v2.2.2"
                                                                FontSize="11"
                                                                FontWeight="SemiBold"
                                                                Foreground="#475569"/>
@@ -2330,23 +2354,6 @@
                         </StackPanel>
                     </ScrollViewer>
 
-                    <!-- Sticky Save Action Bar -->
-                    <Border Grid.Row="1"
-                            Margin="0,10,8,0"
-                            Background="#FFFFFF"
-                            BorderBrush="{StaticResource BorderSubtleBrush}"
-                            BorderThickness="1"
-                            CornerRadius="12"
-                            Padding="14,10">
-                        <Button x:Name="SaveSettingsButton"
-                                Content="保存并重连"
-                                Style="{StaticResource PrimaryButton}"
-                                Height="36"
-                                FontSize="13"
-                                Padding="20,0"
-                                HorizontalAlignment="Right"
-                                Click="OnSaveSettingsClick"/>
-                    </Border>
                 </Grid>
             </Grid>
 

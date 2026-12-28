@@ -104,7 +104,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lobbyRoomAdapter: LobbyRoomAdapter
     private var currentTab: MainTab = MainTab.CLIPBOARD
     private var activePairJob: Job? = null
-    private var selectedRetentionHours: Int = AppConfig.DEFAULT_HISTORY_RETENTION_HOURS
     private var advancedSettingsExpanded: Boolean = false
     private var loadingSettingsUi: Boolean = false
     private var autoJoiningLobbyRoom: Boolean = false
@@ -311,6 +310,7 @@ class MainActivity : AppCompatActivity() {
         binding.panelFiles.visibility = if (tab == MainTab.FILES) View.VISIBLE else View.GONE
         binding.panelPairing.visibility = if (tab == MainTab.PAIRING) View.VISIBLE else View.GONE
         binding.panelSettings.visibility = if (tab == MainTab.SETTINGS) View.VISIBLE else View.GONE
+        refreshSettingsSaveButton()
 
         binding.tvTopPageTitle.text = when (tab) {
             MainTab.CLIPBOARD -> "剪贴板"
@@ -667,11 +667,11 @@ class MainActivity : AppCompatActivity() {
         binding.chipFilterImage.setOnClickListener { selectHistoryFilter(HistoryFilter.IMAGE) }
         selectHistoryFilter(HistoryFilter.ALL)
 
-        binding.chipRetention24h.setOnClickListener { selectRetentionHours(24) }
-        binding.chipRetention3d.setOnClickListener { selectRetentionHours(72) }
-        binding.chipRetention7d.setOnClickListener { selectRetentionHours(168) }
-        binding.chipRetention30d.setOnClickListener { selectRetentionHours(720) }
-        binding.chipRetentionForever.setOnClickListener { selectRetentionHours(0) }
+        binding.chipRetention24h.setOnClickListener { saveRetentionHours(24) }
+        binding.chipRetention3d.setOnClickListener { saveRetentionHours(72) }
+        binding.chipRetention7d.setOnClickListener { saveRetentionHours(168) }
+        binding.chipRetention30d.setOnClickListener { saveRetentionHours(720) }
+        binding.chipRetentionForever.setOnClickListener { saveRetentionHours(0) }
 
         binding.btnScanLanDevices.setOnClickListener {
             if (!guardNotSwitchingRoom()) return@setOnClickListener
@@ -693,16 +693,18 @@ class MainActivity : AppCompatActivity() {
             showDirectJoinRoomDialog()
         }
 
-        binding.switchRoomClipboardSync.setOnCheckedChangeListener { _, isChecked ->
-            if (loadingSettingsUi) return@setOnCheckedChangeListener
+        val syncListener = android.widget.CompoundButton.OnCheckedChangeListener { button, isChecked ->
+            if (loadingSettingsUi) return@OnCheckedChangeListener
             if (!guardNotSwitchingRoom()) {
                 loadingSettingsUi = true
-                binding.switchRoomClipboardSync.isChecked = app.configStore.current.syncEnabled
+                button.isChecked = app.configStore.current.syncEnabled
                 loadingSettingsUi = false
-                return@setOnCheckedChangeListener
+                return@OnCheckedChangeListener
             }
             setClipboardSyncEnabled(isChecked)
         }
+        binding.switchRoomClipboardSync.setOnCheckedChangeListener(syncListener)
+        binding.switchSyncEnabled.setOnCheckedChangeListener(syncListener)
 
         binding.btnCopyGroupId.setOnClickListener {
             val gid = app.syncEngine.status.value.groupId
@@ -742,8 +744,11 @@ class MainActivity : AppCompatActivity() {
             applyRelaySwitch(isChecked)
         }
 
-        binding.etRelayUrl.doAfterTextChanged { editable ->
-            updateRelayUrlPreview(editable?.toString().orEmpty())
+        listOf(binding.etDeviceName, binding.etRelayUrl, binding.etRelayToken, binding.etLanHint).forEach { field ->
+            field.doAfterTextChanged {
+                if (field === binding.etRelayUrl) updateRelayUrlPreview(it?.toString().orEmpty())
+                refreshSettingsSaveButton()
+            }
         }
 
         binding.headerAdvancedSettings.setOnClickListener {
@@ -1089,7 +1094,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val relayBg = ContextCompat.getColor(this@MainActivity, relayBgRes)
                 val relayFg = ContextCompat.getColor(this@MainActivity, relayFgRes)
-                binding.tvRelayStatusBadge.text = snap.relayBadgeText
+                updateRelayBadge()
                 binding.tvRelayStatusBadge.backgroundTintList = ColorStateList.valueOf(relayBg)
                 binding.tvRelayStatusBadge.setTextColor(relayFg)
 
@@ -1428,8 +1433,18 @@ class MainActivity : AppCompatActivity() {
         view.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
     }
 
+    private fun saveRetentionHours(hours: Int) {
+        val current = app.configStore.current
+        if (hours == current.historyRetentionHours) return
+        app.configStore.save(current.copy(historyRetentionHours = hours))
+        selectRetentionHours(hours)
+        lifecycleScope.launch(Dispatchers.IO) {
+            app.historyStore.setRetentionHours(app.configStore.current.historyRetentionHours)
+        }
+    }
+
     private fun selectRetentionHours(hours: Int) {
-        selectedRetentionHours = AppConfig.normalizeRetentionHours(hours)
+        val selectedRetentionHours = AppConfig.normalizeRetentionHours(hours)
         applyFilterChipStyle(binding.chipRetention24h, selectedRetentionHours == 24)
         applyFilterChipStyle(binding.chipRetention3d, selectedRetentionHours == 72)
         applyFilterChipStyle(binding.chipRetention7d, selectedRetentionHours == 168)
@@ -2137,6 +2152,7 @@ class MainActivity : AppCompatActivity() {
         updateRelayUrlPreview(config.relayUrl)
         binding.etRelayToken.setText(config.relayToken)
         binding.etLanHint.setText(config.lanHint)
+        refreshSettingsSaveButton()
     }
 
     private fun loadConfigIntoUi(config: AppConfig) {
@@ -2151,63 +2167,72 @@ class MainActivity : AppCompatActivity() {
             loadingSettingsUi = false
         }
         loadRoomUi(config)
+        refreshSettingsSaveButton()
     }
 
     private fun applyRelaySwitch(enabled: Boolean) {
-        val url = binding.etRelayUrl.text.toString()
-        val token = binding.etRelayToken.text.toString()
         lifecycleScope.launch {
             val ran = app.syncEngine.runRoomSwitchExclusive("正在切换中转连接...", waitForConnect = false) {
-                val updated = app.configStore.current.withRelaySwitch(enabled, url, token)
-                if (updated == null) {
-                    Toast.makeText(this@MainActivity, "请确认中转地址和口令，点「保存并重连」启用", Toast.LENGTH_LONG).show()
-                    return@runRoomSwitchExclusive
-                }
+                // 开关立即生效，连接只使用上次保存过的地址和口令。
+                val updated = app.configStore.current.copy(relayEnabled = enabled)
                 app.configStore.save(updated)
                 app.syncEngine.applyRelaySwitch(updated)
+                updateRelayBadge()
+                if (enabled && updated.effectiveRelayUrl.isBlank()) {
+                    binding.etRelayUrl.requestFocus()
+                    binding.tilRelayUrl.helperText = "填写中转地址后，点右上角「保存」连接"
+                }
             }
             if (!ran) {
                 binding.switchRelayEnabled.isChecked = app.configStore.current.relayEnabled
                 binding.layoutRelayFields.visibility = if (binding.switchRelayEnabled.isChecked) View.VISIBLE else View.GONE
             }
+            refreshSettingsSaveButton()
+        }
+    }
+
+    private fun readSettingsInputs(current: AppConfig) = current.withSettingsInputs(
+        binding.etDeviceName.text.toString(), binding.etRelayUrl.text.toString(),
+        binding.etRelayToken.text.toString(), binding.etLanHint.text.toString()
+    )
+
+    private fun refreshSettingsSaveButton() {
+        if (loadingSettingsUi) return
+        val current = app.configStore.current
+        val show = currentTab == MainTab.SETTINGS && readSettingsInputs(current) != current
+        binding.btnSaveSettings.visibility = if (show) View.VISIBLE else View.GONE
+        binding.statusPill.visibility = if (show) View.GONE else View.VISIBLE
+    }
+
+    private fun updateRelayBadge() {
+        val saved = app.configStore.current
+        binding.tvRelayStatusBadge.text = if (saved.relayEnabled && saved.effectiveRelayUrl.isBlank()) {
+            "待配置"
+        } else {
+            app.syncEngine.status.value.relayBadgeText
         }
     }
 
     private fun saveSettingsFromUi() {
-        val relayEnabled = binding.switchRelayEnabled.isChecked
-        val relayUrl = binding.etRelayUrl.text.toString().trim()
-        if (relayEnabled) {
-            val normalized = RelayUrlNormalizer.normalize(relayUrl)
+        val current = app.configStore.current
+        val updated = readSettingsInputs(current)
+        if (updated.relayEnabled && (updated.relayUrl != current.relayUrl || updated.relayToken != current.relayToken)) {
+            val normalized = RelayUrlNormalizer.normalize(updated.relayUrl)
             if (normalized.isFailure) {
                 val msg = normalized.exceptionOrNull()?.message ?: "已开启中转服务，请填写有效的域名或 IP:端口"
+                binding.etRelayUrl.requestFocus()
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 return
             }
         }
 
-        val cur = app.configStore.current
-        val updated = cur.copy(
-            deviceName = binding.etDeviceName.text.toString().trim().ifBlank { cur.deviceName },
-            relayEnabled = relayEnabled,
-            relayUrl = relayUrl,
-            relayToken = binding.etRelayToken.text.toString().trim(),
-            lanHint = binding.etLanHint.text.toString().trim(),
-            lanUdpPort = ProtocolConstants.DEFAULT_LAN_UDP_PORT,
-            autoStartOnBoot = true,
-            syncEnabled = binding.switchSyncEnabled.isChecked,
-            historyRetentionHours = selectedRetentionHours,
-            excludeFromRecents = binding.switchExcludeFromRecents.isChecked,
-            autoCheckUpdatesOnStartup = binding.switchAutoCheckUpdates.isChecked
-        )
         lifecycleScope.launch {
             val ran = app.syncEngine.runRoomSwitchExclusive("正在保存设置并重新连接...") {
                 app.configStore.save(updated)
-                loadRoomUi(updated)
-                applyExcludeFromRecents(updated.excludeFromRecents)
-                withContext(Dispatchers.IO) {
-                    app.historyStore.setRetentionHours(updated.historyRetentionHours)
-                }
+                finishEditingKey()
+                refreshSettingsSaveButton()
                 app.syncEngine.applyConfigAndRestart(updated)
+                updateRelayBadge()
             }
             if (!ran) {
                 Toast.makeText(this@MainActivity, "正在切换房间，请稍候...", Toast.LENGTH_SHORT).show()
