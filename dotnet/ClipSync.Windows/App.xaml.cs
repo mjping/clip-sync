@@ -1092,6 +1092,7 @@ public partial class App : System.Windows.Application
             _quickPopup?.ForceCloseForShutdown();
             _updateDialog?.Close();
             _clipboardMonitor?.Dispose();
+            _androidAdbActivator.StopOwnedAdbServerIfRunning();
             if (_syncEngine is not null)
                 await _syncEngine.DisposeAsync().ConfigureAwait(true);
             _trayIcon?.Dispose();
@@ -1159,6 +1160,7 @@ public partial class App : System.Windows.Application
         _quickPopup?.ForceCloseForShutdown();
         _updateDialog?.Close();
         _clipboardMonitor?.Dispose();
+        _androidAdbActivator.StopOwnedAdbServerIfRunning();
         if (_syncEngine is not null)
             await _syncEngine.DisposeAsync().ConfigureAwait(true);
         _trayIcon?.Dispose();
@@ -1168,5 +1170,11 @@ public partial class App : System.Windows.Application
         _singleInstanceMutex?.Dispose();
         AppLogger.Shutdown();
         Shutdown();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        _androidAdbActivator.StopOwnedAdbServerIfRunning();
+        base.OnExit(e);
     }
 }

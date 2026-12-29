@@ -48,6 +48,12 @@ public sealed class AndroidAdbActivator
 
     private static readonly HttpClient DownloadHttp = CreateDownloadClient();
 
+    /// <summary>
+    /// 记录由本实例首次拉起（激活前本机无外部 adb.exe 运行）的 adb 路径，
+    /// 以便激活结束或应用退出/更新时安全回收后台 adb server，避免遗留常驻进程与句柄占用。
+    /// </summary>
+    private string? _ownedAdbPath;
+
     private static HttpClient CreateDownloadClient()
     {
         var handler = new HttpClientHandler
@@ -126,22 +132,138 @@ public sealed class AndroidAdbActivator
         RequiredPlatformToolFiles.All(f => File.Exists(Path.Combine(dir, f)));
 
     /// <summary>
+    /// 返回与 ClipSync 安装目录及用户数据目录完全无关的稳定工作目录，
+    /// 防止 adb fork-server 继承安装目录（如 %LOCALAPPDATA%\ClipSyncApp\current）的工作目录句柄，
+    /// 导致软件卸载残留、无法重新安装或 Velopack 自动更新替换目录失败。
+    /// </summary>
+    internal static string ResolveSafeWorkingDirectory()
+    {
+        var baseDir = AppContext.BaseDirectory;
+        var appDataDir = AppSettingsStore.AppDataDir;
+
+        try
+        {
+            var tempDir = Path.GetTempPath();
+            if (!string.IsNullOrWhiteSpace(tempDir) &&
+                Directory.Exists(tempDir) &&
+                !IsPathInsideOrEqual(tempDir, baseDir) &&
+                !IsPathInsideOrEqual(tempDir, appDataDir))
+            {
+                return tempDir;
+            }
+        }
+        catch
+        {
+            // Fall through to system directory.
+        }
+
+        if (!string.IsNullOrWhiteSpace(Environment.SystemDirectory) &&
+            Directory.Exists(Environment.SystemDirectory))
+        {
+            return Environment.SystemDirectory;
+        }
+
+        return Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+    }
+
+    internal static bool IsPathInsideOrEqual(string? candidatePath, string? directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(directoryPath))
+            return false;
+
+        try
+        {
+            var normalizedCandidate = Path.GetFullPath(candidatePath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var normalizedDir = Path.GetFullPath(directoryPath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return string.Equals(normalizedCandidate, normalizedDir, StringComparison.OrdinalIgnoreCase) ||
+                   normalizedCandidate.StartsWith(normalizedDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsManagedAdbExePath(string? exePath) =>
+        IsPathInsideOrEqual(exePath, CachedPlatformToolsDir) ||
+        IsPathInsideOrEqual(exePath, AppContext.BaseDirectory);
+
+    /// <summary>
+    /// 检测当前是否存在非 ClipSync 缓存/安装目录下的外部 adb 进程（例如开发者正在运行的 Android Studio ADB）。
+    /// </summary>
+    private static bool HasExternalAdbProcessRunning()
+    {
+        Process[] procs;
+        try
+        {
+            procs = Process.GetProcessesByName("adb");
+        }
+        catch
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (var proc in procs)
+            {
+                try
+                {
+                    if (proc.HasExited) continue;
+                    var path = proc.MainModule?.FileName;
+                    if (!IsManagedAdbExePath(path))
+                        return true;
+                }
+                catch (InvalidOperationException)
+                {
+                    // Process already exited.
+                }
+                catch
+                {
+                    // Cannot inspect module path (e.g. elevated process); treat conservatively as external.
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            foreach (var proc in procs)
+            {
+                try { proc.Dispose(); } catch { /* ignore */ }
+            }
+        }
+    }
+
+    /// <summary>
     /// 一键执行：确保 adb 可用 → 检测已连接手机 → 查询 APK 路径 → 启动并校验守护进程。
     /// </summary>
     public async Task<AdbActivationResult> ActivateConnectedDevicesAsync(
         IProgress<AdbActivationProgress>? progress = null,
         CancellationToken ct = default)
     {
+        var keepServerAliveForAuthorization = false;
+        string? adbPath = null;
+
         try
         {
             progress?.Report(new AdbActivationProgress("正在检测本机 ADB 工具..."));
-            var adbPath = TryLocateExistingAdb();
+            adbPath = TryLocateExistingAdb();
             if (string.IsNullOrWhiteSpace(adbPath))
             {
                 adbPath = await DownloadOfficialPlatformToolsAsync(progress, ct);
             }
 
-            AppLogger.Info("AndroidAdb", $"Using adb executable: {adbPath}");
+            var hasExternalAdb = HasExternalAdbProcessRunning();
+            if (!hasExternalAdb && (Volatile.Read(ref _ownedAdbPath) is null || IsManagedAdbExePath(adbPath)))
+            {
+                Volatile.Write(ref _ownedAdbPath, adbPath);
+            }
+
+            AppLogger.Info("AndroidAdb", $"Using adb executable: {adbPath} (externalAdbRunning={hasExternalAdb})");
             progress?.Report(new AdbActivationProgress("正在检测通过 USB 连接的手机..."));
 
             var devOut = await RunProcessAsync(adbPath, "devices -l", timeoutMs: 15_000, ct);
@@ -160,6 +282,8 @@ public sealed class AndroidAdbActivator
             {
                 if (devices.Any(d => d.State == "unauthorized"))
                 {
+                    // 保留 adb 连接，避免立刻 kill-server 导致手机端「允许 USB 调试」授权弹窗消失。
+                    keepServerAliveForAuthorization = true;
                     return new AdbActivationResult(
                         false,
                         "等待手机端授权 USB 调试",
@@ -261,6 +385,182 @@ public sealed class AndroidAdbActivator
             AppLogger.Error("AndroidAdb", "USB one-click activation failed", ex);
             return new AdbActivationResult(false, $"激活失败：{ex.Message}");
         }
+        finally
+        {
+            if (!keepServerAliveForAuthorization)
+            {
+                var ownedAdb = Interlocked.Exchange(ref _ownedAdbPath, null);
+                if (!string.IsNullOrWhiteSpace(ownedAdb))
+                {
+                    await StopAdbServerGracefullyAsync(ownedAdb).ConfigureAwait(false);
+                    if (IsManagedAdbExePath(ownedAdb))
+                        TerminateManagedAdbProcesses();
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 在应用正常退出或重启应用更新前，回收由本实例拉起且尚未关闭的 adb server（例如上次停在未授权提示）。
+    /// 绝不误杀外部开发工具（如 Android Studio）启动的 adb 进程。
+    /// </summary>
+    public void StopOwnedAdbServerIfRunning()
+    {
+        var ownedAdb = Interlocked.Exchange(ref _ownedAdbPath, null);
+        if (!string.IsNullOrWhiteSpace(ownedAdb) && File.Exists(ownedAdb))
+        {
+            TryRunKillServerSync(ownedAdb, timeoutMs: 2_000);
+        }
+
+        StopManagedAdbProcessesForMaintenance();
+    }
+
+    /// <summary>
+    /// 供 Velopack 更新前/卸载前回调及缓存解压前调用：
+    /// 仅停止可执行文件位于 ClipSync 缓存或安装目录内的 adb.exe，释放目录与文件句柄，
+    /// 不干扰开发者本机 Android SDK / PATH 中的外部 adb 进程。
+    /// </summary>
+    public static void StopManagedAdbProcessesForMaintenance()
+    {
+        var managedExePaths = FindRunningManagedAdbExePaths();
+        if (managedExePaths.Count == 0)
+            return;
+
+        foreach (var exePath in managedExePaths)
+        {
+            if (File.Exists(exePath))
+                TryRunKillServerSync(exePath, timeoutMs: 2_000);
+        }
+
+        TerminateManagedAdbProcesses();
+    }
+
+    private static async Task StopAdbServerGracefullyAsync(string adbPath)
+    {
+        if (string.IsNullOrWhiteSpace(adbPath) || !File.Exists(adbPath))
+            return;
+
+        try
+        {
+            await RunProcessAsync(adbPath, "kill-server", timeoutMs: 3_000, CancellationToken.None).ConfigureAwait(false);
+            AppLogger.Info("AndroidAdb", $"Stopped owned adb server via {adbPath}");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("AndroidAdb", $"Failed stopping owned adb server via {adbPath}: {ex.Message}");
+        }
+    }
+
+    private static void TryRunKillServerSync(string adbPath, int timeoutMs)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = adbPath,
+                Arguments = "kill-server",
+                WorkingDirectory = ResolveSafeWorkingDirectory(),
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            using var proc = Process.Start(psi);
+            if (proc is null) return;
+            if (!proc.WaitForExit(timeoutMs))
+            {
+                try { proc.Kill(entireProcessTree: false); } catch { /* ignore */ }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("AndroidAdb", $"Sync adb kill-server failed ({adbPath}): {ex.Message}");
+        }
+    }
+
+    private static List<string> FindRunningManagedAdbExePaths()
+    {
+        var result = new List<string>();
+        Process[] procs;
+        try
+        {
+            procs = Process.GetProcessesByName("adb");
+        }
+        catch
+        {
+            return result;
+        }
+
+        try
+        {
+            foreach (var proc in procs)
+            {
+                try
+                {
+                    if (proc.HasExited) continue;
+                    var path = proc.MainModule?.FileName;
+                    if (!string.IsNullOrWhiteSpace(path) &&
+                        IsManagedAdbExePath(path) &&
+                        !result.Contains(path, StringComparer.OrdinalIgnoreCase))
+                    {
+                        result.Add(path);
+                    }
+                }
+                catch
+                {
+                    // Ignore exited or inaccessible processes.
+                }
+            }
+
+            return result;
+        }
+        finally
+        {
+            foreach (var proc in procs)
+            {
+                try { proc.Dispose(); } catch { /* ignore */ }
+            }
+        }
+    }
+
+    private static void TerminateManagedAdbProcesses()
+    {
+        Process[] procs;
+        try
+        {
+            procs = Process.GetProcessesByName("adb");
+        }
+        catch
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var proc in procs)
+            {
+                try
+                {
+                    if (proc.HasExited) continue;
+                    var path = proc.MainModule?.FileName;
+                    if (!IsManagedAdbExePath(path)) continue;
+
+                    proc.Kill(entireProcessTree: false);
+                    proc.WaitForExit(1_500);
+                    AppLogger.Info("AndroidAdb", $"Terminated lingering managed adb process (pid={proc.Id}, path={path})");
+                }
+                catch
+                {
+                    // Ignore already-exited or inaccessible processes.
+                }
+            }
+        }
+        finally
+        {
+            foreach (var proc in procs)
+            {
+                try { proc.Dispose(); } catch { /* ignore */ }
+            }
+        }
     }
 
     private static async Task<string> DownloadOfficialPlatformToolsAsync(
@@ -304,6 +604,7 @@ public sealed class AndroidAdbActivator
             }
 
             progress?.Report(new AdbActivationProgress("正在解压 ADB 组件...", 100));
+            StopManagedAdbProcessesForMaintenance();
             using (var archive = ZipFile.OpenRead(tempZip))
             {
                 foreach (var required in RequiredPlatformToolFiles)
@@ -408,6 +709,7 @@ public sealed class AndroidAdbActivator
         {
             FileName = exePath,
             Arguments = arguments,
+            WorkingDirectory = ResolveSafeWorkingDirectory(),
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,

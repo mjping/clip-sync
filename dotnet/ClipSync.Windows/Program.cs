@@ -1,3 +1,4 @@
+using ClipSync.Windows.SystemIntegration;
 using Velopack;
 
 namespace ClipSync.Windows;
@@ -10,7 +11,10 @@ public static class Program
     [STAThread]
     public static void Main(string[] args)
     {
-        VelopackApp.Build().Run();
+        VelopackApp.Build()
+            .OnBeforeUpdateFastCallback(_ => AndroidAdbActivator.StopManagedAdbProcessesForMaintenance())
+            .OnBeforeUninstallFastCallback(_ => AndroidAdbActivator.StopManagedAdbProcessesForMaintenance())
+            .Run();
 
         var app = new App();
         app.InitializeComponent();
