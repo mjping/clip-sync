@@ -10,7 +10,7 @@
 请帮我部署并配置 ClipSync（https://github.com/mjping/clip-sync）：
 
 1. 先向我确认使用方式：
-   - 仅同局域网使用：无需服务器，帮我从 GitHub Releases 最新版下载并安装 Windows（ClipSync-Windows-win-x64.zip）和 Android（ClipSync-Android.apk）客户端。
+   - 仅同局域网使用：无需服务器，帮我从 GitHub Releases 最新版下载并安装 Windows（便携版 ClipSyncApp-win-Portable.zip 或安装版 ClipSyncApp-win-Setup.exe）和 Android（ClipSync-Android.apk）客户端。
    - 需要跨网 / 5G 同步（自建中转站）：询问我 Linux VPS 的 SSH 信息、域名（如 clip.example.com），以及部署方式（推荐从 Releases 下载 ClipSync-Relay-linux-x64.tar.gz 配合 deploy/clipsync-relay.service，或使用 deploy/docker-compose.yml）。
 2. 部署中转站时自动完成：
    - 监听 127.0.0.1:8787，自动生成高强度随机 CLIPSYNC_ACCESS_TOKEN（若仅私用且无需公开大厅，同时设 CLIPSYNC_ENABLE_ROOM_LOBBY=false）。
@@ -29,7 +29,7 @@
 
 ## 快速开始
 
-1. 前往 [GitHub Releases](https://github.com/mjping/clip-sync/releases/latest) 下载 `ClipSync-Windows-win-x64.zip`（绿色免安装）与 `ClipSync-Android.apk`。
+1. 前往 [GitHub Releases](https://github.com/mjping/clip-sync/releases/latest) 下载 `ClipSyncApp-win-Portable.zip`（便携版）或 `ClipSyncApp-win-Setup.exe`（安装版），以及 `ClipSync-Android.apk`（Android 客户端）。
 2. （可选，跨网同步）部署自建中转站后，在客户端「系统设置」填入 `wss://你的域名/ws` 与访问令牌。
 3. 在 Windows「房间」页打开二维码，用手机扫码进房；手机端在「系统设置 → 后台无感同步」直接选择 **无线调试**（免电脑/免装 Shizuku）、**电脑 USB**（插线在 Windows 端点「USB 一键激活」）或 **Shizuku**，并忽略电池优化即可后台无感同步。
 
