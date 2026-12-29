@@ -15,6 +15,8 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -55,7 +57,9 @@ import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.SavedRoom
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
+import com.clipsync.app.databinding.BottomSheetCreateRoomBinding
 import com.clipsync.app.databinding.BottomSheetDeleteFileTransferBinding
+import com.clipsync.app.databinding.BottomSheetDirectJoinRoomBinding
 import com.clipsync.app.databinding.BottomSheetHistoryActionsBinding
 import com.clipsync.app.databinding.BottomSheetPcUsbGuideBinding
 import com.clipsync.app.databinding.BottomSheetShizukuGuideBinding
@@ -575,9 +579,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun createCeramicBottomSheet(contentView: View): BottomSheetDialog {
         val dialog = BottomSheetDialog(this)
         dialog.setContentView(contentView)
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         dialog.setOnShowListener {
             val sheet = dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
             sheet?.setBackgroundColor(Color.TRANSPARENT)
@@ -1587,175 +1593,86 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showCreateRoomDialog() {
-        val dp = resources.displayMetrics.density
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
+        val sheetBinding = BottomSheetCreateRoomBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+        sheetBinding.etCreateRoomName.filters = arrayOf(
+            android.text.InputFilter.LengthFilter(RoomNameGenerator.MAX_LENGTH)
+        )
+        sheetBinding.etCreateRoomName.setText(app.syncEngine.pickUniqueRandomRoomName())
+        sheetBinding.etCreateRoomPassword.setText(SyncCrypto.generateSyncKey())
+        sheetBinding.cbCreateRoomVisible.isChecked = true
+
+        sheetBinding.btnCreateRoomRandomName.setOnClickListener {
+            sheetBinding.etCreateRoomName.setText(app.syncEngine.pickUniqueRandomRoomName())
+            sheetBinding.tvCreateRoomError.visibility = View.GONE
+        }
+        sheetBinding.btnCreateRoomRandomPassword.setOnClickListener {
+            sheetBinding.etCreateRoomPassword.setText(SyncCrypto.generateSyncKey())
+            sheetBinding.tvCreateRoomError.visibility = View.GONE
+        }
+        sheetBinding.layoutCreateRoomVisibleOption.setOnClickListener {
+            sheetBinding.cbCreateRoomVisible.isChecked = !sheetBinding.cbCreateRoomVisible.isChecked
         }
 
-        val immutableHint = TextView(this).apply {
-            text = "房间名、密码及大厅可见性创建后不可修改"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
-            textSize = 11.5f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = (8 * dp).toInt() }
+        sheetBinding.etCreateRoomName.doAfterTextChanged {
+            sheetBinding.tvCreateRoomError.visibility = View.GONE
         }
-        val nameLabel = TextView(this).apply {
-            text = "房间名（同一中转内不可重复）"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-            textSize = 12f
+        sheetBinding.etCreateRoomPassword.doAfterTextChanged {
+            sheetBinding.tvCreateRoomError.visibility = View.GONE
         }
-        val nameRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = android.view.Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (4 * dp).toInt() }
-        }
-        val etName = EditText(this).apply {
-            setText(app.syncEngine.pickUniqueRandomRoomName())
-            hint = "最多 24 字"
-            isSingleLine = true
-            textSize = 14f
-            filters = arrayOf(android.text.InputFilter.LengthFilter(RoomNameGenerator.MAX_LENGTH))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val btnRandName = TextView(this).apply {
-            text = "随机"
-            setBackgroundResource(R.drawable.bg_pill_badge)
-            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.canvas_bg))
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
-            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = (8 * dp).toInt() }
-            setOnClickListener { etName.setText(app.syncEngine.pickUniqueRandomRoomName()) }
-        }
-        nameRow.addView(etName)
-        nameRow.addView(btnRandName)
-
-        val pwdLabel = TextView(this).apply {
-            text = "房间密码（至少 8 位）"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-            textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (10 * dp).toInt() }
-        }
-        val pwdRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = android.view.Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (4 * dp).toInt() }
-        }
-        val etPwd = EditText(this).apply {
-            setText(SyncCrypto.generateSyncKey())
-            hint = "至少 8 位"
-            isSingleLine = true
-            typeface = Typeface.MONOSPACE
-            textSize = 13.5f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val btnRandPwd = TextView(this).apply {
-            text = "随机"
-            setBackgroundResource(R.drawable.bg_pill_badge)
-            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.canvas_bg))
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
-            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = (8 * dp).toInt() }
-            setOnClickListener { etPwd.setText(SyncCrypto.generateSyncKey()) }
-        }
-        pwdRow.addView(etPwd)
-        pwdRow.addView(btnRandPwd)
-
-        val cbVisible = CheckBox(this).apply {
-            text = "在大厅公开显示"
-            isChecked = true
-            textSize = 13f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (8 * dp).toInt() }
-        }
-        val tvErr = TextView(this).apply {
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.rose_text))
-            textSize = 12f
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (4 * dp).toInt() }
+        sheetBinding.etCreateRoomPassword.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                sheetBinding.btnCreateRoomConfirm.performClick()
+                true
+            } else {
+                false
+            }
         }
 
-        etName.doAfterTextChanged { tvErr.visibility = View.GONE }
-        etPwd.doAfterTextChanged { tvErr.visibility = View.GONE }
+        fun setCheckingState(checking: Boolean) {
+            sheetBinding.btnCreateRoomConfirm.isEnabled = !checking
+            sheetBinding.btnCreateRoomConfirm.text = if (checking) "检查名称中..." else "创建并进入"
+            sheetBinding.tilCreateRoomName.isEnabled = !checking
+            sheetBinding.tilCreateRoomPassword.isEnabled = !checking
+            sheetBinding.etCreateRoomName.isEnabled = !checking
+            sheetBinding.etCreateRoomPassword.isEnabled = !checking
+            sheetBinding.btnCreateRoomRandomName.isEnabled = !checking
+            sheetBinding.btnCreateRoomRandomName.alpha = if (checking) 0.5f else 1f
+            sheetBinding.btnCreateRoomRandomPassword.isEnabled = !checking
+            sheetBinding.btnCreateRoomRandomPassword.alpha = if (checking) 0.5f else 1f
+            sheetBinding.cbCreateRoomVisible.isEnabled = !checking
+            sheetBinding.layoutCreateRoomVisibleOption.isEnabled = !checking
+        }
 
-        container.addView(immutableHint)
-        container.addView(nameLabel)
-        container.addView(nameRow)
-        container.addView(pwdLabel)
-        container.addView(pwdRow)
-        container.addView(cbVisible)
-        container.addView(tvErr)
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("新建房间")
-            .setView(container)
-            .setPositiveButton("创建并进入", null)
-            .setNegativeButton("取消", null)
-            .create()
-        dialog.show()
-
-        val posBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        posBtn.setOnClickListener {
-            val name = RoomNameGenerator.normalize(etName.text?.toString(), "")
-            val pwd = etPwd.text?.toString()?.trim().orEmpty()
+        sheetBinding.btnCreateRoomCancel.setOnClickListener { dialog.dismiss() }
+        sheetBinding.btnCreateRoomConfirm.setOnClickListener {
+            val name = RoomNameGenerator.normalize(sheetBinding.etCreateRoomName.text?.toString(), "")
+            val pwd = sheetBinding.etCreateRoomPassword.text?.toString()?.trim().orEmpty()
             if (name.isBlank()) {
-                tvErr.text = "请输入房间名"
-                tvErr.visibility = View.VISIBLE
+                sheetBinding.tvCreateRoomError.text = "请输入房间名"
+                sheetBinding.tvCreateRoomError.visibility = View.VISIBLE
                 return@setOnClickListener
             }
             if (pwd.length < 8) {
-                tvErr.text = "房间密码至少需要 8 位"
-                tvErr.visibility = View.VISIBLE
+                sheetBinding.tvCreateRoomError.text = "房间密码至少需要 8 位"
+                sheetBinding.tvCreateRoomError.visibility = View.VISIBLE
                 return@setOnClickListener
             }
 
-            posBtn.isEnabled = false
-            posBtn.text = "检查名称中..."
-            etName.isEnabled = false
-            etPwd.isEnabled = false
-            cbVisible.isEnabled = false
-            tvErr.visibility = View.GONE
+            setCheckingState(true)
+            sheetBinding.tvCreateRoomError.visibility = View.GONE
 
             lifecycleScope.launch {
                 val (available, errMsg) = app.syncEngine.checkNewRoomNameAvailable(name)
                 if (!dialog.isShowing) return@launch
                 if (!available) {
-                    posBtn.isEnabled = true
-                    posBtn.text = "创建并进入"
-                    etName.isEnabled = true
-                    etPwd.isEnabled = true
-                    cbVisible.isEnabled = true
-                    tvErr.text = errMsg ?: "房间名「$name」已被占用"
-                    tvErr.visibility = View.VISIBLE
+                    setCheckingState(false)
+                    sheetBinding.tvCreateRoomError.text = errMsg ?: "房间名「$name」已被占用"
+                    sheetBinding.tvCreateRoomError.visibility = View.VISIBLE
                     return@launch
                 }
-                val visible = cbVisible.isChecked
+                val visible = sheetBinding.cbCreateRoomVisible.isChecked
                 dialog.dismiss()
                 val updated = app.configStore.current
                     .withUpsertedCurrentRoom()
@@ -1767,72 +1684,40 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+
+        dialog.show()
     }
 
     private fun showDirectJoinRoomDialog() {
-        val dp = resources.displayMetrics.density
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
+        val sheetBinding = BottomSheetDirectJoinRoomBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+        sheetBinding.cbDirectJoinFilesOnly.isChecked = false
+        sheetBinding.layoutDirectJoinFilesOnlyOption.setOnClickListener {
+            sheetBinding.cbDirectJoinFilesOnly.isChecked = !sheetBinding.cbDirectJoinFilesOnly.isChecked
+        }
+        sheetBinding.etDirectJoinPassword.doAfterTextChanged {
+            sheetBinding.tvDirectJoinError.visibility = View.GONE
+        }
+        sheetBinding.etDirectJoinPassword.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                sheetBinding.btnDirectJoinConfirm.performClick()
+                true
+            } else {
+                false
+            }
         }
 
-        val tvHint = TextView(this).apply {
-            text = "用于加入未在大厅公开的隐藏房间，连上后自动同步房间名与可见性"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
-            textSize = 12f
-        }
-        val etPassword = EditText(this).apply {
-            hint = "输入对方分享的房间密码（至少 8 位）"
-            isSingleLine = true
-            typeface = Typeface.MONOSPACE
-            textSize = 14f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (10 * dp).toInt() }
-        }
-        val tvError = TextView(this).apply {
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.rose_text))
-            textSize = 12f
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (4 * dp).toInt() }
-        }
-        val cbFilesOnly = CheckBox(this).apply {
-            text = "暂不同步剪贴板（仅传文件）"
-            isChecked = false
-            textSize = 13f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (8 * dp).toInt() }
-        }
-
-        etPassword.doAfterTextChanged { tvError.visibility = View.GONE }
-        container.addView(tvHint)
-        container.addView(etPassword)
-        container.addView(tvError)
-        container.addView(cbFilesOnly)
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("密码进房")
-            .setView(container)
-            .setPositiveButton("进入房间", null)
-            .setNegativeButton("取消", null)
-            .create()
-        dialog.show()
-
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val pwd = etPassword.text?.toString()?.trim().orEmpty()
+        sheetBinding.btnDirectJoinCancel.setOnClickListener { dialog.dismiss() }
+        sheetBinding.btnDirectJoinConfirm.setOnClickListener {
+            val pwd = sheetBinding.etDirectJoinPassword.text?.toString()?.trim().orEmpty()
             if (pwd.length < 8) {
-                tvError.text = "房间密码至少需要 8 位"
-                tvError.visibility = View.VISIBLE
+                sheetBinding.tvDirectJoinError.text = "房间密码至少需要 8 位"
+                sheetBinding.tvDirectJoinError.visibility = View.VISIBLE
                 return@setOnClickListener
             }
 
-            val filesOnly = cbFilesOnly.isChecked
+            val filesOnly = sheetBinding.cbDirectJoinFilesOnly.isChecked
             dialog.dismiss()
             val cur = app.configStore.current
             val targetGid = runCatching { SyncCrypto.deriveKeys(pwd).groupId }.getOrDefault("")
@@ -1852,6 +1737,8 @@ class MainActivity : AppCompatActivity() {
                 }
             )
         }
+
+        dialog.show()
     }
 
     private fun setClipboardSyncEnabled(enabled: Boolean) {
