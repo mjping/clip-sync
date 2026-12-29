@@ -261,8 +261,8 @@ public sealed partial class UpdateProxyService : IDisposable
             if (!download.TryAttachReader())
             {
                 // In-flight download is draining/committing temp file into final cache path; await commit then serve from disk
-                await download.Finalized.Task.WaitAsync(ct).ConfigureAwait(false);
-                if (File.Exists(targetPath))
+                var committed = await download.Finalized.Task.WaitAsync(ct).ConfigureAwait(false);
+                if (committed && File.Exists(targetPath))
                     return Results.File(targetPath, GetContentType(fileName), enableRangeProcessing: true);
                 return Results.StatusCode(StatusCodes.Status502BadGateway);
             }
@@ -426,7 +426,7 @@ public sealed partial class UpdateProxyService : IDisposable
             // Wait briefly for concurrent streaming readers to close handles on TempPath (important on Windows)
             await dl.WaitForReadersToDrainAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
 
-            CommitTempToCache(dl, etag, etagPath, computedSha, shaPath, isImmutable);
+            await CommitTempToCacheAsync(dl, etag, etagPath, computedSha, shaPath, isImmutable, ct).ConfigureAwait(false);
             downloadSucceeded = true;
             _logger.LogInformation("Streamed and cached update artifact {File} ({Bytes} bytes)", dl.FileName, dl.WrittenBytes);
         }
@@ -457,35 +457,55 @@ public sealed partial class UpdateProxyService : IDisposable
         }
     }
 
-    private void CommitTempToCache(
+    private async Task CommitTempToCacheAsync(
         InFlightDownload dl,
         string? etag,
         string etagPath,
         string computedSha,
         string shaPath,
-        bool isImmutable)
+        bool isImmutable,
+        CancellationToken ct)
     {
         var moved = false;
-        try
+        Exception? lastMoveError = null;
+        for (var attempt = 0; attempt < 8; attempt++)
         {
-            File.Move(dl.TempPath, dl.TargetPath, overwrite: true);
-            moved = true;
+            try
+            {
+                File.Move(dl.TempPath, dl.TargetPath, overwrite: true);
+                moved = true;
+                break;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                lastMoveError = ex;
+                if (attempt < 7)
+                    await Task.Delay(25, ct).ConfigureAwait(false);
+            }
         }
-        catch (IOException)
+
+        if (!moved)
         {
-            // Fallback when a slow streaming reader still holds an open handle on Windows
-            File.Copy(dl.TempPath, dl.TargetPath, overwrite: true);
-            dl.ScheduleTempCleanup();
+            // Fallback when a slow reader still holds an open handle on Windows
+            try
+            {
+                File.Copy(dl.TempPath, dl.TargetPath, overwrite: true);
+                dl.ScheduleTempCleanup();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw lastMoveError ?? ex;
+            }
         }
 
         File.SetLastWriteTimeUtc(dl.TargetPath, DateTime.UtcNow);
         if (!string.IsNullOrWhiteSpace(etag))
-            File.WriteAllText(etagPath, etag);
+            await File.WriteAllTextAsync(etagPath, etag, ct).ConfigureAwait(false);
         else
             TryDeleteFile(etagPath);
 
         if (!string.IsNullOrWhiteSpace(computedSha))
-            File.WriteAllText(shaPath, computedSha);
+            await File.WriteAllTextAsync(shaPath, computedSha, ct).ConfigureAwait(false);
 
         if (isImmutable)
             PruneOldNupkgCaches();
