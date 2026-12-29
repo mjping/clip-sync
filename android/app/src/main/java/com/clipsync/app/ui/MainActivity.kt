@@ -17,8 +17,6 @@ import android.provider.Settings
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
-import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -27,7 +25,6 @@ import android.widget.Toast
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -57,14 +54,18 @@ import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.SavedRoom
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
+import com.clipsync.app.databinding.BottomSheetConfirmBinding
 import com.clipsync.app.databinding.BottomSheetCreateRoomBinding
 import com.clipsync.app.databinding.BottomSheetDeleteFileTransferBinding
 import com.clipsync.app.databinding.BottomSheetDirectJoinRoomBinding
 import com.clipsync.app.databinding.BottomSheetHistoryActionsBinding
+import com.clipsync.app.databinding.BottomSheetJoinLobbyRoomBinding
+import com.clipsync.app.databinding.BottomSheetLanPairingBinding
 import com.clipsync.app.databinding.BottomSheetPcUsbGuideBinding
 import com.clipsync.app.databinding.BottomSheetShizukuGuideBinding
 import com.clipsync.app.databinding.BottomSheetUpdateAvailableBinding
 import com.clipsync.app.databinding.BottomSheetWirelessAdbBinding
+import com.clipsync.app.databinding.BottomSheetWirelessManualPortBinding
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.clipsync.app.protocol.PairingUri
@@ -487,12 +488,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmAndDeleteHistoryItem(item: SyncHistoryItem) {
-        AlertDialog.Builder(this)
-            .setTitle("确认删除置顶记录")
-            .setMessage("该记录已置顶，确定删除吗？\n删除后将同时从当前房间内其他在线设备移除。")
-            .setPositiveButton("删除") { _, _ -> performDeleteHistoryItem(item) }
-            .setNegativeButton("取消", null)
-            .show()
+        showCeramicConfirmSheet(
+            tone = ConfirmSheetTone.DANGER,
+            iconRes = R.drawable.ic_delete,
+            title = "确认删除置顶记录",
+            subtitle = "该记录已置顶，请确认是否删除",
+            message = "删除后将同时从当前房间内其他在线设备移除，无法撤销。",
+            positiveText = "删除",
+            negativeText = "取消",
+            onPositive = { performDeleteHistoryItem(item) }
+        )
     }
 
     private fun performDeleteHistoryItem(item: SyncHistoryItem) {
@@ -578,6 +583,75 @@ class MainActivity : AppCompatActivity() {
             }
             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private enum class ConfirmSheetTone {
+        DANGER,
+        INFO,
+        WARNING
+    }
+
+    private fun showCeramicConfirmSheet(
+        tone: ConfirmSheetTone,
+        iconRes: Int,
+        title: String,
+        subtitle: String? = null,
+        message: String,
+        positiveText: String,
+        negativeText: String = "取消",
+        neutralText: String? = null,
+        onPositive: () -> Unit,
+        onNegative: (() -> Unit)? = null,
+        onNeutral: (() -> Unit)? = null
+    ) {
+        if (isFinishing || isDestroyed) return
+        val sheetBinding = BottomSheetConfirmBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+        val (iconBgRes, iconFgRes, positiveBgRes) = when (tone) {
+            ConfirmSheetTone.DANGER -> Triple(R.color.rose_soft, R.color.rose_text, R.color.rose_text)
+            ConfirmSheetTone.WARNING -> Triple(R.color.amber_soft, R.color.amber_text, R.color.accent_emerald)
+            ConfirmSheetTone.INFO -> Triple(R.color.accent_emerald_soft, R.color.accent_emerald, R.color.accent_emerald)
+        }
+        sheetBinding.iconConfirmBg.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, iconBgRes))
+        sheetBinding.ivConfirmIcon.setImageResource(iconRes)
+        sheetBinding.ivConfirmIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, iconFgRes))
+
+        sheetBinding.tvConfirmTitle.text = title
+        if (!subtitle.isNullOrBlank()) {
+            sheetBinding.tvConfirmSubtitle.text = subtitle
+            sheetBinding.tvConfirmSubtitle.visibility = View.VISIBLE
+        } else {
+            sheetBinding.tvConfirmSubtitle.visibility = View.GONE
+        }
+        sheetBinding.tvConfirmMessage.text = message
+
+        if (!neutralText.isNullOrBlank() && onNeutral != null) {
+            sheetBinding.btnConfirmNeutral.text = neutralText
+            sheetBinding.btnConfirmNeutral.visibility = View.VISIBLE
+            sheetBinding.btnConfirmNeutral.setOnClickListener {
+                dialog.dismiss()
+                onNeutral()
+            }
+        } else {
+            sheetBinding.btnConfirmNeutral.visibility = View.GONE
+        }
+
+        sheetBinding.btnConfirmCancel.text = negativeText
+        sheetBinding.btnConfirmCancel.setOnClickListener {
+            dialog.dismiss()
+            onNegative?.invoke()
+        }
+
+        sheetBinding.btnConfirmPositive.text = positiveText
+        sheetBinding.btnConfirmPositive.backgroundTintList =
+            ColorStateList.valueOf(ContextCompat.getColor(this, positiveBgRes))
+        sheetBinding.btnConfirmPositive.setOnClickListener {
+            dialog.dismiss()
+            onPositive()
+        }
+
+        dialog.show()
     }
 
     @Suppress("DEPRECATION")
@@ -1109,15 +1183,21 @@ class MainActivity : AppCompatActivity() {
     private fun startInteractiveLanPairing(device: ScannedLanDevice) {
         if (!guardNotSwitchingRoom()) return
         activePairJob?.cancel()
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("正在请求配对 ${device.deviceName}")
-            .setMessage("正在与 ${device.endpoint} 建立安全密钥交换通道...")
-            .setCancelable(false)
-            .setNegativeButton("取消") { d, _ ->
-                activePairJob?.cancel()
-                d.dismiss()
-            }
-            .create()
+
+        val sheetBinding = BottomSheetLanPairingBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+        dialog.setCancelable(false)
+        dialog.setCanceledOnTouchOutside(false)
+
+        sheetBinding.tvLanPairTitle.text = "正在请求配对 ${device.deviceName}"
+        sheetBinding.tvLanPairSubtitle.text = device.endpoint
+        sheetBinding.tvLanPairWaitingMsg.text = "正在与 ${device.endpoint} 建立安全密钥交换通道..."
+        sheetBinding.layoutLanPairWaiting.visibility = View.VISIBLE
+        sheetBinding.layoutLanPairSas.visibility = View.GONE
+        sheetBinding.btnLanPairCancel.setOnClickListener {
+            activePairJob?.cancel()
+            dialog.dismiss()
+        }
         dialog.show()
 
         activePairJob = lifecycleScope.launch {
@@ -1125,8 +1205,11 @@ class MainActivity : AppCompatActivity() {
                 val formatted = if (sasCode.length == 6) "${sasCode.substring(0, 3)} ${sasCode.substring(3)}" else sasCode
                 runOnUiThread {
                     if (dialog.isShowing) {
-                        dialog.setTitle("请在电脑端确认配对")
-                        dialog.setMessage("目标设备：$serverName (${device.endpoint})\n\n安全核对码：$formatted\n\n请在电脑弹窗核对数字无误后点击「允许配对」。")
+                        sheetBinding.tvLanPairTitle.text = "请在电脑端确认配对"
+                        sheetBinding.tvLanPairSubtitle.text = "$serverName · ${device.endpoint}"
+                        sheetBinding.tvLanPairSasCode.text = formatted
+                        sheetBinding.layoutLanPairWaiting.visibility = View.GONE
+                        sheetBinding.layoutLanPairSas.visibility = View.VISIBLE
                     }
                 }
             }
@@ -1847,61 +1930,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showJoinLobbyRoomDialog(room: LobbyRoomItem, initialError: String? = null) {
-        val dp = resources.displayMetrics.density
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
+        val sheetBinding = BottomSheetJoinLobbyRoomBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+        sheetBinding.tvJoinLobbyTitle.text = "进入房间「${room.roomName}」"
+        sheetBinding.tvJoinLobbySourceBadge.text = room.sourceBadgeText
+        val (badgeBgRes, badgeFgRes) = if (room.hasLan) {
+            R.color.accent_emerald_soft to R.color.accent_emerald_text
+        } else {
+            R.color.blue_soft to R.color.blue_text
+        }
+        sheetBinding.tvJoinLobbySourceBadge.backgroundTintList =
+            ColorStateList.valueOf(ContextCompat.getColor(this, badgeBgRes))
+        sheetBinding.tvJoinLobbySourceBadge.setTextColor(ContextCompat.getColor(this, badgeFgRes))
+        sheetBinding.tvJoinLobbyMeta.text = "${room.peerCount.coerceAtLeast(1)} 台在线 · 输入该房间密码即可加入"
+
+        if (!initialError.isNullOrBlank()) {
+            sheetBinding.tvJoinLobbyError.text = initialError
+            sheetBinding.tvJoinLobbyError.visibility = View.VISIBLE
+        } else {
+            sheetBinding.tvJoinLobbyError.visibility = View.GONE
         }
 
-        val tvMeta = TextView(this).apply {
-            text = "${room.sourceBadgeText} · ${room.peerCount.coerceAtLeast(1)} 台在线"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
-            textSize = 12f
+        sheetBinding.cbJoinLobbyFilesOnly.isChecked = false
+        sheetBinding.layoutJoinLobbyFilesOnlyOption.setOnClickListener {
+            sheetBinding.cbJoinLobbyFilesOnly.isChecked = !sheetBinding.cbJoinLobbyFilesOnly.isChecked
         }
-        val etPassword = EditText(this).apply {
-            hint = "输入房间密码（至少 8 位）"
-            isSingleLine = true
-            typeface = Typeface.MONOSPACE
-            textSize = 14f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (10 * dp).toInt() }
+        sheetBinding.etJoinLobbyPassword.doAfterTextChanged {
+            sheetBinding.tvJoinLobbyError.visibility = View.GONE
         }
-        val tvError = TextView(this).apply {
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.rose_text))
-            textSize = 12f
-            text = initialError.orEmpty()
-            visibility = if (initialError.isNullOrBlank()) View.GONE else View.VISIBLE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (4 * dp).toInt() }
+        sheetBinding.etJoinLobbyPassword.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                sheetBinding.btnJoinLobbyConfirm.performClick()
+                true
+            } else {
+                false
+            }
         }
-        val cbFilesOnly = CheckBox(this).apply {
-            text = "暂不同步剪贴板（仅传文件）"
-            isChecked = false
-            textSize = 13f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (8 * dp).toInt() }
-        }
-
-        container.addView(tvMeta)
-        container.addView(etPassword)
-        container.addView(tvError)
-        container.addView(cbFilesOnly)
-
-        val builder = AlertDialog.Builder(this)
-            .setTitle("进入房间「${room.roomName}」")
-            .setView(container)
-            .setPositiveButton("进入房间", null)
-            .setNegativeButton("取消", null)
 
         if (room.canRequestLanPair && !room.lanHost.isNullOrBlank() && !room.lanDeviceId.isNullOrBlank()) {
-            builder.setNeutralButton("核对码申请") { d, _ ->
-                d.dismiss()
+            sheetBinding.btnJoinLobbyLanPair.visibility = View.VISIBLE
+            sheetBinding.btnJoinLobbyLanPair.setOnClickListener {
+                dialog.dismiss()
                 val dev = ScannedLanDevice(
                     deviceId = room.lanDeviceId,
                     deviceName = room.lanDeviceName ?: room.roomName,
@@ -1917,31 +1987,37 @@ class MainActivity : AppCompatActivity() {
                 )
                 startInteractiveLanPairing(dev)
             }
+        } else {
+            sheetBinding.btnJoinLobbyLanPair.visibility = View.GONE
         }
 
-        val dialog = builder.create()
-        dialog.show()
+        fun setVerifyingState(verifying: Boolean) {
+            sheetBinding.btnJoinLobbyConfirm.isEnabled = !verifying
+            sheetBinding.btnJoinLobbyConfirm.text = if (verifying) "校验中..." else "进入房间"
+            sheetBinding.tilJoinLobbyPassword.isEnabled = !verifying
+            sheetBinding.etJoinLobbyPassword.isEnabled = !verifying
+            sheetBinding.cbJoinLobbyFilesOnly.isEnabled = !verifying
+            sheetBinding.layoutJoinLobbyFilesOnlyOption.isEnabled = !verifying
+            sheetBinding.btnJoinLobbyLanPair.isEnabled = !verifying
+        }
 
-        val positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        positiveBtn.setOnClickListener {
-            val pwd = etPassword.text?.toString()?.trim().orEmpty()
+        sheetBinding.btnJoinLobbyCancel.setOnClickListener { dialog.dismiss() }
+        sheetBinding.btnJoinLobbyConfirm.setOnClickListener {
+            val pwd = sheetBinding.etJoinLobbyPassword.text?.toString()?.trim().orEmpty()
             if (pwd.length < 8) {
-                tvError.text = "房间密码至少需要 8 位"
-                tvError.visibility = View.VISIBLE
+                sheetBinding.tvJoinLobbyError.text = "房间密码至少需要 8 位"
+                sheetBinding.tvJoinLobbyError.visibility = View.VISIBLE
                 return@setOnClickListener
             }
 
-            tvError.visibility = View.GONE
-            positiveBtn.isEnabled = false
-            positiveBtn.text = "校验中..."
-            etPassword.isEnabled = false
-            cbFilesOnly.isEnabled = false
+            sheetBinding.tvJoinLobbyError.visibility = View.GONE
+            setVerifyingState(true)
 
             lifecycleScope.launch {
                 val res = app.syncEngine.verifyLobbyRoomPassword(room, pwd)
                 if (!dialog.isShowing) return@launch
                 if (res.success) {
-                    val filesOnly = cbFilesOnly.isChecked
+                    val filesOnly = sheetBinding.cbJoinLobbyFilesOnly.isChecked
                     dialog.dismiss()
                     val cur = app.configStore.current
                     val lanEndpoint = if (room.hasLan && !room.lanHost.isNullOrBlank() && room.lanWsPort > 0) {
@@ -1969,15 +2045,14 @@ class MainActivity : AppCompatActivity() {
                         }
                     )
                 } else {
-                    positiveBtn.isEnabled = true
-                    positiveBtn.text = "进入房间"
-                    etPassword.isEnabled = true
-                    cbFilesOnly.isEnabled = true
-                    tvError.text = res.errorMessage ?: "房间密码错误"
-                    tvError.visibility = View.VISIBLE
+                    setVerifyingState(false)
+                    sheetBinding.tvJoinLobbyError.text = res.errorMessage ?: "房间密码错误"
+                    sheetBinding.tvJoinLobbyError.visibility = View.VISIBLE
                 }
             }
         }
+
+        dialog.show()
     }
 
     private fun rebuildSavedRoomsChips(config: AppConfig) {
@@ -2035,19 +2110,23 @@ class MainActivity : AppCompatActivity() {
                     }
                     setOnLongClickListener {
                         if (!guardNotSwitchingRoom()) return@setOnLongClickListener true
-                        AlertDialog.Builder(this@MainActivity)
-                            .setTitle("移除常用房间")
-                            .setMessage("确定从「我的房间」移除「${saved.roomName}」？")
-                            .setPositiveButton("移除") { _, _ ->
-                                if (!guardNotSwitchingRoom()) return@setPositiveButton
+                        showCeramicConfirmSheet(
+                            tone = ConfirmSheetTone.DANGER,
+                            iconRes = R.drawable.ic_delete,
+                            title = "移除常用房间",
+                            subtitle = "房间「${saved.roomName}」",
+                            message = "确定从「我的房间」移除该房间记录吗？（不影响其他设备，后续仍可通过密码或扫码重新进入）",
+                            positiveText = "移除",
+                            negativeText = "取消",
+                            onPositive = {
+                                if (!guardNotSwitchingRoom()) return@showCeramicConfirmSheet
                                 val next = app.configStore.current.withoutSavedRoom(saved.groupId)
                                 app.configStore.save(next)
                                 loadRoomUi(next)
                                 app.syncEngine.notifySavedRoomsChanged()
                                 Toast.makeText(this@MainActivity, "已移除", Toast.LENGTH_SHORT).show()
                             }
-                            .setNegativeButton("取消", null)
-                            .show()
+                        )
                         true
                     }
                 }
@@ -2664,10 +2743,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!appUpdateManager.canInstallPackages(this)) {
-            AlertDialog.Builder(this)
-                .setTitle("需要允许安装应用")
-                .setMessage("系统要求先在设置中允许 ClipSync「安装未知应用」，授权返回后将自动打开安装界面。")
-                .setPositiveButton("去授权") { _, _ ->
+            showCeramicConfirmSheet(
+                tone = ConfirmSheetTone.INFO,
+                iconRes = R.drawable.ic_refresh,
+                title = "需要允许安装应用",
+                subtitle = "系统应用安装权限引导",
+                message = "系统要求先在设置中允许 ClipSync「安装未知应用」，授权返回后将自动打开安装界面。",
+                positiveText = "去授权",
+                negativeText = "稍后",
+                onPositive = {
                     pendingInstallAfterPermission = true
                     runCatching {
                         installPermissionLauncher.launch(appUpdateManager.buildUnknownSourcesSettingsIntent(this))
@@ -2676,8 +2760,7 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, "无法打开权限设置页，请在系统设置中开启安装未知应用权限", Toast.LENGTH_LONG).show()
                     }
                 }
-                .setNegativeButton("稍后", null)
-                .show()
+            )
             return
         }
         launchApkInstaller(apkFile)
@@ -2924,80 +3007,48 @@ class MainActivity : AppCompatActivity() {
 
     private fun showWirelessAdbRetryDialog(errorMsg: String) {
         if (isFinishing || isDestroyed) return
-        AlertDialog.Builder(this)
-            .setTitle("请确认已开启「无线调试」")
-            .setMessage(
-                "$errorMsg\n\n" +
-                    "请检查：\n" +
-                    "1. 手机已连接 Wi-Fi\n" +
-                    "2. 「开发者选项 → 无线调试」开关已打开\n\n" +
-                    "开启后返回点击「重试启动」即可（如仍无法自动发现端口，可手动输入端口或重新配对）。"
-            )
-            .setPositiveButton("打开开发者选项") { _, _ ->
-                openDeveloperOptions()
-            }
-            .setNeutralButton("输入端口 / 重配") { _, _ ->
-                showWirelessAdbManualConnectDialog()
-            }
-            .setNegativeButton("重试启动") { _, _ ->
-                activateWirelessAdbWithFeedback()
-            }
-            .show()
+        showCeramicConfirmSheet(
+            tone = ConfirmSheetTone.WARNING,
+            iconRes = R.drawable.ic_bolt,
+            title = "请确认已开启「无线调试」",
+            subtitle = "未能自动连上无线调试服务",
+            message = "$errorMsg\n\n请检查：\n1. 手机已连接 Wi-Fi\n2. 「开发者选项 → 无线调试」开关已打开\n\n开启后返回点击「重试启动」即可。",
+            positiveText = "打开开发者选项",
+            negativeText = "重试启动",
+            neutralText = "手动输入端口 / 重新配对",
+            onPositive = { openDeveloperOptions() },
+            onNegative = { activateWirelessAdbWithFeedback() },
+            onNeutral = { showWirelessAdbManualConnectDialog() }
+        )
     }
 
     private fun showWirelessAdbManualConnectDialog() {
-        val dp = resources.displayMetrics.density
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
-        }
-        val tvHint = TextView(this).apply {
-            text = "在系统「无线调试」主页面查看「IP 地址和端口」，输入端口号（或完整 IP:端口）直接连接。"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
-            textSize = 12f
-        }
-        val etPort = EditText(this).apply {
-            hint = "如 41235 或 192.168.1.5:41235"
-            isSingleLine = true
-            textSize = 14f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (10 * dp).toInt() }
-        }
-        val tvErr = TextView(this).apply {
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.rose_text))
-            textSize = 12f
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (4 * dp).toInt() }
-        }
-        etPort.doAfterTextChanged { tvErr.visibility = View.GONE }
-        container.addView(tvHint)
-        container.addView(etPort)
-        container.addView(tvErr)
+        val sheetBinding = BottomSheetWirelessManualPortBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("手动指定无线调试端口")
-            .setView(container)
-            .setPositiveButton("连接并启动", null)
-            .setNeutralButton("重新配对") { d, _ ->
-                d.dismiss()
-                app.backgroundMonitor.resetWirelessAdbPairedFlag()
-                showWirelessAdbGuideBottomSheet()
+        sheetBinding.etManualConnectPort.doAfterTextChanged {
+            sheetBinding.tvManualConnectError.visibility = View.GONE
+        }
+        sheetBinding.etManualConnectPort.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                sheetBinding.btnManualConnectConfirm.performClick()
+                true
+            } else {
+                false
             }
-            .setNegativeButton("取消", null)
-            .create()
-        dialog.show()
-
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val raw = etPort.text?.toString().orEmpty().trim()
+        }
+        sheetBinding.btnManualConnectRepair.setOnClickListener {
+            dialog.dismiss()
+            app.backgroundMonitor.resetWirelessAdbPairedFlag()
+            showWirelessAdbGuideBottomSheet()
+        }
+        sheetBinding.btnManualConnectCancel.setOnClickListener { dialog.dismiss() }
+        sheetBinding.btnManualConnectConfirm.setOnClickListener {
+            val raw = sheetBinding.etManualConnectPort.text?.toString().orEmpty().trim()
             val portRes = AdbCommandBuilder.validateConnectPort(raw)
             if (portRes.isFailure) {
-                tvErr.text = portRes.exceptionOrNull()?.message ?: "端口无效"
-                tvErr.visibility = View.VISIBLE
+                sheetBinding.tvManualConnectError.text = portRes.exceptionOrNull()?.message ?: "端口无效"
+                sheetBinding.tvManualConnectError.visibility = View.VISIBLE
                 return@setOnClickListener
             }
             val explicitHost = if (raw.contains(':')) raw.substringBeforeLast(':').trim() else null
@@ -3005,6 +3056,8 @@ class MainActivity : AppCompatActivity() {
             dialog.dismiss()
             activateWirelessAdbWithFeedback(explicitHost = explicitHost, explicitPort = port)
         }
+
+        dialog.show()
     }
 
     private fun showPcAdbGuideDialog() {

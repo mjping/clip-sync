@@ -825,13 +825,15 @@ public partial class QuickClipboardWindow : Window
             StopOutsideClickWatch();
             try
             {
-                var confirm = System.Windows.MessageBox.Show(
-                    this,
-                    "该记录已置顶，确定删除吗？\n删除后将同时从当前房间内其他在线设备移除。",
-                    "确认删除置顶记录",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Question);
-                if (confirm != MessageBoxResult.Yes)
+                var confirmed = ConfirmDialogWindow.Confirm(
+                    owner: this,
+                    title: "确认删除置顶记录",
+                    subtitle: "该记录已置顶，请确认是否删除",
+                    message: "删除后将同时从当前房间内其他在线设备移除，无法撤销。",
+                    confirmText: "删除",
+                    cancelText: "取消",
+                    tone: ConfirmDialogTone.Danger);
+                if (!confirmed)
                 {
                     if (IsVisible)
                     {

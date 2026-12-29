@@ -54,7 +54,12 @@ public partial class App : System.Windows.Application
         if (!createdNew)
         {
             AppLogger.Info("App", "Second instance detected; exiting.");
-            System.Windows.MessageBox.Show("ClipSync 已在系统托盘运行中。", "ClipSync", MessageBoxButton.OK, MessageBoxImage.Information);
+            ConfirmDialogWindow.ShowInfo(
+                owner: null,
+                title: "ClipSync 已在运行中",
+                subtitle: "单实例保护提示",
+                message: "ClipSync 已在系统托盘运行中，请点击右下角托盘图标打开主窗口。",
+                okText: "我知道了");
             AppLogger.Shutdown();
             Shutdown();
             return;

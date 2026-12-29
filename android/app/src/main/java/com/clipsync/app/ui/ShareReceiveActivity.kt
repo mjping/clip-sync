@@ -1,23 +1,29 @@
 package com.clipsync.app.ui
 
-import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.clipboard.LocalCapturedClip
 import com.clipsync.app.crypto.SyncCrypto
+import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.LocalFileSource
+import com.clipsync.app.databinding.BottomSheetShareTargetPickerBinding
+import com.clipsync.app.databinding.ItemShareTargetDeviceBinding
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.service.SyncForegroundService
 import com.clipsync.app.transport.FileTargetDevice
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
 
-class ShareReceiveActivity : Activity() {
+class ShareReceiveActivity : AppCompatActivity() {
 
-    private var activePickerDialog: AlertDialog? = null
+    private var activePickerDialog: BottomSheetDialog? = null
     private var pendingSourceForPicker: LocalFileSource? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,7 +75,7 @@ class ShareReceiveActivity : Activity() {
     }
 
     /**
-     * Returns true when a multi-device target chooser dialog is kept open and will finish the activity itself.
+     * Returns true when a multi-device target chooser bottom sheet is kept open and will finish the activity itself.
      */
     private fun sendAsFile(app: ClipSyncApplication, uri: Uri): Boolean {
         val inspected = app.fileTransferStore.inspectFileUri(uri, preopenFd = true)
@@ -110,36 +116,58 @@ class ShareReceiveActivity : Activity() {
                 .thenByDescending { it.hasLan }
                 .thenBy { it.deviceName.lowercase() }
         )
-        val labels = ordered.map { dev ->
-            val suffix = if (dev.deviceId == lastId) "${dev.channelBadgeText} · 上次" else dev.channelBadgeText
-            "${dev.deviceName}（$suffix）"
-        }.toTypedArray()
+
+        val sheetBinding = BottomSheetShareTargetPickerBinding.inflate(layoutInflater)
+        val sizeText = if (source.byteSize > 0L) "（${FileTransferStore.formatSize(source.byteSize)}）" else ""
+        sheetBinding.tvShareTargetFileInfo.text = "${source.fileName}$sizeText"
 
         pendingSourceForPicker = source
         var dispatched = false
 
-        activePickerDialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Light_Dialog_Alert)
-            .setTitle("选择接收「${source.fileName}」的设备")
-            .setItems(labels) { _, which ->
-                val chosen = ordered[which]
+        val dialog = BottomSheetDialog(this)
+        dialog.setContentView(sheetBinding.root)
+        dialog.setOnShowListener {
+            val sheet = dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+            sheet?.setBackgroundColor(Color.TRANSPARENT)
+            if (sheet != null) {
+                val behavior = BottomSheetBehavior.from(sheet)
+                behavior.state = BottomSheetBehavior.STATE_EXPANDED
+                behavior.skipCollapsed = true
+            }
+        }
+
+        for (dev in ordered) {
+            val itemBinding = ItemShareTargetDeviceBinding.inflate(
+                layoutInflater,
+                sheetBinding.layoutShareTargetsContainer,
+                false
+            )
+            itemBinding.tvTargetDeviceName.text = dev.deviceName
+            itemBinding.tvTargetLastBadge.visibility = if (dev.deviceId == lastId) View.VISIBLE else View.GONE
+            itemBinding.tvTargetChannelMeta.text = dev.channelBadgeText
+            itemBinding.root.setOnClickListener {
+                if (dispatched) return@setOnClickListener
                 dispatched = true
                 pendingSourceForPicker = null
-                app.configStore.saveLastFileTargetDeviceId(chosen.deviceId)
-                app.syncEngine.sendLocalFile(source, chosen.deviceId, chosen.deviceName)
-                Toast.makeText(this, "正在发给 ${chosen.deviceName}：${source.fileName}", Toast.LENGTH_SHORT).show()
-                finish()
+                app.configStore.saveLastFileTargetDeviceId(dev.deviceId)
+                app.syncEngine.sendLocalFile(source, dev.deviceId, dev.deviceName)
+                Toast.makeText(this, "正在发给 ${dev.deviceName}：${source.fileName}", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
             }
-            .setNegativeButton("取消") { _, _ ->
-                finish()
+            sheetBinding.layoutShareTargetsContainer.addView(itemBinding.root)
+        }
+
+        sheetBinding.btnShareTargetCancel.setOnClickListener { dialog.dismiss() }
+        dialog.setOnDismissListener {
+            if (!dispatched) {
+                pendingSourceForPicker?.closeQuietly()
+                pendingSourceForPicker = null
             }
-            .setOnDismissListener {
-                if (!dispatched) {
-                    pendingSourceForPicker?.closeQuietly()
-                    pendingSourceForPicker = null
-                }
-                if (!isFinishing) finish()
-            }
-            .show()
+            if (!isFinishing) finish()
+        }
+
+        activePickerDialog = dialog
+        dialog.show()
     }
 
     override fun onDestroy() {
