@@ -111,6 +111,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lobbyRoomAdapter: LobbyRoomAdapter
     private var currentTab: MainTab = MainTab.CLIPBOARD
     private var activePairJob: Job? = null
+    private var relaySettingsExpanded: Boolean = false
     private var advancedSettingsExpanded: Boolean = false
     private var loadingSettingsUi: Boolean = false
     private var autoJoiningLobbyRoom: Boolean = false
@@ -877,6 +878,10 @@ class MainActivity : AppCompatActivity() {
                 if (field === binding.etRelayUrl) updateRelayUrlPreview(it?.toString().orEmpty())
                 refreshSettingsSaveButton()
             }
+        }
+
+        binding.headerRelaySettings.setOnClickListener {
+            setRelaySettingsExpanded(!relaySettingsExpanded)
         }
 
         binding.headerAdvancedSettings.setOnClickListener {
@@ -2241,6 +2246,7 @@ class MainActivity : AppCompatActivity() {
             val normalized = RelayUrlNormalizer.normalize(updated.relayUrl)
             if (normalized.isFailure) {
                 val msg = normalized.exceptionOrNull()?.message ?: "已开启中转服务，请填写有效的域名或 IP:端口"
+                setRelaySettingsExpanded(true)
                 binding.etRelayUrl.requestFocus()
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 return
@@ -2693,9 +2699,18 @@ class MainActivity : AppCompatActivity() {
         return String.format(java.util.Locale.US, "%.1fMB", mb)
     }
 
+    private fun setRelaySettingsExpanded(expanded: Boolean) {
+        relaySettingsExpanded = expanded
+        binding.layoutRelayBody.visibility = if (expanded) View.VISIBLE else View.GONE
+        binding.ivRelayChevron.animate()
+            .rotation(if (expanded) 180f else 0f)
+            .setDuration(150L)
+            .start()
+    }
+
     private fun handleMonitorPrimaryActionClick() {
         val mon = app.backgroundMonitor.status.value
-        if (mon.selectedModeActive) {
+        if (mon.selectedModeActive && !mon.daemonOutdated) {
             Toast.makeText(this, "后台无感同步已开启（${mon.mode.displayName}）", Toast.LENGTH_SHORT).show()
             return
         }

@@ -2254,6 +2254,18 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnToggleRelaySettingsClick(object sender, RoutedEventArgs e)
+    {
+        SetRelaySettingsExpanded(RelayBodyPanel.Visibility != Visibility.Visible);
+    }
+
+    private void SetRelaySettingsExpanded(bool expanded)
+    {
+        if (RelayBodyPanel is null || RelayChevronIcon is null) return;
+        RelayBodyPanel.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        RelayChevronIcon.Text = expanded ? "\uE70E" : "\uE70D";
+    }
+
     private void OnToggleAdvancedSettingsClick(object sender, RoutedEventArgs e)
     {
         var show = AdvancedSettingsPanel.Visibility != Visibility.Visible;
@@ -2282,6 +2294,7 @@ public partial class MainWindow : Window
         var relayUrl = RelayUrlBox.Text.Trim();
         if (RelayInputsChanged && !RelayUrlNormalizer.TryNormalize(relayUrl, out _, out var relayErr))
         {
+            SetRelaySettingsExpanded(true);
             RelayUrlBox.Focus();
             ShowNotice(relayErr ?? "已开启中转服务，请填写有效的域名或 IP:端口");
             return;

@@ -104,6 +104,11 @@ class ShizukuClipboardBridge(
         }
 
         override fun onStatusChanged(active: Boolean, message: String?) {
+            if (!message.isNullOrBlank() &&
+                (message.contains("失败") || message.contains("超过") || message.contains("异常"))
+            ) {
+                AppLogger.warn(tag, "Shizuku monitor status: $message")
+            }
             val cur = _status.value
             _status.value = cur.copy(
                 monitorActive = active,

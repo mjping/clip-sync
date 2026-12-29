@@ -14,7 +14,6 @@ import android.util.Log
 import com.clipsync.app.IClipboardEventCallback
 import com.clipsync.app.protocol.ProtocolConstants
 import org.lsposed.hiddenapibypass.HiddenApiBypass
-import java.io.ByteArrayOutputStream
 import java.lang.reflect.Method
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -120,20 +119,33 @@ class PrivilegedClipboardCore(
                 val uriStr = uri.toString()
                 if (uriStr.contains("/synced_images/")) return
 
-                val mime = resolveImageMime(desc, uriStr)
-                if (mime != null) {
+                val mimeResolution = resolveImageMime(desc, uri)
+                if (mimeResolution != null) {
                     val sig = "img|$uriStr|${desc?.timestamp ?: 0L}"
                     val now = System.currentTimeMillis()
                     if (!force && sig == lastDispatchedSignature && now - lastDispatchedAtMs < 1500L) return
 
-                    val bytes = readUriBounded(uri, ProtocolConstants.MAX_IMAGE_BYTES)
-                    if (bytes == null) {
-                        safeStatus(true, "剪贴板图片读取失败或超过 10MB 限制")
-                        return
+                    when (val readResult = readUriBounded(uri, ProtocolConstants.MAX_IMAGE_BYTES)) {
+                        is PrivilegedContentProviderClient.ReadResult.Success -> {
+                            val finalMime = if (mimeResolution.isExact) {
+                                mimeResolution.mime
+                            } else {
+                                PrivilegedContentProviderClient.detectImageMimeFromMagic(readResult.bytes)
+                                    ?: mimeResolution.mime
+                            }
+                            lastDispatchedSignature = sig
+                            lastDispatchedAtMs = now
+                            sendImageViaPipe(cb, finalMime, readResult.bytes, originEventId)
+                        }
+                        is PrivilegedContentProviderClient.ReadResult.TooLarge -> {
+                            Log.w(tag, "Clipboard image exceeds ${ProtocolConstants.MAX_IMAGE_BYTES} bytes: $uri")
+                            safeStatus(true, "剪贴板图片超过 10MB 限制，已跳过同步")
+                        }
+                        is PrivilegedContentProviderClient.ReadResult.Failed -> {
+                            Log.w(tag, "Unable to read image URI $uri: ${readResult.reason}", readResult.cause)
+                            safeStatus(true, "剪贴板图片读取失败：${readResult.reason}")
+                        }
                     }
-                    lastDispatchedSignature = sig
-                    lastDispatchedAtMs = now
-                    sendImageViaPipe(cb, mime, bytes, originEventId)
                     return
                 }
             }
@@ -180,45 +192,53 @@ class PrivilegedClipboardCore(
         }
     }
 
-    private fun readUriBounded(uri: Uri, maxBytes: Int): ByteArray? {
-        return try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                var total = 0
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    total += n
-                    if (total > maxBytes) return null
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray().takeIf { it.isNotEmpty() }
-            }
-        } catch (t: Throwable) {
-            Log.w(tag, "Unable to read image URI $uri", t)
-            null
-        }
+    private data class ResolvedImageMime(
+        val mime: String,
+        val isExact: Boolean
+    )
+
+    private fun readUriBounded(uri: Uri, maxBytes: Int): PrivilegedContentProviderClient.ReadResult {
+        return PrivilegedContentProviderClient.readUriBytes(
+            uri = uri,
+            callingPkg = callingPkg,
+            uid = Process.myUid(),
+            maxBytes = maxBytes,
+            fallbackResolver = context.contentResolver
+        )
     }
 
-    private fun resolveImageMime(desc: ClipDescription?, uriStr: String): String? {
+    private fun resolveImageMime(desc: ClipDescription?, uri: Uri): ResolvedImageMime? {
+        var hasGenericImage = false
         if (desc != null) {
             for (i in 0 until desc.mimeTypeCount) {
                 val m = desc.getMimeType(i).lowercase()
                 if (m == ProtocolConstants.MIME_IMAGE_PNG ||
                     m == ProtocolConstants.MIME_IMAGE_JPEG ||
-                    m == ProtocolConstants.MIME_IMAGE_WEBP ||
-                    m.startsWith("image/")
+                    m == "image/jpg" ||
+                    m == ProtocolConstants.MIME_IMAGE_WEBP
                 ) {
-                    return normalizeImageMime(m)
+                    return ResolvedImageMime(normalizeImageMime(m), isExact = true)
+                }
+                if (m.startsWith("image/")) {
+                    hasGenericImage = true
                 }
             }
         }
-        val resolverMime = runCatching {
-            context.contentResolver.getType(Uri.parse(uriStr))?.lowercase()
-        }.getOrNull()
-        if (resolverMime != null && resolverMime.startsWith("image/")) {
-            return normalizeImageMime(resolverMime)
+        val providerMime = PrivilegedContentProviderClient.getType(
+            uri = uri,
+            callingPkg = callingPkg,
+            uid = Process.myUid(),
+            fallbackResolver = context.contentResolver
+        )?.lowercase()
+        if (providerMime != null && providerMime.startsWith("image/")) {
+            val isExact = providerMime == ProtocolConstants.MIME_IMAGE_PNG ||
+                providerMime == ProtocolConstants.MIME_IMAGE_JPEG ||
+                providerMime == "image/jpg" ||
+                providerMime == ProtocolConstants.MIME_IMAGE_WEBP
+            return ResolvedImageMime(normalizeImageMime(providerMime), isExact = isExact)
+        }
+        if (hasGenericImage) {
+            return ResolvedImageMime(ProtocolConstants.MIME_IMAGE_PNG, isExact = false)
         }
         return null
     }

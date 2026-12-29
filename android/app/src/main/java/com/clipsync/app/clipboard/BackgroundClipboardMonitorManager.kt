@@ -67,7 +67,9 @@ data class BackgroundMonitorStatus(
     /** 当前真正在后台运行的监听模式（未激活时为 null）；浏览未就绪页签时可能与 [mode] 不同 */
     val activeMode: BackgroundSyncMode? = if (active) mode else null,
     /** 当前卡片选中的页签模式本身是否已处于激活状态 */
-    val selectedModeActive: Boolean = active
+    val selectedModeActive: Boolean = active,
+    /** 当前后台守护进程是否为旧版本 APK 启动（升级后尚未重新激活） */
+    val daemonOutdated: Boolean = false
 )
 
 /**
@@ -400,8 +402,10 @@ class BackgroundClipboardMonitorManager(
 
         activatingWireless.value = true
         try {
-            // Fast path: daemon still alive from before an app restart
-            if (adbDaemonBridge.trySilentReattach(timeoutMs = 1_500L)) {
+            // Fast path: daemon still alive from before an app restart AND matches current app version
+            if (adbDaemonBridge.trySilentReattach(timeoutMs = 1_500L) &&
+                adbDaemonBridge.isDaemonVersionCurrent()
+            ) {
                 return Result.success(Unit)
             }
 
@@ -560,7 +564,8 @@ class BackgroundClipboardMonitorManager(
 
         return base.copy(
             activeMode = if (base.active) (runningMode ?: viewedMode) else null,
-            selectedModeActive = base.active
+            selectedModeActive = base.active,
+            daemonOutdated = daemonActive && daemon.isVersionOutdated
         )
     }
 
@@ -600,8 +605,12 @@ class BackgroundClipboardMonitorManager(
                         connecting = false,
                         badgeText = "已开启",
                         badgeLevel = MonitorBadgeLevel.ACTIVE,
-                        detailText = "已通过内置无线调试开启，手机在任何应用复制都会自动同步到电脑",
-                        primaryActionText = null,
+                        detailText = if (daemon.isVersionOutdated) {
+                            "已通过内置无线调试运行中（后台服务版本较旧，点击下方按钮更新以生效最新修复）"
+                        } else {
+                            "已通过内置无线调试开启，手机在任何应用复制都会自动同步到电脑"
+                        },
+                        primaryActionText = if (daemon.isVersionOutdated) "更新后台服务" else null,
                         shizukuInstalled = sh.installed,
                         shizukuRunning = sh.binderAlive,
                         shizukuGranted = sh.permissionGranted,
@@ -609,7 +618,8 @@ class BackgroundClipboardMonitorManager(
                         wirelessAdbPaired = true,
                         daemonAlive = true,
                         pairingSearching = false,
-                        activeUid = daemon.daemonUid
+                        activeUid = daemon.daemonUid,
+                        daemonOutdated = daemon.isVersionOutdated
                     )
                     wirelessActivating -> BackgroundMonitorStatus(
                         mode = mode,
@@ -686,8 +696,12 @@ class BackgroundClipboardMonitorManager(
                         connecting = false,
                         badgeText = "已开启",
                         badgeLevel = MonitorBadgeLevel.ACTIVE,
-                        detailText = "已通过电脑 USB 开启，手机在任何应用复制都会自动同步到电脑（现在可拔掉数据线）",
-                        primaryActionText = null,
+                        detailText = if (daemon.isVersionOutdated) {
+                            "已通过电脑 USB 运行中（后台服务版本较旧，建议在电脑端重新点击「USB 一键激活」以生效最新修复）"
+                        } else {
+                            "已通过电脑 USB 开启，手机在任何应用复制都会自动同步到电脑（现在可拔掉数据线）"
+                        },
+                        primaryActionText = if (daemon.isVersionOutdated) "查看重新激活步骤" else null,
                         shizukuInstalled = sh.installed,
                         shizukuRunning = sh.binderAlive,
                         shizukuGranted = sh.permissionGranted,
@@ -695,7 +709,8 @@ class BackgroundClipboardMonitorManager(
                         wirelessAdbPaired = daemon.wirelessAdbPaired,
                         daemonAlive = true,
                         pairingSearching = false,
-                        activeUid = daemon.daemonUid
+                        activeUid = daemon.daemonUid,
+                        daemonOutdated = daemon.isVersionOutdated
                     )
                 } else {
                     BackgroundMonitorStatus(

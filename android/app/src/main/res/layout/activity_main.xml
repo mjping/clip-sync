@@ -1973,29 +1973,47 @@
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:padding="16dp">
+                        android:orientation="vertical">
 
                         <LinearLayout
+                            android:id="@+id/headerRelaySettings"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginBottom="10dp"
+                            android:background="?attr/selectableItemBackground"
+                            android:clickable="true"
+                            android:focusable="true"
                             android:gravity="center_vertical"
-                            android:orientation="horizontal">
+                            android:orientation="horizontal"
+                            android:padding="16dp">
 
-                            <TextView
+                            <LinearLayout
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:text="跨网中转"
-                                android:textColor="@color/text_primary"
-                                android:textSize="14.5sp"
-                                android:textStyle="bold" />
+                                android:orientation="vertical">
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="跨网中转"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14.5sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="2dp"
+                                    android:text="中转开关、服务器地址与门禁口令"
+                                    android:textColor="@color/text_muted"
+                                    android:textSize="11.5sp" />
+                            </LinearLayout>
 
                             <TextView
                                 android:id="@+id/tvRelayStatusBadge"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
+                                android:layout_marginStart="8dp"
                                 android:background="@drawable/bg_pill_badge"
                                 android:backgroundTint="@color/slate_soft"
                                 android:paddingHorizontal="9dp"
@@ -2004,96 +2022,120 @@
                                 android:textColor="@color/slate_text"
                                 android:textSize="11sp"
                                 android:textStyle="bold" />
+
+                            <ImageView
+                                android:id="@+id/ivRelayChevron"
+                                android:layout_width="20dp"
+                                android:layout_height="20dp"
+                                android:layout_marginStart="8dp"
+                                android:contentDescription="展开或收起跨网中转"
+                                android:src="@drawable/ic_chevron_down" />
                         </LinearLayout>
 
                         <LinearLayout
+                            android:id="@+id/layoutRelayBody"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:background="@drawable/bg_soft_container"
                             android:orientation="vertical"
-                            android:paddingHorizontal="14dp"
-                            android:paddingVertical="4dp">
+                            android:paddingHorizontal="16dp"
+                            android:paddingBottom="16dp"
+                            android:visibility="gone">
 
-                            <com.google.android.material.materialswitch.MaterialSwitch
-                                android:id="@+id/switchRelayEnabled"
-                                style="@style/Widget.ClipSync.Switch"
+                            <View
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:layout_marginBottom="12dp"
+                                android:background="@color/border_subtle" />
+
+                            <LinearLayout
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:saveEnabled="false"
-                                android:checked="false"
-                                android:text="启用跨网中转服务" />
-                        </LinearLayout>
+                                android:background="@drawable/bg_soft_container"
+                                android:orientation="vertical"
+                                android:paddingHorizontal="14dp"
+                                android:paddingVertical="4dp">
 
-                        <TextView
-                            android:id="@+id/tvRelayLiveStatus"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
-                            android:background="@drawable/bg_soft_container"
-                            android:backgroundTint="@color/slate_soft"
-                            android:paddingHorizontal="12dp"
-                            android:paddingVertical="8dp"
-                            android:textColor="@color/slate_text"
-                            android:textSize="11.5sp"
-                            android:visibility="gone" />
+                                <com.google.android.material.materialswitch.MaterialSwitch
+                                    android:id="@+id/switchRelayEnabled"
+                                    style="@style/Widget.ClipSync.Switch"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:saveEnabled="false"
+                                    android:checked="false"
+                                    android:text="启用跨网中转服务" />
+                            </LinearLayout>
 
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="6dp"
-                            android:text="关闭中转后，局域网内仍可直连。暂停同步请到「房间」关闭「本机同步剪贴板」。"
-                            android:textColor="@color/text_muted"
-                            android:textSize="11.5sp" />
-
-                        <LinearLayout
-                            android:id="@+id/layoutRelayFields"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
-                            android:orientation="vertical"
-                            android:visibility="gone">
+                            <TextView
+                                android:id="@+id/tvRelayLiveStatus"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:background="@drawable/bg_soft_container"
+                                android:backgroundTint="@color/slate_soft"
+                                android:paddingHorizontal="12dp"
+                                android:paddingVertical="8dp"
+                                android:textColor="@color/slate_text"
+                                android:textSize="11.5sp"
+                                android:visibility="gone" />
 
                             <TextView
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginBottom="8dp"
-                                android:text="填写或修改中转信息后，点右上角「保存」并重连。"
+                                android:layout_marginTop="6dp"
+                                android:text="关闭中转后，局域网内仍可直连。暂停同步请到「房间」关闭「本机同步剪贴板」。"
                                 android:textColor="@color/text_muted"
                                 android:textSize="11.5sp" />
 
-                            <com.google.android.material.textfield.TextInputLayout
-                                android:id="@+id/tilRelayUrl"
-                                style="@style/Widget.ClipSync.TextInputLayout"
+                            <LinearLayout
+                                android:id="@+id/layoutRelayFields"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginBottom="10dp"
-                                android:hint="中转服务地址（如 clip.example.com 或 1.2.3.4:19528）"
-                                app:helperText="填域名或 IP:端口即可"
-                                app:helperTextEnabled="true">
+                                android:layout_marginTop="12dp"
+                                android:orientation="vertical"
+                                android:visibility="gone">
 
-                                <com.google.android.material.textfield.TextInputEditText
-                                    android:id="@+id/etRelayUrl"
+                                <TextView
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
-                                    android:singleLine="true"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="13.5sp" />
-                            </com.google.android.material.textfield.TextInputLayout>
+                                    android:layout_marginBottom="8dp"
+                                    android:text="填写或修改中转信息后，点右上角「保存」并重连。"
+                                    android:textColor="@color/text_muted"
+                                    android:textSize="11.5sp" />
 
-                            <com.google.android.material.textfield.TextInputLayout
-                                style="@style/Widget.ClipSync.TextInputLayout"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:hint="服务器门禁口令（可选）">
-
-                                <com.google.android.material.textfield.TextInputEditText
-                                    android:id="@+id/etRelayToken"
+                                <com.google.android.material.textfield.TextInputLayout
+                                    android:id="@+id/tilRelayUrl"
+                                    style="@style/Widget.ClipSync.TextInputLayout"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
-                                    android:singleLine="true"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="13.5sp" />
-                            </com.google.android.material.textfield.TextInputLayout>
+                                    android:layout_marginBottom="10dp"
+                                    android:hint="中转服务地址（如 clip.example.com 或 1.2.3.4:19528）"
+                                    app:helperText="填域名或 IP:端口即可"
+                                    app:helperTextEnabled="true">
+
+                                    <com.google.android.material.textfield.TextInputEditText
+                                        android:id="@+id/etRelayUrl"
+                                        android:layout_width="match_parent"
+                                        android:layout_height="wrap_content"
+                                        android:singleLine="true"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="13.5sp" />
+                                </com.google.android.material.textfield.TextInputLayout>
+
+                                <com.google.android.material.textfield.TextInputLayout
+                                    style="@style/Widget.ClipSync.TextInputLayout"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:hint="服务器门禁口令（可选）">
+
+                                    <com.google.android.material.textfield.TextInputEditText
+                                        android:id="@+id/etRelayToken"
+                                        android:layout_width="match_parent"
+                                        android:layout_height="wrap_content"
+                                        android:singleLine="true"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="13.5sp" />
+                                </com.google.android.material.textfield.TextInputLayout>
+                            </LinearLayout>
                         </LinearLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>

@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.AttributionSource
 import android.content.Context
 import android.content.ContextWrapper
-import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -19,7 +18,6 @@ import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
-import java.lang.reflect.Method
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.security.MessageDigest
@@ -192,7 +190,6 @@ object PrivilegedClipboardDaemon {
         return false
     }
 
-    @SuppressLint("PrivateApi")
     private fun invokeProviderRegister(
         monitorBinder: IBinder,
         uid: Int,
@@ -201,183 +198,23 @@ object PrivilegedClipboardDaemon {
         launchSource: String
     ): Bundle? {
         val callingPkg = if (uid == Process.ROOT_UID) "android" else "com.android.shell"
-        val am = resolveActivityManager()
-        val token = Binder()
-        val holder = acquireContentProviderExternal(am, PROVIDER_AUTHORITY, 0, token, callingPkg)
-            ?: error("getContentProviderExternal returned null for $PROVIDER_AUTHORITY")
-        try {
-            val providerField = holder.javaClass.getField("provider")
-            val provider = providerField.get(holder)
-                ?: error("ContentProviderHolder.provider is null")
-
-            val extras = Bundle().apply {
-                putBinder(EXTRA_MONITOR_BINDER, monitorBinder)
-                putInt(EXTRA_DAEMON_UID, uid)
-                putInt(EXTRA_DAEMON_PID, pid)
-                putInt(EXTRA_REATTACH_PORT, doorbellPort)
-                putString(EXTRA_LAUNCH_SOURCE, launchSource)
-                putInt(EXTRA_APP_VERSION_CODE, BuildConfig.VERSION_CODE)
-            }
-            return invokeIContentProviderCall(
-                provider = provider,
-                callingPkg = callingPkg,
-                uid = uid,
-                authority = PROVIDER_AUTHORITY,
-                method = METHOD_REGISTER_DAEMON,
-                arg = null,
-                extras = extras
-            )
-        } finally {
-            releaseContentProviderExternal(am, PROVIDER_AUTHORITY, token, 0)
+        val extras = Bundle().apply {
+            putBinder(EXTRA_MONITOR_BINDER, monitorBinder)
+            putInt(EXTRA_DAEMON_UID, uid)
+            putInt(EXTRA_DAEMON_PID, pid)
+            putInt(EXTRA_REATTACH_PORT, doorbellPort)
+            putString(EXTRA_LAUNCH_SOURCE, launchSource)
+            putInt(EXTRA_APP_VERSION_CODE, BuildConfig.VERSION_CODE)
         }
-    }
-
-    @SuppressLint("PrivateApi")
-    private fun resolveActivityManager(): Any {
-        val amClass = Class.forName("android.app.ActivityManager")
-        val getService = amClass.getMethod("getService")
-        return getService.invoke(null) ?: error("ActivityManager.getService() returned null")
-    }
-
-    private fun acquireContentProviderExternal(
-        am: Any,
-        authority: String,
-        userId: Int,
-        token: IBinder,
-        tag: String
-    ): Any? {
-        val methods = am.javaClass.methods.filter { it.name == "getContentProviderExternal" }
-        var lastError: Throwable? = null
-        for (m in methods.sortedByDescending { it.parameterTypes.size }) {
-            val p = m.parameterTypes
-            val args: Array<Any?> = when {
-                p.size == 4 &&
-                    p[0] == String::class.java &&
-                    p[1] == Int::class.javaPrimitiveType &&
-                    IBinder::class.java.isAssignableFrom(p[2]) &&
-                    p[3] == String::class.java ->
-                    arrayOf(authority, userId, token, tag)
-                p.size == 3 &&
-                    p[0] == String::class.java &&
-                    p[1] == Int::class.javaPrimitiveType &&
-                    IBinder::class.java.isAssignableFrom(p[2]) ->
-                    arrayOf(authority, userId, token)
-                else -> continue
-            }
-            try {
-                return m.invoke(am, *args)
-            } catch (t: Throwable) {
-                lastError = t
-            }
-        }
-        throw IllegalStateException("No compatible getContentProviderExternal found", lastError)
-    }
-
-    private fun releaseContentProviderExternal(am: Any, authority: String, token: IBinder, userId: Int) {
-        val asUserMethods = am.javaClass.methods.filter { it.name == "removeContentProviderExternalAsUser" }
-        for (m in asUserMethods) {
-            val p = m.parameterTypes
-            if (p.size == 3 &&
-                p[0] == String::class.java &&
-                IBinder::class.java.isAssignableFrom(p[1]) &&
-                p[2] == Int::class.javaPrimitiveType
-            ) {
-                if (runCatching { m.invoke(am, authority, token, userId) }.isSuccess) return
-            }
-        }
-        val legacyMethods = am.javaClass.methods.filter { it.name == "removeContentProviderExternal" }
-        for (m in legacyMethods) {
-            val p = m.parameterTypes
-            if (p.size == 2 &&
-                p[0] == String::class.java &&
-                IBinder::class.java.isAssignableFrom(p[1])
-            ) {
-                if (runCatching { m.invoke(am, authority, token) }.isSuccess) return
-            }
-        }
-    }
-
-    private fun invokeIContentProviderCall(
-        provider: Any,
-        callingPkg: String,
-        uid: Int,
-        authority: String,
-        method: String,
-        arg: String?,
-        extras: Bundle
-    ): Bundle? {
-        val callMethods = provider.javaClass.methods.filter { it.name == "call" }
-        var lastError: Throwable? = null
-        // Prefer AttributionSource-based signature on Android 12+ (API 31+)
-        val prioritized = callMethods.sortedByDescending { m ->
-            val p = m.parameterTypes
-            when {
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    p.isNotEmpty() && p[0].name == "android.content.AttributionSource" -> 100 + p.size
-                else -> p.size
-            }
-        }
-        for (m in prioritized) {
-            val args = buildProviderCallArgs(m, callingPkg, uid, authority, method, arg, extras) ?: continue
-            try {
-                return m.invoke(provider, *args) as? Bundle
-            } catch (t: Throwable) {
-                lastError = t
-            }
-        }
-        throw IllegalStateException("No compatible IContentProvider.call found", lastError)
-    }
-
-    private fun buildProviderCallArgs(
-        m: Method,
-        callingPkg: String,
-        uid: Int,
-        authority: String,
-        method: String,
-        arg: String?,
-        extras: Bundle
-    ): Array<Any?>? {
-        val p = m.parameterTypes
-        return when {
-            // API 31+ (Android 12-15+): call(AttributionSource, String authority, String method, String arg, Bundle extras)
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                p.size == 5 &&
-                p[0].name == "android.content.AttributionSource" &&
-                p[1] == String::class.java &&
-                p[2] == String::class.java &&
-                p[3] == String::class.java &&
-                p[4] == Bundle::class.java -> {
-                val attr = AttributionSource.Builder(uid)
-                    .setPackageName(callingPkg)
-                    .build()
-                arrayOf(attr, authority, method, arg, extras)
-            }
-            // API 30 (Android 11): call(String callingPkg, String attributionTag, String authority, String method, String arg, Bundle extras)
-            p.size == 6 &&
-                p[0] == String::class.java &&
-                p[1] == String::class.java &&
-                p[2] == String::class.java &&
-                p[3] == String::class.java &&
-                p[4] == String::class.java &&
-                p[5] == Bundle::class.java ->
-                arrayOf(callingPkg, null, authority, method, arg, extras)
-            // API 29 (Android 10): call(String callingPkg, String authority, String method, String arg, Bundle extras)
-            p.size == 5 &&
-                p[0] == String::class.java &&
-                p[1] == String::class.java &&
-                p[2] == String::class.java &&
-                p[3] == String::class.java &&
-                p[4] == Bundle::class.java ->
-                arrayOf(callingPkg, authority, method, arg, extras)
-            // Fallback 4-arg: call(String callingPkg, String method, String arg, Bundle extras)
-            p.size == 4 &&
-                p[0] == String::class.java &&
-                p[1] == String::class.java &&
-                p[2] == String::class.java &&
-                p[3] == Bundle::class.java ->
-                arrayOf(callingPkg, method, arg, extras)
-            else -> null
-        }
+        return PrivilegedContentProviderClient.call(
+            authority = PROVIDER_AUTHORITY,
+            callingPkg = callingPkg,
+            uid = uid,
+            method = METHOD_REGISTER_DAEMON,
+            arg = null,
+            extras = extras,
+            userId = 0
+        )
     }
 
     private fun startDoorbellLoop(

@@ -58,4 +58,4 @@ cd android && gradle testDebugUnitTest assembleDebug
 
 ## 开源协议
 
-本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 开源。任何对本项目的修改分发，或基于修改版中转服务/客户端对外提供网络服务，均须遵循 AGPL-3.0 条款公开完整源代码。
+本项目基于 [MIT License](LICENSE) 开源。

@@ -28,9 +28,14 @@ data class AdbDaemonStatus(
     val monitorActive: Boolean,
     val daemonUid: Int,
     val daemonPid: Int,
+    val daemonVersionCode: Int,
     val launchSource: String,
     val message: String
-)
+) {
+    /** 当前在线守护进程是否由旧版本 APK 启动（升级后未重新激活）。 */
+    val isVersionOutdated: Boolean
+        get() = daemonAlive && daemonVersionCode > 0 && daemonVersionCode != BuildConfig.VERSION_CODE
+}
 
 /**
  * Manages lifecycle, Binder callback, and authenticated loopback doorbell re-attach
@@ -66,6 +71,9 @@ class AdbDaemonClipboardBridge(
     private var currentDaemonPid: Int = -1
 
     @Volatile
+    private var currentDaemonVersionCode: Int = -1
+
+    @Volatile
     private var monitoringEnabled: Boolean = false
 
     @Volatile
@@ -78,6 +86,7 @@ class AdbDaemonClipboardBridge(
             monitorActive = false,
             daemonUid = -1,
             daemonPid = -1,
+            daemonVersionCode = -1,
             launchSource = prefs.getString(KEY_DAEMON_SOURCE, "").orEmpty(),
             message = "后台监听服务未启动"
         )
@@ -90,12 +99,14 @@ class AdbDaemonClipboardBridge(
             monitorService = null
             linkedDaemonBinder = null
             currentDaemonPid = -1
+            currentDaemonVersionCode = -1
         }
         _status.value = _status.value.copy(
             daemonAlive = false,
             monitorActive = false,
             daemonUid = -1,
             daemonPid = -1,
+            daemonVersionCode = -1,
             message = "后台监听进程已退出，需重新激活"
         )
     }
@@ -143,6 +154,11 @@ class AdbDaemonClipboardBridge(
         }
 
         override fun onStatusChanged(active: Boolean, message: String?) {
+            if (!message.isNullOrBlank() &&
+                (message.contains("失败") || message.contains("超过") || message.contains("异常"))
+            ) {
+                AppLogger.warn(TAG, "Privileged daemon status: $message")
+            }
             val cur = _status.value
             val effectiveActive = active && monitoringEnabled && isDaemonBinderAlive()
             _status.value = cur.copy(
@@ -165,6 +181,9 @@ class AdbDaemonClipboardBridge(
 
     fun isDaemonBinderAlive(): Boolean =
         runCatching { linkedDaemonBinder?.isBinderAlive == true }.getOrDefault(false)
+
+    fun isDaemonVersionCurrent(): Boolean =
+        isDaemonBinderAlive() && currentDaemonVersionCode == BuildConfig.VERSION_CODE
 
     fun getOrCreateReattachToken(): String {
         val existing = prefs.getString(KEY_REATTACH_TOKEN, null)?.takeIf { it.length >= 32 }
@@ -202,6 +221,7 @@ class AdbDaemonClipboardBridge(
             linkedDaemonBinder = monitorBinder
             monitorService = iface
             currentDaemonPid = daemonPid
+            currentDaemonVersionCode = appVersionCode
             monitoringEnabled = startMonitoringNow
         }
 
@@ -233,6 +253,7 @@ class AdbDaemonClipboardBridge(
             monitorActive = false,
             daemonUid = daemonUid,
             daemonPid = daemonPid,
+            daemonVersionCode = appVersionCode,
             launchSource = launchSource,
             message = if (startMonitoringNow) "正在激活$sourceLabel 后台监听..." else "守护进程在线（当前未启用）"
         )
@@ -337,6 +358,7 @@ class AdbDaemonClipboardBridge(
             linkedDaemonBinder = null
             monitorService = null
             currentDaemonPid = -1
+            currentDaemonVersionCode = -1
             s
         }
         _status.value = _status.value.copy(
@@ -344,6 +366,7 @@ class AdbDaemonClipboardBridge(
             monitorActive = false,
             daemonUid = -1,
             daemonPid = -1,
+            daemonVersionCode = -1,
             message = "后台监听服务已停止"
         )
         if (svc != null) {
