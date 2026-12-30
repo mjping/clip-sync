@@ -2,7 +2,11 @@ package com.clipsync.app.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.content.pm.SigningInfo
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.clipsync.app.BuildConfig
@@ -110,7 +114,8 @@ data class UpdateSourceCandidate(
  * 下载完成后执行 SHA-256 完整性校验，再通过 FileProvider 调起系统安装器完成覆盖升级。
  */
 class AppUpdateManager(
-    private val githubDownloadBase: String = DEFAULT_GITHUB_DOWNLOAD_BASE
+    private val githubDownloadBase: String = DEFAULT_GITHUB_DOWNLOAD_BASE,
+    private val apkIntegrityVerifier: ((Context, File) -> Result<Unit>)? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -183,12 +188,18 @@ class AppUpdateManager(
                     }
                     val androidAsset = manifest.android
                     val remoteCode = androidAsset?.versionCode ?: 0
+                    val expectedSha = androidAsset?.sha256?.trim()?.lowercase()?.ifBlank { null }
                     val available = isRemoteVersionNewer(
                         remoteVersion = remoteVersion,
                         remoteVersionCode = remoteCode,
                         localVersion = currentVersion,
                         localVersionCode = currentVersionCode
                     )
+                    if (candidate.viaRelay && available && !isValidSha256Hex(expectedSha)) {
+                        lastError = "中转更新清单缺少有效的 SHA-256 校验值"
+                        AppLogger.warn("AppUpdate", "Relay manifest missing valid sha256; falling back to next source")
+                        return@use
+                    }
                     AppLogger.info(
                         "AppUpdate",
                         "check ok via ${if (candidate.viaRelay) "relay" else "github"}: latest=$remoteVersion available=$available"
@@ -202,7 +213,7 @@ class AppUpdateManager(
                         releaseNotes = manifest.notes.trim().ifBlank { null },
                         apkFileName = androidAsset?.fileName?.trim()?.ifBlank { DEFAULT_APK_FILE_NAME }
                             ?: DEFAULT_APK_FILE_NAME,
-                        expectedSha256 = androidAsset?.sha256?.trim()?.lowercase()?.ifBlank { null },
+                        expectedSha256 = expectedSha,
                         sizeBytes = androidAsset?.sizeBytes ?: 0L,
                         sourceBaseUrl = candidate.baseUrl,
                         viaRelay = candidate.viaRelay
@@ -223,7 +234,7 @@ class AppUpdateManager(
     }
 
     /**
-     * 下载目标 APK 并执行 SHA-256 完整性校验，成功后返回本地缓存文件。
+     * 下载目标 APK 并执行 SHA-256、体积及包名/签名证书校验，成功后返回本地缓存文件。
      */
     suspend fun downloadAndVerifyApk(
         context: Context,
@@ -232,6 +243,12 @@ class AppUpdateManager(
         effectiveRelayToken: String? = null,
         onProgress: (percent: Int, downloadedBytes: Long, totalBytes: Long, viaRelay: Boolean) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
+        val expectedSha = check.expectedSha256?.trim()?.lowercase()
+        if (!isValidSha256Hex(expectedSha)) {
+            AppLogger.warn("AppUpdate", "Refused update download: missing or invalid expectedSha256")
+            return@withContext Result.failure(IllegalStateException("更新清单缺少有效的 SHA-256 校验值，已拒绝下载"))
+        }
+
         val fileName = sanitizeApkFileName(check.apkFileName)
         val candidates = buildOrderedDownloadSources(check.sourceBaseUrl, effectiveRelayUrl, githubDownloadBase)
 
@@ -263,7 +280,8 @@ class AppUpdateManager(
                         lastErr = "响应体为空"
                         return@use
                     }
-                    val totalBytes = body.contentLength().takeIf { it > 0L } ?: check.sizeBytes
+                    val headerContentLength = body.contentLength()
+                    val totalBytes = headerContentLength.takeIf { it > 0L } ?: check.sizeBytes
                     val digest = MessageDigest.getInstance("SHA-256")
                     var downloaded = 0L
                     var lastReportedPct = -1
@@ -302,9 +320,28 @@ class AppUpdateManager(
                         return@use
                     }
 
+                    if (headerContentLength > 0L && downloaded != headerContentLength) {
+                        partFile.delete()
+                        lastErr = "安装包下载不完整"
+                        AppLogger.warn(
+                            "AppUpdate",
+                            "content-length mismatch from $downloadUrl: downloaded=$downloaded header=$headerContentLength"
+                        )
+                        return@use
+                    }
+
+                    if (check.sizeBytes > 0L && downloaded != check.sizeBytes) {
+                        partFile.delete()
+                        lastErr = "安装包大小与更新清单不一致"
+                        AppLogger.warn(
+                            "AppUpdate",
+                            "size mismatch from $downloadUrl: downloaded=$downloaded expected=${check.sizeBytes}"
+                        )
+                        return@use
+                    }
+
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                    val expectedSha = check.expectedSha256?.trim()?.lowercase()
-                    if (!expectedSha.isNullOrBlank() && actualSha != expectedSha) {
+                    if (actualSha != expectedSha) {
                         partFile.delete()
                         lastErr = "安装包 SHA-256 校验不一致"
                         AppLogger.warn("AppUpdate", "sha mismatch from $downloadUrl: actual=$actualSha expected=$expectedSha")
@@ -316,6 +353,16 @@ class AppUpdateManager(
                         partFile.copyTo(targetFile, overwrite = true)
                         partFile.delete()
                     }
+
+                    val verifyRes = verifyApkPackageAndSignature(context, targetFile)
+                    if (verifyRes.isFailure) {
+                        targetFile.delete()
+                        val verifyMsg = verifyRes.exceptionOrNull()?.message ?: "安装包签名校验失败，已阻止安装"
+                        lastErr = verifyMsg
+                        AppLogger.warn("AppUpdate", "APK package/signature verification failed from $downloadUrl: $verifyMsg")
+                        return@use
+                    }
+
                     onProgress(100, downloaded, totalBytes.coerceAtLeast(downloaded), candidate.viaRelay)
                     return@withContext Result.success(targetFile)
                 }
@@ -336,8 +383,19 @@ class AppUpdateManager(
     fun buildUnknownSourcesSettingsIntent(context: Context): Intent =
         Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
 
-    /** 通过 FileProvider 构造调起系统 APK 安装器的 Intent。 */
+    /** 校验待安装 APK 的包名、版本号（防降级）及签名证书与当前应用一致。 */
+    fun verifyApkPackageAndSignature(context: Context, apkFile: File): Result<Unit> {
+        apkIntegrityVerifier?.let { return it(context, apkFile) }
+        return verifyDownloadedApkPackageAndSignature(context, apkFile)
+    }
+
+    /** 复核 APK 包名与签名后，通过 FileProvider 构造调起系统 APK 安装器的 Intent。 */
     fun buildInstallIntent(context: Context, apkFile: File): Intent {
+        val verifyRes = verifyApkPackageAndSignature(context, apkFile)
+        if (verifyRes.isFailure) {
+            runCatching { apkFile.delete() }
+            throw SecurityException(verifyRes.exceptionOrNull()?.message ?: "安装包签名校验失败，已阻止安装")
+        }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
         return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
@@ -472,6 +530,85 @@ class AppUpdateManager(
                 cleaned
             } else {
                 DEFAULT_APK_FILE_NAME
+            }
+        }
+
+        /** 校验是否为合法的 64 位十六进制 SHA-256 摘要。 */
+        fun isValidSha256Hex(raw: String?): Boolean {
+            val s = raw?.trim().orEmpty()
+            return s.length == 64 && s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        }
+
+        /** 校验待安装 APK 签名证书集合与当前已安装应用签名集合是否完全一致且非空。 */
+        internal fun areSignerDigestsTrusted(
+            apkSignerDigests: Set<String>,
+            installedSignerDigests: Set<String>
+        ): Boolean = apkSignerDigests.isNotEmpty() &&
+            installedSignerDigests.isNotEmpty() &&
+            apkSignerDigests == installedSignerDigests
+
+        internal fun verifyDownloadedApkPackageAndSignature(context: Context, apkFile: File): Result<Unit> {
+            if (!apkFile.isFile || apkFile.length() <= 0L) {
+                return Result.failure(IllegalStateException("安装包文件不存在或为空"))
+            }
+            val pm = context.packageManager
+            val archiveInfo = getPackageArchiveInfoWithSigning(pm, apkFile.absolutePath)
+                ?: return Result.failure(IllegalStateException("安装包解析失败，文件可能已损坏"))
+
+            if (archiveInfo.packageName != context.packageName) {
+                return Result.failure(IllegalStateException("安装包应用标识不匹配，已阻止安装"))
+            }
+
+            val installedInfo = getInstalledPackageInfoWithSigning(pm, context.packageName)
+                ?: return Result.failure(IllegalStateException("无法读取当前应用签名信息，已阻止安装"))
+
+            if (archiveInfo.longVersionCode < installedInfo.longVersionCode) {
+                return Result.failure(IllegalStateException("安装包版本低于当前已安装版本，已阻止安装"))
+            }
+
+            val apkDigests = extractSigningCertSha256Set(archiveInfo.signingInfo)
+            val installedDigests = extractSigningCertSha256Set(installedInfo.signingInfo)
+            if (!areSignerDigestsTrusted(apkDigests, installedDigests)) {
+                return Result.failure(IllegalStateException("安装包签名校验失败，已阻止安装"))
+            }
+            return Result.success(Unit)
+        }
+
+        private fun getPackageArchiveInfoWithSigning(pm: PackageManager, apkPath: String): PackageInfo? {
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageArchiveInfo(
+                        apkPath,
+                        PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
+                }
+            }.getOrNull()
+        }
+
+        private fun getInstalledPackageInfoWithSigning(pm: PackageManager, packageName: String): PackageInfo? {
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(
+                        packageName,
+                        PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                }
+            }.getOrNull()
+        }
+
+        private fun extractSigningCertSha256Set(signingInfo: SigningInfo?): Set<String> {
+            val signers = signingInfo?.apkContentsSigners ?: return emptySet()
+            if (signers.isEmpty()) return emptySet()
+            val md = MessageDigest.getInstance("SHA-256")
+            return signers.mapTo(LinkedHashSet(signers.size)) { sig ->
+                md.reset()
+                md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
             }
         }
 

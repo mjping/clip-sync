@@ -11,6 +11,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.clipboard.LocalCapturedClip
 import com.clipsync.app.crypto.SyncCrypto
+import com.clipsync.app.data.AppLogger
 import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.LocalFileSource
 import com.clipsync.app.databinding.BottomSheetShareTargetPickerBinding
@@ -37,17 +38,38 @@ class ShareReceiveActivity : AppCompatActivity() {
             return
         }
 
-        if (intent?.action == Intent.ACTION_SEND) {
-            val type = intent.type.orEmpty().lowercase()
-            val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        val incoming = runCatching {
+            if (intent?.action != Intent.ACTION_SEND) {
+                null
             } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                val type = intent.type.orEmpty().lowercase()
+                val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<android.os.Parcelable>(Intent.EXTRA_STREAM) as? Uri
+                }
+                val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+                Triple(type, streamUri, text)
+            }
+        }.onFailure { err ->
+            AppLogger.warn("ShareReceive", "Rejected malformed share intent: ${err.message}", err)
+            Toast.makeText(this, "无效的分享内容", Toast.LENGTH_SHORT).show()
+        }.getOrNull()
+
+        if (incoming != null) {
+            val (type, streamUri, text) = incoming
+            if (streamUri != null && !validateIncomingShareUri(streamUri, packageName)) {
+                AppLogger.warn(
+                    "ShareReceive",
+                    "Blocked unsafe share URI: scheme=${streamUri.scheme}, authority=${streamUri.authority}"
+                )
+                Toast.makeText(this, "不支持该来源的文件分享", Toast.LENGTH_SHORT).show()
+                finish()
+                return
             }
 
             if (streamUri == null && type.startsWith("text/")) {
-                val text = intent.getStringExtra(Intent.EXTRA_TEXT)
                 if (!text.isNullOrEmpty()) {
                     val bytes = text.toByteArray(Charsets.UTF_8)
                     if (bytes.size <= ProtocolConstants.MAX_TEXT_BYTES) {
@@ -177,5 +199,27 @@ class ShareReceiveActivity : AppCompatActivity() {
         pendingSourceForPicker?.closeQuietly()
         pendingSourceForPicker = null
         super.onDestroy()
+    }
+
+    companion object {
+        /**
+         * 校验外部分享传入的 URI，仅接受第三方 `content://` 来源，
+         * 阻止 `file://` 私有路径访问以及指向本应用自身 Provider（含 `userId@authority` 形式）的反射读取。
+         */
+        fun validateIncomingShareUri(uri: Uri, ownPackageName: String): Boolean =
+            isSafeShareUriParts(uri.scheme, uri.authority, ownPackageName)
+
+        internal fun isSafeShareUriParts(scheme: String?, authority: String?, ownPackageName: String): Boolean {
+            if (!"content".equals(scheme?.trim(), ignoreCase = true)) return false
+            val rawAuthority = authority?.trim().orEmpty()
+            if (rawAuthority.isEmpty()) return false
+            val hostAuthority = rawAuthority.substringAfterLast('@').trim()
+            if (hostAuthority.isEmpty()) return false
+            val pkg = ownPackageName.trim()
+            if (pkg.isEmpty()) return false
+            if (hostAuthority.equals(pkg, ignoreCase = true)) return false
+            if (hostAuthority.startsWith("$pkg.", ignoreCase = true)) return false
+            return true
+        }
     }
 }

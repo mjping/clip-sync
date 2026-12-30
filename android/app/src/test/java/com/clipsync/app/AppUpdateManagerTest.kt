@@ -1,7 +1,9 @@
 package com.clipsync.app
 
+import android.content.ContextWrapper
 import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.update.AppUpdateManager
+import com.clipsync.app.update.UpdateCheckResult
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,10 +12,13 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.nio.file.Files
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
@@ -248,5 +253,138 @@ class AppUpdateManagerTest {
     fun downloadTimeouts_accommodateRelayColdCacheFetch() {
         assertTrue(AppUpdateManager.DOWNLOAD_READ_TIMEOUT_SECONDS >= 180L)
         assertTrue(AppUpdateManager.DOWNLOAD_CONNECT_TIMEOUT_SECONDS >= 12L)
+    }
+
+    @Test
+    fun sha256AndSignerDigestHelpers_enforceStrictChecks() {
+        val validSha = SyncCrypto.sha256Hex("apk-bytes".toByteArray())
+        assertTrue(AppUpdateManager.isValidSha256Hex(validSha))
+        assertFalse(AppUpdateManager.isValidSha256Hex(null))
+        assertFalse(AppUpdateManager.isValidSha256Hex(""))
+        assertFalse(AppUpdateManager.isValidSha256Hex("abcd"))
+        assertFalse(AppUpdateManager.isValidSha256Hex("g".repeat(64)))
+
+        assertTrue(AppUpdateManager.areSignerDigestsTrusted(setOf(validSha), setOf(validSha)))
+        assertFalse(AppUpdateManager.areSignerDigestsTrusted(emptySet(), setOf(validSha)))
+        assertFalse(AppUpdateManager.areSignerDigestsTrusted(setOf(validSha), emptySet()))
+        assertFalse(AppUpdateManager.areSignerDigestsTrusted(setOf(validSha), setOf("0".repeat(64))))
+    }
+
+    @Test
+    fun checkForUpdate_fallsBackToGithubWhenRelayManifestMissingSha256() = runBlocking {
+        val validSha = SyncCrypto.sha256Hex("official-apk".toByteArray())
+        val relayBadManifest = """{"version":"99.0.0","notes":"tampered","android":{"versionCode":990000,"sha256":""}}"""
+        val githubGoodManifest = """{"version":"99.0.0","notes":"official","android":{"versionCode":990000,"sha256":"$validSha","sizeBytes":12}}"""
+
+        withStubHttpServer({ path, _ ->
+            if (path == "/updates/latest.json") Pair(200, relayBadManifest)
+            else Pair(200, githubGoodManifest)
+        }) { port ->
+            val manager = AppUpdateManager(githubDownloadBase = "http://127.0.0.1:$port/github/")
+            val res = runBlocking { manager.checkForUpdate("ws://127.0.0.1:$port/ws", null) }
+            assertTrue(res.isAvailable)
+            assertFalse(res.viaRelay)
+            assertEquals(validSha, res.expectedSha256)
+            assertEquals("official", res.releaseNotes)
+        }
+    }
+
+    @Test
+    fun downloadAndVerifyApk_rejectsMissingSha256AndFallsBackOnMismatchOrBadSignature() = runBlocking {
+        val tempDir = Files.createTempDirectory("clipsync-update-test").toFile()
+        val fakeContext = object : ContextWrapper(null) {
+            override fun getCacheDir(): File = tempDir
+        }
+        try {
+            val goodBytes = "valid-signed-apk-content".toByteArray()
+            val goodSha = SyncCrypto.sha256Hex(goodBytes)
+
+            // 1. 缺失 expectedSha256 必须直接拒绝，不发起下载
+            val missingShaManager = AppUpdateManager(
+                githubDownloadBase = "http://127.0.0.1:1/",
+                apkIntegrityVerifier = { _, _ -> Result.success(Unit) }
+            )
+            val missingShaRes = missingShaManager.downloadAndVerifyApk(
+                context = fakeContext,
+                check = UpdateCheckResult(
+                    isAvailable = true,
+                    currentVersion = "2.2.11",
+                    currentVersionCode = 20211,
+                    latestVersion = "2.2.12",
+                    expectedSha256 = null,
+                    sizeBytes = goodBytes.size.toLong()
+                ),
+                effectiveRelayUrl = null
+            ) { _, _, _, _ -> }
+            assertTrue(missingShaRes.isFailure)
+
+            // 2. 中转源返回篡改包时拦截并自动回退 GitHub；同时测试签名校验拦截并清理恶意文件
+            val verifyCalls = AtomicInteger(0)
+            withStubHttpServer({ path, _ ->
+                if (path == "/updates/ClipSync-Android.apk") {
+                    Pair(200, "tampered-relay-payload!!")
+                } else {
+                    Pair(200, String(goodBytes, Charsets.UTF_8))
+                }
+            }) { port ->
+                val fallbackManager = AppUpdateManager(
+                    githubDownloadBase = "http://127.0.0.1:$port/github/",
+                    apkIntegrityVerifier = { _, _ ->
+                        verifyCalls.incrementAndGet()
+                        Result.success(Unit)
+                    }
+                )
+                val check = UpdateCheckResult(
+                    isAvailable = true,
+                    currentVersion = "2.2.11",
+                    currentVersionCode = 20211,
+                    latestVersion = "2.2.12",
+                    expectedSha256 = goodSha,
+                    sizeBytes = goodBytes.size.toLong(),
+                    sourceBaseUrl = "http://127.0.0.1:$port/updates/",
+                    viaRelay = true
+                )
+                val okRes = runBlocking {
+                    fallbackManager.downloadAndVerifyApk(
+                        context = fakeContext,
+                        check = check,
+                        effectiveRelayUrl = "ws://127.0.0.1:$port/ws"
+                    ) { _, _, _, _ -> }
+                }
+                assertTrue(okRes.isSuccess)
+                assertEquals(1, verifyCalls.get())
+                assertTrue(okRes.getOrThrow().exists())
+
+                // 3. 即使 SHA-256 匹配，签名校验失败也必须拒绝并删除下载文件
+                val badSigManager = AppUpdateManager(
+                    githubDownloadBase = "http://127.0.0.1:$port/github/",
+                    apkIntegrityVerifier = { _, _ -> Result.failure(IllegalStateException("安装包签名校验失败，已阻止安装")) }
+                )
+                val badSigRes = runBlocking {
+                    badSigManager.downloadAndVerifyApk(
+                        context = fakeContext,
+                        check = check,
+                        effectiveRelayUrl = "ws://127.0.0.1:$port/ws"
+                    ) { _, _, _, _ -> }
+                }
+                assertTrue(badSigRes.isFailure)
+                assertTrue(badSigRes.exceptionOrNull()?.message?.contains("签名校验失败") == true)
+                val remainingApks = File(tempDir, "updates").listFiles()?.filter { it.extension == "apk" }.orEmpty()
+                assertTrue(remainingApks.isEmpty())
+
+                // 4. 下载字节数与清单 sizeBytes 不一致时必须拒绝
+                val wrongSizeCheck = check.copy(sizeBytes = goodBytes.size.toLong() + 10L)
+                val wrongSizeRes = runBlocking {
+                    fallbackManager.downloadAndVerifyApk(
+                        context = fakeContext,
+                        check = wrongSizeCheck,
+                        effectiveRelayUrl = null
+                    ) { _, _, _, _ -> }
+                }
+                assertTrue(wrongSizeRes.isFailure)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

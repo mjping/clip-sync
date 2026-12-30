@@ -69,6 +69,68 @@ object RelayUrlNormalizer {
         return Result.success("$scheme://$formattedAuthority$path$query")
     }
 
+    /**
+     * 校验并将局域网电脑直连地址（`IP:端口`、`[IPv6]:端口`、`主机名:端口` 或 `ws://`/`wss://` URL）
+     * 规范化为可安全传给 OkHttp 的 WebSocket URL。
+     */
+    fun normalizeLanWsUrl(raw: String?): Result<String> {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            return Result.failure(IllegalArgumentException("局域网地址不能为空"))
+        }
+        if (trimmed.any { it.isWhitespace() || it.isISOControl() }) {
+            return Result.failure(IllegalArgumentException("局域网地址不能包含空格或控制字符"))
+        }
+
+        val schemeIdx = trimmed.indexOf("://")
+        val explicitScheme: String?
+        val rest: String
+        if (schemeIdx >= 0) {
+            explicitScheme = when (trimmed.substring(0, schemeIdx).lowercase()) {
+                "ws" -> "ws"
+                "wss" -> "wss"
+                else -> return Result.failure(
+                    IllegalArgumentException("局域网地址请填写 IP:端口（如 192.168.1.10:19527）或 ws:// 地址")
+                )
+            }
+            rest = trimmed.substring(schemeIdx + 3)
+        } else {
+            explicitScheme = null
+            rest = trimmed
+        }
+
+        val withoutHash = rest.substringBefore('#')
+        val pathStart = withoutHash.indexOfFirst { it == '/' || it == '?' }
+        val authority = if (pathStart >= 0) withoutHash.substring(0, pathStart) else withoutHash
+        val pathAndQuery = if (pathStart >= 0) withoutHash.substring(pathStart) else ""
+
+        if (authority.isEmpty() || authority.contains('@')) {
+            return Result.failure(IllegalArgumentException("局域网地址格式不正确，请填写 IP:端口（如 192.168.1.10:19527）"))
+        }
+
+        val parsed = parseAuthority(authority).getOrElse { return Result.failure(it) }
+        if (explicitScheme == null && parsed.port == null) {
+            return Result.failure(IllegalArgumentException("局域网地址请包含端口号（如 192.168.1.10:19527）"))
+        }
+
+        val scheme = explicitScheme ?: "ws"
+        val includePort = parsed.port != null &&
+            !((scheme == "ws" && parsed.port == 80) || (scheme == "wss" && parsed.port == 443))
+        val formattedAuthority = if (includePort) "${parsed.host}:${parsed.port}" else parsed.host
+
+        val qIdx = pathAndQuery.indexOf('?')
+        val rawPath = if (qIdx >= 0) pathAndQuery.substring(0, qIdx) else pathAndQuery
+        val query = if (qIdx >= 0) pathAndQuery.substring(qIdx) else ""
+
+        val path = when {
+            rawPath.isEmpty() || rawPath == "/" -> DEFAULT_PATH
+            rawPath.startsWith("/") -> rawPath
+            else -> "/$rawPath"
+        }
+
+        return Result.success("$scheme://$formattedAuthority$path$query")
+    }
+
     private data class ParsedAuthority(
         val host: String,
         val port: Int?,
@@ -175,18 +237,33 @@ object RelayUrlNormalizer {
     }
 
     private fun isValidIpv6Literal(s: String): Boolean {
-        if (!s.contains(':')) return false
+        if (s.isEmpty() || !s.contains(':')) return false
         if (s.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' && it != ':' && it != '.' }) return false
-        val doubleColonCount = s.windowed(2).count { it == "::" }
-        if (doubleColonCount > 1) return false
         if (s.contains(":::")) return false
-        val groups = s.split(':').filter { it.isNotEmpty() }
-        if (doubleColonCount == 0 && groups.size != 8) return false
-        if (doubleColonCount == 1 && groups.size >= 8) return false
-        return groups.all { g ->
-            (g.length in 1..4 && g.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) ||
-                isValidStrictIpv4(g)
+        if ((s.startsWith(':') && !s.startsWith("::")) || (s.endsWith(':') && !s.endsWith("::"))) return false
+
+        val halves = s.split("::")
+        if (halves.size > 2) return false
+
+        val leftParts = if (halves[0].isEmpty()) emptyList() else halves[0].split(':')
+        val rightParts = if (halves.size == 2 && halves[1].isNotEmpty()) halves[1].split(':') else emptyList()
+        if (leftParts.any { it.isEmpty() } || rightParts.any { it.isEmpty() }) return false
+
+        val allParts = leftParts + rightParts
+        var groupCount = 0
+        for ((index, part) in allParts.withIndex()) {
+            if (part.contains('.')) {
+                if (index != allParts.lastIndex || !isValidStrictIpv4(part)) return false
+                groupCount += 2
+            } else {
+                if (part.length !in 1..4 || part.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) {
+                    return false
+                }
+                groupCount += 1
+            }
         }
+
+        return if (halves.size == 1) groupCount == 8 else groupCount < 8
     }
 
     private fun isValidHostname(host: String): Boolean {

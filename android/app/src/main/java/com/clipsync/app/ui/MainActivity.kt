@@ -2331,6 +2331,20 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         }
+        if (updated.lanHint.isNotBlank()) {
+            val normalizedLan = RelayUrlNormalizer.normalizeLanWsUrl(updated.lanHint)
+            if (normalizedLan.isFailure) {
+                val msg = normalizedLan.exceptionOrNull()?.message ?: "局域网地址格式不正确，请填写 IP:端口"
+                if (!advancedSettingsExpanded) {
+                    advancedSettingsExpanded = true
+                    binding.layoutAdvancedSettings.visibility = View.VISIBLE
+                    binding.ivAdvancedChevron.rotation = 180f
+                }
+                binding.etLanHint.requestFocus()
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
 
         lifecycleScope.launch {
             val ran = app.syncEngine.runRoomSwitchExclusive("正在保存设置并重新连接...") {
@@ -2695,11 +2709,11 @@ class MainActivity : AppCompatActivity() {
                 res.onSuccess { apkFile ->
                     downloadedUpdateApk = apkFile
                     binding.progressAppUpdate.visibility = View.GONE
-                    binding.tvUpdateStatus.text = "v$ver 已下载并通过 SHA-256 校验，点击下方按钮立即安装"
+                    binding.tvUpdateStatus.text = "v$ver 已下载并通过完整性与签名校验，点击下方按钮立即安装"
                     applyUpdateButtonStyle(text = "立即安装 v$ver", enabled = true, emphasized = true)
                     activeUpdateSheetBinding?.let { sb ->
                         sb.layoutUpdateSheetProgress.visibility = View.VISIBLE
-                        sb.tvUpdateSheetProgressLabel.text = "v$ver 已下载并通过 SHA-256 校验"
+                        sb.tvUpdateSheetProgressLabel.text = "v$ver 已下载并通过完整性与签名校验"
                         sb.tvUpdateSheetProgressPct.text = "100%"
                         sb.progressUpdateSheet.progress = 100
                         sb.btnUpdateSheetAction.isEnabled = true
@@ -2770,6 +2784,16 @@ class MainActivity : AppCompatActivity() {
         runCatching {
             startActivity(appUpdateManager.buildInstallIntent(this, apkFile))
         }.onFailure { err ->
+            if (err is SecurityException || !apkFile.exists()) {
+                downloadedUpdateApk = null
+                val ver = latestUpdateCheck?.latestVersion
+                binding.tvUpdateStatus.text = err.message ?: "安装包校验未通过，请重新下载"
+                applyUpdateButtonStyle(
+                    text = if (!ver.isNullOrBlank()) "重新下载 v$ver" else "检查更新",
+                    enabled = true,
+                    emphasized = !ver.isNullOrBlank()
+                )
+            }
             Toast.makeText(this, "无法拉起系统安装器：${err.message}", Toast.LENGTH_LONG).show()
         }
     }

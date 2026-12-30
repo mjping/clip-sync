@@ -32,6 +32,7 @@ import com.clipsync.app.protocol.RoomMetaMessage
 import com.clipsync.app.protocol.RoomMetaResultMessage
 import com.clipsync.app.protocol.RoomsListMessage
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -86,7 +87,11 @@ class ManagedWsClient(
     private val onDeleteItemReceived: (DeleteItemMessage) -> Unit = {}
 ) {
     private val backoffSec = intArrayOf(1, 2, 4, 8, 15, 30)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        AppLogger.error("WsClient", "Unhandled exception in WebSocket loop ($endpointUrl)", throwable)
+        setState(WsClientState.Disconnected, throwable.message ?: "连接异常")
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val reassembler = ChunkReassembler()
     private val pingSeq = AtomicLong(0)
     private val pendingPongs = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
@@ -316,7 +321,12 @@ class ManagedWsClient(
 
             val transportTag = if (isLanDirect) "LAN" else "Relay"
             AppLogger.info("WsClient", "Connecting ($transportTag) to $endpointUrl (attempt=$attempt)")
-            val request = Request.Builder().url(endpointUrl).build()
+            val request = runCatching { Request.Builder().url(endpointUrl).build() }.getOrElse { err ->
+                AppLogger.error("WsClient", "Invalid WebSocket URL ($transportTag): '$endpointUrl'", err)
+                currentSessionDone = null
+                setState(WsClientState.Disconnected, "连接地址格式无效")
+                return
+            }
             val ws = okHttp.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (sessionDone.isCompleted) {

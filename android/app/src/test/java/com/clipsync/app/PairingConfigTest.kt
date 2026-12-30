@@ -1,10 +1,19 @@
 package com.clipsync.app
 
+import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.AppConfig
 import com.clipsync.app.protocol.PairingInfo
+import com.clipsync.app.protocol.RelayUrlNormalizer
+import com.clipsync.app.transport.ManagedWsClient
+import com.clipsync.app.transport.WsClientState
+import com.clipsync.app.ui.ShareReceiveActivity
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class PairingConfigTest {
     private val current = AppConfig(
@@ -82,6 +91,86 @@ class PairingConfigTest {
         }
         assertThrows(IllegalArgumentException::class.java) {
             current.withScannedPairing(PairingInfo("changed1", "invalid url", null, null))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            current.withScannedPairing(PairingInfo("changed1", null, null, "http://192.168.1.5:19527"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            current.withScannedPairing(PairingInfo("changed1", null, null, "192.168.1.5:99999"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            current.withScannedPairing(PairingInfo("changed1", null, null, "192.168.1.5 : 19527"))
+        }
+    }
+
+    @Test
+    fun normalizeLanWsUrl_validatesAndNormalizesLanEndpoints() {
+        assertEquals("ws://192.168.1.10:19527/ws", RelayUrlNormalizer.normalizeLanWsUrl("192.168.1.10:19527").getOrThrow())
+        assertEquals("ws://[::1]:19527/ws", RelayUrlNormalizer.normalizeLanWsUrl("[::1]:19527").getOrThrow())
+        assertEquals("ws://0:0:0:0:0:ffff:192.168.1.1:19527/ws".replace("0:0:0:0:0:ffff:192.168.1.1", "[0:0:0:0:0:ffff:192.168.1.1]"),
+            RelayUrlNormalizer.normalizeLanWsUrl("[0:0:0:0:0:ffff:192.168.1.1]:19527").getOrThrow())
+        assertEquals("ws://my-pc.local:19527/ws", RelayUrlNormalizer.normalizeLanWsUrl("ws://my-pc.local:19527").getOrThrow())
+        assertEquals("wss://192.168.1.10:19527/custom", RelayUrlNormalizer.normalizeLanWsUrl("wss://192.168.1.10:19527/custom").getOrThrow())
+
+        assertTrue(RelayUrlNormalizer.normalizeLanWsUrl("").isFailure)
+        assertTrue(RelayUrlNormalizer.normalizeLanWsUrl("192.168.1.10").isFailure)
+        assertTrue(RelayUrlNormalizer.normalizeLanWsUrl("http://192.168.1.10:19527").isFailure)
+        assertTrue(RelayUrlNormalizer.normalizeLanWsUrl("192.168.1.10:70000").isFailure)
+        assertTrue(RelayUrlNormalizer.normalizeLanWsUrl("192.168.1.10 :19527").isFailure)
+        assertTrue(RelayUrlNormalizer.normalizeLanWsUrl("[:1::2]:19527").isFailure)
+        assertTrue(RelayUrlNormalizer.normalizeLanWsUrl("[1.2.3.4::1]:19527").isFailure)
+    }
+
+    @Test
+    fun shareUriValidation_blocksFileSchemeAndOwnProviders() {
+        val pkg = "com.clipsync.app"
+        assertTrue(ShareReceiveActivity.isSafeShareUriParts("content", "com.android.providers.media.documents", pkg))
+        assertTrue(ShareReceiveActivity.isSafeShareUriParts("content", "com.tencent.mm.external.fileprovider", pkg))
+        assertTrue(ShareReceiveActivity.isSafeShareUriParts("content", "com.clipsync.appother.provider", pkg))
+
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("file", "", pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("file", null, pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("android.resource", pkg, pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("content", null, pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("content", "", pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("content", pkg, pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("content", "$pkg.fileprovider", pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("content", "COM.CLIPSYNC.APP.FILEPROVIDER", pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("content", "0@$pkg.fileprovider", pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("content", "10@$pkg.privileged", pkg))
+        assertFalse(ShareReceiveActivity.isSafeShareUriParts("content", "$pkg.shizuku", pkg))
+    }
+
+    @Test
+    fun managedWsClient_handlesInvalidEndpointUrlWithoutCrashing() {
+        val disconnectedLatch = CountDownLatch(1)
+        var capturedError = ""
+        val client = ManagedWsClient(
+            endpointUrl = "ws://192.168.1.5:99999/ws",
+            keys = SyncCrypto.deriveKeys("12345678"),
+            deviceId = "and-test0001",
+            deviceName = "TestPhone",
+            isLanDirect = true,
+            relayToken = null,
+            getLatestLocalMeta = { Pair(null, 0L) },
+            onStateChanged = { state, err ->
+                if (state == WsClientState.Disconnected && err.isNotBlank()) {
+                    capturedError = err
+                    disconnectedLatch.countDown()
+                }
+            },
+            onPeersChanged = {},
+            onAuthenticated = {},
+            onEnvelopeReceived = {},
+            onAckReceived = {}
+        )
+        try {
+            client.start()
+            assertTrue(disconnectedLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(WsClientState.Disconnected, client.state)
+            assertTrue(capturedError.isNotBlank())
+        } finally {
+            client.stop()
         }
     }
 }

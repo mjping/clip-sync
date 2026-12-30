@@ -31,6 +31,7 @@ import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import com.clipsync.app.protocol.PullLatestMessage
+import com.clipsync.app.protocol.RelayUrlNormalizer
 import com.clipsync.app.protocol.RoomNameGenerator
 import com.clipsync.app.service.FileTransferNotifier
 import kotlinx.coroutines.CompletableDeferred
@@ -1288,10 +1289,14 @@ class HybridSyncEngine(
     }
 
     private fun ensureLanClient(hostPort: String, derived: DerivedKeys, config: AppConfig) {
-        if (lanClients.containsKey(hostPort)) return
-        val wsUrl = if (hostPort.startsWith("ws://") || hostPort.startsWith("wss://")) hostPort else "ws://$hostPort/ws"
+        val trimmed = hostPort.trim()
+        if (trimmed.isEmpty() || lanClients.containsKey(trimmed)) return
+        val wsUrl = RelayUrlNormalizer.normalizeLanWsUrl(trimmed).getOrElse { err ->
+            AppLogger.warn("SyncEngine", "Ignoring invalid LAN endpoint '$trimmed': ${err.message}")
+            return
+        }
         val client = createManagedClient(wsUrl, derived, config, isLanDirect = true)
-        if (lanClients.putIfAbsent(hostPort, client) == null) {
+        if (lanClients.putIfAbsent(trimmed, client) == null) {
             client.start()
         } else {
             client.stop()
@@ -1391,7 +1396,9 @@ class HybridSyncEngine(
         val channels = ArrayList<StreamTransportChannel>()
         for ((ep, client) in lanClients) {
             if (!client.isReady) continue
-            val wsUrl = if (ep.startsWith("ws://") || ep.startsWith("wss://")) ep else "ws://$ep/ws"
+            val wsUrl = RelayUrlNormalizer.normalizeLanWsUrl(ep).getOrElse {
+                if (ep.startsWith("ws://") || ep.startsWith("wss://")) ep else "ws://$ep/ws"
+            }
             val peerIds = client.peers.map { it.deviceId }.ifEmpty { listOf("lan-host") }
             channels.add(
                 StreamTransportChannel(

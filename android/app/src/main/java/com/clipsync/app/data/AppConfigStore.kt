@@ -163,6 +163,8 @@ data class AppConfig(
     fun withScannedPairing(info: PairingInfo): AppConfig {
         val relay = info.relayUrl.orEmpty()
         if (relay.isNotBlank()) RelayUrlNormalizer.normalize(relay).getOrThrow()
+        val lan = info.lanEndpoint?.trim().orEmpty()
+        if (lan.isNotBlank()) RelayUrlNormalizer.normalizeLanWsUrl(lan).getOrThrow()
         return withUpsertedCurrentRoom().withPairingKey(
             input = info.syncKey,
             newRoomName = info.roomName,
@@ -171,7 +173,7 @@ data class AppConfig(
             relayEnabled = relay.isNotBlank(),
             relayUrl = relay,
             relayToken = info.relayToken.orEmpty(),
-            lanHint = info.lanEndpoint.orEmpty()
+            lanHint = lan
         )
     }
 
