@@ -44,6 +44,13 @@ public partial class DeleteFileTransferWindow : Window
                     ? "仅删除此条发送记录，不会影响电脑中的原文件"
                     : "仅删除此条传输记录";
         }
+
+        Loaded += (_, _) =>
+        {
+            // 破坏性删除确认框默认聚焦“取消”，防止误按回车触发删除
+            CancelButton.Focus();
+            Keyboard.Focus(CancelButton);
+        };
     }
 
     private void OnDeleteClick(object sender, RoutedEventArgs e)
@@ -68,9 +75,10 @@ public partial class DeleteFileTransferWindow : Window
         }
         else if (e.Key == Key.Enter)
         {
+            // 仅由当前聚焦的按钮（取消 / 删除）原生响应回车，不劫持为强制确认删除
+            if (Keyboard.FocusedElement is System.Windows.Controls.Button)
+                return;
             e.Handled = true;
-            DialogResult = true;
-            Close();
         }
     }
 }

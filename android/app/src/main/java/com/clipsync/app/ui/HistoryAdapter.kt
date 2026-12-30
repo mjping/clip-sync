@@ -16,6 +16,13 @@ import com.clipsync.app.data.FileTransferStore
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ItemHistoryBinding
 import com.clipsync.app.protocol.ProtocolConstants
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -25,7 +32,8 @@ import java.util.Locale
 class HistoryAdapter(
     private val onClick: (SyncHistoryItem) -> Unit,
     private val onPinClick: (SyncHistoryItem) -> Unit,
-    private val onLongClick: (SyncHistoryItem) -> Unit = {}
+    private val onLongClick: (SyncHistoryItem) -> Unit = {},
+    private val thumbnailScope: CoroutineScope? = null
 ) : ListAdapter<SyncHistoryItem, HistoryAdapter.VH>(Diff) {
 
     fun getItemAt(position: Int): SyncHistoryItem? =
@@ -34,6 +42,9 @@ class HistoryAdapter(
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val dateTimeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
     private val thumbCache = LruCache<String, Bitmap>(32)
+    private val fallbackJob = SupervisorJob()
+    private val effectiveScope: CoroutineScope =
+        thumbnailScope ?: CoroutineScope(fallbackJob + Dispatchers.Main.immediate)
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val binding = ItemHistoryBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -92,17 +103,37 @@ class HistoryAdapter(
             tvTransportStatus.backgroundTintList = ColorStateList.valueOf(statusBg)
             tvTransportStatus.setTextColor(statusFg)
 
-            val previewBmp = if (isImage) loadThumbnail(item.imageFilePath) else null
-            if (previewBmp != null) {
+            holder.thumbJob?.cancel()
+            holder.thumbJob = null
+
+            val imagePath = if (isImage) item.imageFilePath?.takeIf { it.isNotBlank() } else null
+            holder.boundImagePath = imagePath
+            val cachedBmp = imagePath?.let { thumbCache.get(it) }
+            if (cachedBmp != null) {
                 tvPreview.visibility = View.GONE
                 layoutImagePreview.visibility = View.VISIBLE
-                ivImagePreview.setImageBitmap(previewBmp)
+                ivImagePreview.setImageBitmap(cachedBmp)
                 tvImageSize.text = FileTransferStore.formatSize(item.byteSize.toLong())
             } else {
                 layoutImagePreview.visibility = View.GONE
                 ivImagePreview.setImageDrawable(null)
                 tvPreview.visibility = View.VISIBLE
                 tvPreview.text = item.previewText
+
+                if (imagePath != null) {
+                    val expectedPath = imagePath
+                    val byteSize = item.byteSize.toLong()
+                    holder.thumbJob = effectiveScope.launch {
+                        val decoded = withContext(Dispatchers.IO) { decodeThumbnail(expectedPath) }
+                        if (holder.boundImagePath != expectedPath) return@launch
+                        if (decoded != null) {
+                            tvPreview.visibility = View.GONE
+                            layoutImagePreview.visibility = View.VISIBLE
+                            ivImagePreview.setImageBitmap(decoded)
+                            tvImageSize.text = FileTransferStore.formatSize(byteSize)
+                        }
+                    }
+                }
             }
 
             root.setOnClickListener { onClick(item) }
@@ -121,8 +152,21 @@ class HistoryAdapter(
         return if (sameDay) timeFmt.format(Date(timeMillis)) else dateTimeFmt.format(Date(timeMillis))
     }
 
-    private fun loadThumbnail(path: String?): Bitmap? {
-        if (path.isNullOrBlank()) return null
+    override fun onViewRecycled(holder: VH) {
+        holder.thumbJob?.cancel()
+        holder.thumbJob = null
+        holder.boundImagePath = null
+        super.onViewRecycled(holder)
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        if (thumbnailScope == null) {
+            fallbackJob.cancelChildren()
+        }
+        super.onDetachedFromRecyclerView(recyclerView)
+    }
+
+    private fun decodeThumbnail(path: String): Bitmap? {
         thumbCache.get(path)?.let { return it }
         val file = File(path)
         if (!file.exists()) return null
@@ -131,6 +175,7 @@ class HistoryAdapter(
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
             val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+            if (maxSide <= 0) return null
             var sample = 1
             while (maxSide / sample > 480) {
                 sample *= 2
@@ -142,7 +187,10 @@ class HistoryAdapter(
         }.getOrNull()
     }
 
-    class VH(val binding: ItemHistoryBinding) : RecyclerView.ViewHolder(binding.root)
+    class VH(val binding: ItemHistoryBinding) : RecyclerView.ViewHolder(binding.root) {
+        var boundImagePath: String? = null
+        var thumbJob: Job? = null
+    }
 
     private object Diff : DiffUtil.ItemCallback<SyncHistoryItem>() {
         override fun areItemsTheSame(oldItem: SyncHistoryItem, newItem: SyncHistoryItem) = oldItem.eventId == newItem.eventId

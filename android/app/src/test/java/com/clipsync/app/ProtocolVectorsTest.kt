@@ -23,6 +23,7 @@ import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import com.clipsync.app.protocol.RelayUrlNormalizer
+import com.clipsync.app.transport.WsHeartbeatPolicy
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -633,6 +634,183 @@ class ProtocolVectorsTest {
         assertTrue(cache.remove("tx-fallback"))
         assertFalse(cache.hasSeen("tx-fallback"))
         assertTrue(cache.tryMarkSeen("tx-fallback"))
+    }
+
+    @Test
+    fun wsHeartbeatPolicy_adaptsQueueLimitAndPongTimeoutForWeakNetworkTransfer() {
+        assertEquals(512L * 1024L, WsHeartbeatPolicy.maxBinaryQueueBytes(isLanDirect = false))
+        assertEquals(1024L * 1024L, WsHeartbeatPolicy.maxBinaryQueueBytes(isLanDirect = true))
+
+        // Idle connection uses strict 10s pong timeout and does not tolerate missed pongs
+        val idleBusy = WsHeartbeatPolicy.isTransferBusy(
+            queueSizeBytes = 0L,
+            lastBinarySendAtMs = 0L,
+            hasSentBinary = false,
+            nowMs = 30_000L,
+            intervalMs = ProtocolConstants.HEARTBEAT_INTERVAL_MS
+        )
+        assertFalse(idleBusy)
+        assertEquals(ProtocolConstants.PONG_TIMEOUT_MS, WsHeartbeatPolicy.effectivePongTimeoutMs(idleBusy))
+        assertFalse(WsHeartbeatPolicy.shouldTreatInboundAsAlive(idleBusy, pingSentAtMs = 30_000L, lastInboundActivityMs = 31_000L))
+
+        // Active upload (queued bytes or recent binary send) extends pong timeout and respects live inbound traffic
+        val queuedBusy = WsHeartbeatPolicy.isTransferBusy(
+            queueSizeBytes = 256L * 1024L,
+            lastBinarySendAtMs = 0L,
+            hasSentBinary = false,
+            nowMs = 30_000L,
+            intervalMs = ProtocolConstants.HEARTBEAT_INTERVAL_MS
+        )
+        assertTrue(queuedBusy)
+        assertEquals(WsHeartbeatPolicy.TRANSFER_PONG_TIMEOUT_MS, WsHeartbeatPolicy.effectivePongTimeoutMs(queuedBusy))
+
+        val recentSendBusy = WsHeartbeatPolicy.isTransferBusy(
+            queueSizeBytes = 0L,
+            lastBinarySendAtMs = 20_000L,
+            hasSentBinary = true,
+            nowMs = 30_000L,
+            intervalMs = ProtocolConstants.HEARTBEAT_INTERVAL_MS
+        )
+        assertTrue(recentSendBusy)
+        assertTrue(WsHeartbeatPolicy.shouldTreatInboundAsAlive(recentSendBusy, pingSentAtMs = 30_000L, lastInboundActivityMs = 32_000L))
+        // Truly dead connection with no inbound traffic after ping still fails
+        assertFalse(WsHeartbeatPolicy.shouldTreatInboundAsAlive(recentSendBusy, pingSentAtMs = 30_000L, lastInboundActivityMs = 29_000L))
+    }
+
+    @Test
+    fun historyQueryPlanner_detectsActualFtsTokenizerAndCountsCodePoints() {
+        assertEquals(
+            HistoryFtsMode.TRIGRAM,
+            HistoryQueryPlanner.detectFtsModeFromCreateSql(
+                "CREATE VIRTUAL TABLE clipboard_history_fts USING fts5(content_text, sender_name, tokenize='trigram')"
+            )
+        )
+        assertEquals(
+            HistoryFtsMode.UNICODE61,
+            HistoryQueryPlanner.detectFtsModeFromCreateSql(
+                "CREATE VIRTUAL TABLE clipboard_history_fts USING fts5(content_text, sender_name, tokenize='unicode61')"
+            )
+        )
+        assertEquals(
+            HistoryFtsMode.UNICODE61,
+            HistoryQueryPlanner.detectFtsModeFromCreateSql(
+                "CREATE VIRTUAL TABLE clipboard_history_fts USING fts5(content_text, sender_name)"
+            )
+        )
+        assertEquals(HistoryFtsMode.NONE, HistoryQueryPlanner.detectFtsModeFromCreateSql(null))
+        assertEquals(HistoryFtsMode.NONE, HistoryQueryPlanner.detectFtsModeFromCreateSql(""))
+
+        // Two emojis = 4 UTF-16 chars but only 2 Unicode code points -> must fall back to LIKE instead of FTS5 trigram
+        val twoEmojis = "\uD83D\uDE00\uD83D\uDE01"
+        assertEquals(4, twoEmojis.length)
+        assertEquals(2, twoEmojis.codePointCount(0, twoEmojis.length))
+        val twoEmojiPlan = HistoryQueryPlanner.buildQuery(twoEmojis, "all", 50, 0, HistoryFtsMode.TRIGRAM)
+        assertFalse(twoEmojiPlan.usesFtsTrigram)
+        assertTrue(twoEmojiPlan.sql.contains("LIKE ?"))
+
+        // Three emojis = 3 Unicode code points -> eligible for FTS5 trigram
+        val threeEmojis = "\uD83D\uDE00\uD83D\uDE01\uD83D\uDE02"
+        val threeEmojiPlan = HistoryQueryPlanner.buildQuery(threeEmojis, "all", 50, 0, HistoryFtsMode.TRIGRAM)
+        assertTrue(threeEmojiPlan.usesFtsTrigram)
+        assertTrue(threeEmojiPlan.sql.contains("clipboard_history_fts MATCH ?"))
+    }
+
+    @Test
+    fun historyStore_cleansOrphanedImageOnDedupAndInForeverRetention() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "clipsync-img-dedup-${UUID.randomUUID()}")
+        try {
+            var nowMs = 1_800_000_000_000L
+            val historyFile = File(tempDir, "clipboard_history.json")
+            val imageDir = File(tempDir, "synced_images")
+            val store = HistoryStore(
+                imageDir = imageDir,
+                historyFile = historyFile,
+                initialRetentionHours = 0, // 永久保留模式
+                nowMillisProvider = { nowMs }
+            )
+
+            val img1 = store.saveImageFile("evt-img-1", ProtocolConstants.MIME_IMAGE_PNG, byteArrayOf(1, 2, 3, 4))
+            store.add(
+                SyncHistoryItem(
+                    eventId = "evt-img-1",
+                    timeMillis = nowMs,
+                    isIncoming = true,
+                    kind = ProtocolConstants.KIND_IMAGE,
+                    mime = ProtocolConstants.MIME_IMAGE_PNG,
+                    senderName = "PC",
+                    previewText = "[图片 4 B]",
+                    fullText = null,
+                    imageFilePath = img1.absolutePath,
+                    byteSize = 4,
+                    transportLabel = "局域网",
+                    statusLabel = "已同步",
+                    contentSha = "deadbeef01"
+                )
+            )
+            assertTrue(img1.exists())
+
+            // Duplicate unpinned image replaces evt-img-1 and immediately deletes orphaned img1 file even in forever retention
+            nowMs += 1_000L
+            val img2 = store.saveImageFile("evt-img-2", ProtocolConstants.MIME_IMAGE_PNG, byteArrayOf(1, 2, 3, 4))
+            store.add(
+                SyncHistoryItem(
+                    eventId = "evt-img-2",
+                    timeMillis = nowMs,
+                    isIncoming = true,
+                    kind = ProtocolConstants.KIND_IMAGE,
+                    mime = ProtocolConstants.MIME_IMAGE_PNG,
+                    senderName = "PC",
+                    previewText = "[图片 4 B]",
+                    fullText = null,
+                    imageFilePath = img2.absolutePath,
+                    byteSize = 4,
+                    transportLabel = "局域网",
+                    statusLabel = "已同步",
+                    contentSha = "deadbeef01"
+                )
+            )
+            assertFalse("Deduplicated unpinned image file should be deleted immediately", img1.exists())
+            assertTrue(img2.exists())
+
+            // Pin evt-img-2, then add another copy evt-img-3 -> pinned img2 survives alongside img3
+            assertTrue(store.togglePin("evt-img-2"))
+            nowMs += 1_000L
+            val img3 = store.saveImageFile("evt-img-3", ProtocolConstants.MIME_IMAGE_PNG, byteArrayOf(1, 2, 3, 4))
+            store.add(
+                SyncHistoryItem(
+                    eventId = "evt-img-3",
+                    timeMillis = nowMs,
+                    isIncoming = true,
+                    kind = ProtocolConstants.KIND_IMAGE,
+                    mime = ProtocolConstants.MIME_IMAGE_PNG,
+                    senderName = "PC",
+                    previewText = "[图片 4 B]",
+                    fullText = null,
+                    imageFilePath = img3.absolutePath,
+                    byteSize = 4,
+                    transportLabel = "局域网",
+                    statusLabel = "已同步",
+                    contentSha = "deadbeef01"
+                )
+            )
+            assertTrue(img2.exists())
+            assertTrue(img3.exists())
+
+            // Stray unreferenced orphan file is reclaimed on startup even under forever retention (hours == 0)
+            val strayOrphan = File(imageDir, "stray-orphan.png").apply { writeBytes(byteArrayOf(9, 9, 9)) }
+            assertTrue(strayOrphan.exists())
+            HistoryStore(
+                imageDir = imageDir,
+                historyFile = historyFile,
+                initialRetentionHours = 0,
+                nowMillisProvider = { nowMs }
+            )
+            assertFalse("Stray orphan image must be cleaned up even when retention is forever", strayOrphan.exists())
+            assertTrue(img2.exists())
+            assertTrue(img3.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     private fun findVectorFile(): File {

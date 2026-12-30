@@ -21,6 +21,7 @@ public enum ConfirmDialogTone
 public partial class ConfirmDialogWindow : Window
 {
     private readonly bool _singleButton;
+    private readonly ConfirmDialogTone _tone;
 
     public ConfirmDialogWindow(
         string title,
@@ -33,6 +34,7 @@ public partial class ConfirmDialogWindow : Window
         InitializeComponent();
 
         _singleButton = string.IsNullOrEmpty(cancelText);
+        _tone = tone;
         Title = title;
         TitleText.Text = title;
         MessageText.Text = message;
@@ -82,6 +84,18 @@ public partial class ConfirmDialogWindow : Window
             CancelButton.Content = cancelText;
             CancelButton.Visibility = Visibility.Visible;
         }
+
+        Loaded += OnWindowLoaded;
+    }
+
+    private void OnWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        // 破坏性双按钮确认框默认聚焦“取消”，避免误按回车直接执行删除
+        System.Windows.Controls.Button defaultFocus = !_singleButton && _tone == ConfirmDialogTone.Danger
+            ? CancelButton
+            : (_tone == ConfirmDialogTone.Danger ? ConfirmDangerButton : ConfirmPrimaryButton);
+        defaultFocus.Focus();
+        Keyboard.Focus(defaultFocus);
     }
 
     public static bool Confirm(
@@ -143,14 +157,27 @@ public partial class ConfirmDialogWindow : Window
         if (e.Key == Key.Escape)
         {
             e.Handled = true;
-            DialogResult = !_singleButton && false;
+            DialogResult = false;
             Close();
         }
         else if (e.Key == Key.Enter)
         {
-            e.Handled = true;
-            DialogResult = true;
-            Close();
+            // 若焦点已在具体按钮上（例如 Tab 切到“取消”或“删除”），交由该按钮原生处理回车
+            if (Keyboard.FocusedElement is System.Windows.Controls.Button)
+                return;
+
+            if (_singleButton || _tone != ConfirmDialogTone.Danger)
+            {
+                e.Handled = true;
+                DialogResult = true;
+                Close();
+            }
+            else
+            {
+                e.Handled = true;
+                CancelButton.Focus();
+                Keyboard.Focus(CancelButton);
+            }
         }
     }
 }

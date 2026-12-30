@@ -49,6 +49,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
     private Task? _runTask;
     private long _pingSeq;
 
+    public Uri Endpoint => _endpoint;
     public WsClientState State => _state;
     public string LastError => _lastError;
     public string? PublicRoomId => _publicRoomId;

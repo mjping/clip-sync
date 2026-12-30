@@ -97,10 +97,28 @@ if [[ -f "$TARGET_BIN" ]]; then
   cp -a "$TARGET_BIN" "$BACKUP_BIN"
 fi
 
+rollback_and_exit() {
+  local reason="$1"
+  echo "${reason}，正在自动回滚到旧版本..." >&2
+  if [[ -f "$BACKUP_BIN" ]]; then
+    mv -f "$BACKUP_BIN" "$TARGET_BIN"
+    if systemctl restart "$SERVICE_NAME"; then
+      echo "已回滚并重启旧版本，请检查 journalctl -u ${SERVICE_NAME} -n 50。" >&2
+    else
+      echo "已恢复旧版二进制，但重启 ${SERVICE_NAME} 仍失败，请立即检查 journalctl -u ${SERVICE_NAME} -n 50。" >&2
+    fi
+  else
+    echo "未找到旧版本备份 (${BACKUP_BIN})，无法自动回滚，请检查 journalctl -u ${SERVICE_NAME} -n 50。" >&2
+  fi
+  exit 1
+}
+
 # 先拷到同目录临时名再 mv，确保原子替换且避免 ETXTBSY
 cp -a "$NEW_BIN" "${TARGET_BIN}.new"
 mv -f "${TARGET_BIN}.new" "$TARGET_BIN"
-systemctl restart "$SERVICE_NAME"
+if ! systemctl restart "$SERVICE_NAME"; then
+  rollback_and_exit "新版本服务重启失败 (${SERVICE_NAME})"
+fi
 
 echo "[5/5] 健康检查探活 (${HEALTH_URL})..."
 HEALTH_OK=0
@@ -115,11 +133,5 @@ for i in $(seq 1 15); do
 done
 
 if [[ "$HEALTH_OK" -ne 1 ]]; then
-  echo "新版本健康检查失败，正在自动回滚到旧版本..." >&2
-  if [[ -f "$BACKUP_BIN" ]]; then
-    mv -f "$BACKUP_BIN" "$TARGET_BIN"
-    systemctl restart "$SERVICE_NAME" || true
-    echo "已回滚并重启旧版本，请检查 journalctl -u ${SERVICE_NAME} -n 50。" >&2
-  fi
-  exit 1
+  rollback_and_exit "新版本健康检查失败"
 fi

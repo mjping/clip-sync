@@ -1239,9 +1239,16 @@ public partial class MainWindow : Window
         if (!e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop)) return;
         if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is not string[] dropped || dropped.Length == 0) return;
 
+        var pathsCopy = dropped.ToArray();
         NavFiles.IsChecked = true;
-        DispatchFilesToSend(dropped, promptWhenMultipleTargets: true);
         e.Handled = true;
+        // 延迟到 OLE Drop 回调返回后再弹出目标设备选择模态框，避免阻塞资源管理器等拖放源进程
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
+        {
+            if (_allowClose || !IsLoaded) return;
+            if (!GuardNotRoomBusy("正在切换房间，请稍后再发送文件")) return;
+            DispatchFilesToSend(pathsCopy, promptWhenMultipleTargets: true);
+        });
     }
 
     private void OnFileDropDragEnter(object sender, System.Windows.DragEventArgs e)
@@ -1266,7 +1273,13 @@ public partial class MainWindow : Window
         }
         if (e.Data.GetData(System.Windows.DataFormats.FileDrop) is string[] dropped && dropped.Length > 0)
         {
-            DispatchFilesToSend(dropped, promptWhenMultipleTargets: true);
+            var pathsCopy = dropped.ToArray();
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
+            {
+                if (_allowClose || !IsLoaded) return;
+                if (!GuardNotRoomBusy("正在切换房间，请稍后再发送文件")) return;
+                DispatchFilesToSend(pathsCopy, promptWhenMultipleTargets: true);
+            });
         }
         e.Handled = true;
     }
@@ -1429,10 +1442,18 @@ public partial class MainWindow : Window
             var summary = filesOnly.Count == 1
                 ? $"将发送 {Path.GetFileName(filesOnly[0])}"
                 : $"将发送 {filesOnly.Count} 个文件";
-            var picker = new FileTargetPickerWindow(_onlineFileTargets, _selectedFileTargetId, summary)
+            var picker = new FileTargetPickerWindow(_onlineFileTargets, _selectedFileTargetId, summary);
+            if (IsLoaded && IsVisible)
             {
-                Owner = this
-            };
+                picker.Owner = this;
+                picker.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            }
+            else
+            {
+                picker.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                picker.Topmost = true;
+                picker.ShowInTaskbar = true;
+            }
             if (picker.ShowDialog() != true || picker.SelectedDevice is null)
                 return;
 
@@ -2212,8 +2233,7 @@ public partial class MainWindow : Window
     {
         var ep = LanEndpointText.Text?.Trim();
         if (string.IsNullOrWhiteSpace(ep) || ep == "-" || ep.StartsWith("未检测", StringComparison.Ordinal)) return;
-        System.Windows.Clipboard.SetText(ep);
-        ShowNotice($"已复制局域网直连入口：{ep}");
+        CopyPairingTextRequested?.Invoke(ep, $"已复制局域网直连入口：{ep}");
     }
 
     private void OnAutoStartSettingChanged(object sender, RoutedEventArgs e)

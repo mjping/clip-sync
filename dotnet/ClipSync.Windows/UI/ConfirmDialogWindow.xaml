@@ -99,7 +99,7 @@
                         Click="OnConfirmClick">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
-                            <Border x:Name="Bg" CornerRadius="9" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                            <Border x:Name="Bg" CornerRadius="9" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="1.5" Padding="{TemplateBinding Padding}">
                                 <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                             </Border>
                             <ControlTemplate.Triggers>
@@ -108,6 +108,9 @@
                                 </Trigger>
                                 <Trigger Property="IsPressed" Value="True">
                                     <Setter TargetName="Bg" Property="Background" Value="#991B1B"/>
+                                </Trigger>
+                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                    <Setter TargetName="Bg" Property="BorderBrush" Value="#7F1D1D"/>
                                 </Trigger>
                             </ControlTemplate.Triggers>
                         </ControlTemplate>

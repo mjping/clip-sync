@@ -387,6 +387,7 @@ class HistoryStore internal constructor(
     )
 
     companion object {
+        internal const val ORPHAN_IMAGE_GRACE_MS = 5L * 60_000L
         internal fun supersededStatusFor(transportLabel: String): String = "未同步"
     }
 
@@ -405,8 +406,9 @@ class HistoryStore internal constructor(
             if (historyFile != null) {
                 sqliteDb.migrateFromLegacyJsonIfNeeded(historyFile, retentionHours, nowMillisProvider())
             }
-            sqliteDb.pruneExpired(retentionHours, nowMillisProvider())
-            pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths())
+            val pruneRes = sqliteDb.pruneExpired(retentionHours, nowMillisProvider())
+            deleteImageFiles(pruneRes.orphanedImagePaths)
+            pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths(), ignoreGrace = true)
             bumpVersion()
         } else {
             val loaded = loadPersistedItems()
@@ -415,7 +417,7 @@ class HistoryStore internal constructor(
             if (pruned != loaded) {
                 persistSnapshot(pruned)
             }
-            pruneImages(pruned)
+            pruneImages(pruned, ignoreGrace = true)
         }
     }
 
@@ -457,7 +459,8 @@ class HistoryStore internal constructor(
         synchronized(gate) {
             retentionHours = normalized
             if (sqliteDb != null) {
-                sqliteDb.pruneExpired(normalized, nowMillisProvider())
+                val pruneRes = sqliteDb.pruneExpired(normalized, nowMillisProvider())
+                deleteImageFiles(pruneRes.orphanedImagePaths)
                 pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths())
                 bumpVersion()
                 return
@@ -467,6 +470,7 @@ class HistoryStore internal constructor(
             if (pruned.size != current.size) {
                 _items.value = pruned
                 persistSnapshot(pruned)
+                deleteOrphanedFromRemoved(current, pruned)
             }
             pruneImages(pruned)
         }
@@ -475,9 +479,10 @@ class HistoryStore internal constructor(
     fun pruneExpired() {
         synchronized(gate) {
             if (sqliteDb != null) {
-                val deleted = sqliteDb.pruneExpired(retentionHours, nowMillisProvider())
+                val pruneRes = sqliteDb.pruneExpired(retentionHours, nowMillisProvider())
+                deleteImageFiles(pruneRes.orphanedImagePaths)
                 pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths())
-                if (deleted > 0) bumpVersion()
+                if (pruneRes.deletedCount > 0) bumpVersion()
                 return
             }
             val current = _items.value
@@ -485,6 +490,7 @@ class HistoryStore internal constructor(
             if (pruned.size != current.size) {
                 _items.value = pruned
                 persistSnapshot(pruned)
+                deleteOrphanedFromRemoved(current, pruned)
             }
             pruneImages(pruned)
         }
@@ -493,9 +499,13 @@ class HistoryStore internal constructor(
     fun add(item: SyncHistoryItem) {
         synchronized(gate) {
             if (sqliteDb != null) {
-                sqliteDb.insert(item)
-                val deleted = sqliteDb.pruneExpired(retentionHours, nowMillisProvider())
-                if (deleted > 0) pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths())
+                val dedupOrphans = sqliteDb.insert(item)
+                deleteImageFiles(dedupOrphans)
+                val pruneRes = sqliteDb.pruneExpired(retentionHours, nowMillisProvider())
+                deleteImageFiles(pruneRes.orphanedImagePaths)
+                if (pruneRes.deletedCount > 0) {
+                    pruneImagesForActivePaths(sqliteDb.getAllActiveImagePaths())
+                }
                 bumpVersion()
                 return
             }
@@ -505,21 +515,35 @@ class HistoryStore internal constructor(
                 } else null
             val enriched = if (resolvedSha != null && item.contentSha != resolvedSha) item.copy(contentSha = resolvedSha) else item
             val current = _items.value.toMutableList()
+            val candidateRemovedImages = LinkedHashSet<String>()
             if (!enriched.isPinned && resolvedSha != null) {
-                current.removeAll { existing ->
-                    if (existing.isPinned || existing.eventId == enriched.eventId) return@removeAll false
-                    if (!existing.kind.equals(enriched.kind, ignoreCase = true)) return@removeAll false
+                val iter = current.iterator()
+                while (iter.hasNext()) {
+                    val existing = iter.next()
+                    if (existing.isPinned || existing.eventId == enriched.eventId) continue
+                    if (!existing.kind.equals(enriched.kind, ignoreCase = true)) continue
                     val existingSha = existing.contentSha?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
                         ?: if (existing.kind.equals("text", ignoreCase = true)) {
                             (existing.fullText ?: existing.previewText).takeIf { it.isNotEmpty() }?.let { SyncCrypto.sha256Hex(it) }
                         } else null
-                    existingSha != null && existingSha.equals(resolvedSha, ignoreCase = true)
+                    if (existingSha != null && existingSha.equals(resolvedSha, ignoreCase = true)) {
+                        existing.imageFilePath?.takeIf { it.isNotBlank() }?.let { candidateRemovedImages.add(it) }
+                        iter.remove()
+                    }
                 }
             }
             current.add(0, enriched)
             val pruned = sortDisplayOrder(filterRetained(current))
             _items.value = pruned
             persistSnapshot(pruned)
+            val activePaths = pruned.mapNotNullTo(HashSet()) { it.imageFilePath?.takeIf { p -> p.isNotBlank() } }
+            for (before in current) {
+                val p = before.imageFilePath
+                if (!p.isNullOrBlank() && p !in activePaths) {
+                    candidateRemovedImages.add(p)
+                }
+            }
+            deleteImageFiles(candidateRemovedImages.filter { it !in activePaths })
             if (pruned.size != current.size) {
                 pruneImages(pruned)
             }
@@ -747,14 +771,35 @@ class HistoryStore internal constructor(
         return file
     }
 
-    private fun pruneImagesForActivePaths(activePaths: Set<String>, keepPath: String? = null) {
-        val hours = retentionHours
-        if (hours <= 0) return
-        val cutoffMs = nowMillisProvider() - hours.toLong() * 3_600_000L
+    private fun deleteImageFiles(paths: Collection<String>) {
+        for (path in paths) {
+            if (path.isBlank()) continue
+            runCatching { File(path).delete() }
+        }
+    }
+
+    private fun deleteOrphanedFromRemoved(before: List<SyncHistoryItem>, after: List<SyncHistoryItem>) {
+        val activePaths = after.mapNotNullTo(HashSet()) { it.imageFilePath?.takeIf { p -> p.isNotBlank() } }
+        val orphans = before.mapNotNull { it.imageFilePath?.takeIf { p -> p.isNotBlank() && p !in activePaths } }.distinct()
+        deleteImageFiles(orphans)
+    }
+
+    private fun pruneImagesForActivePaths(
+        activePaths: Set<String>,
+        keepPath: String? = null,
+        ignoreGrace: Boolean = false
+    ) {
+        val graceMs = if (ignoreGrace) {
+            0L
+        } else {
+            val hours = retentionHours
+            if (hours > 0) minOf(ORPHAN_IMAGE_GRACE_MS, hours.toLong() * 3_600_000L) else ORPHAN_IMAGE_GRACE_MS
+        }
+        val cutoffMs = nowMillisProvider() - graceMs
         runCatching {
             imageDir.listFiles()?.forEach { file ->
                 val path = file.absolutePath
-                if (path != keepPath && path !in activePaths && file.lastModified() < cutoffMs) {
+                if (path != keepPath && path !in activePaths && (ignoreGrace || file.lastModified() < cutoffMs)) {
                     file.delete()
                 }
             }
@@ -808,19 +853,12 @@ class HistoryStore internal constructor(
         }
     }
 
-    private fun pruneImages(retainedItems: List<SyncHistoryItem>, keepPath: String? = null) {
-        val hours = retentionHours
-        if (hours <= 0) return
-        val cutoffMs = nowMillisProvider() - hours.toLong() * 3_600_000L
-        val activePaths = retainedItems.mapNotNullTo(HashSet()) { it.imageFilePath }
-        if (!keepPath.isNullOrBlank()) activePaths.add(keepPath)
-
-        runCatching {
-            imageDir.listFiles()?.forEach { file ->
-                if (file.absolutePath !in activePaths && file.lastModified() < cutoffMs) {
-                    file.delete()
-                }
-            }
-        }
+    private fun pruneImages(
+        retainedItems: List<SyncHistoryItem>,
+        keepPath: String? = null,
+        ignoreGrace: Boolean = false
+    ) {
+        val activePaths = retainedItems.mapNotNullTo(HashSet()) { it.imageFilePath?.takeIf { p -> p.isNotBlank() } }
+        pruneImagesForActivePaths(activePaths, keepPath = keepPath, ignoreGrace = ignoreGrace)
     }
 }

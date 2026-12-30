@@ -1,4 +1,5 @@
 using System.Windows;
+using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Sync;
 using ClipSync.Protocol.Wire;
 using ClipSync.Windows.Clipboard;
@@ -84,7 +85,7 @@ public partial class App : System.Windows.Application
         _historyDb.PruneExpired(_settings.HistoryRetentionHours);
         ImageCacheHelper.PruneExpiredImages(_settings.HistoryRetentionHours, _historyDb.GetAllActiveImagePaths());
 
-        _loopGuard = new LoopGuard(windowMs: 1_200);
+        _loopGuard = new LoopGuard(windowMs: 1_500);
 
         _mainWindow = new MainWindow(_settings, _historyDb);
         _mainWindow.ReconnectClicked += () =>
@@ -277,17 +278,35 @@ public partial class App : System.Windows.Application
                 }
             });
         };
-        engine.RemoteClipboardArrived += (payload, transport) =>
-        {
-            if (_clipboardMonitor is not null)
-                _ = _clipboardMonitor.ApplyRemotePayloadAsync(payload);
-            _mainWindow?.ShowNotice($"已同步来自 {payload.SenderName} 的{(payload.Kind == "image" ? "图片" : "文本")}（{transport}）");
-        };
+        engine.RemoteClipboardArrived += (payload, transport) => _ = ApplyRemoteClipboardAsync(payload, transport);
 
         _syncEngine = engine;
         engine.Start();
         _mainWindow?.UpdateLanDevices(engine.GetDiscoveredDevicesSnapshot());
         _mainWindow?.UpdateLobbyRooms(engine.GetLobbyRoomsSnapshot(), engine.RelayLobbyNotice);
+    }
+
+    private async Task ApplyRemoteClipboardAsync(ClipboardPayload payload, string transport)
+    {
+        try
+        {
+            if (_clipboardMonitor is null)
+            {
+                AppLogger.Warn("Clipboard", $"Skipped applying remote payload {payload.EventId}: clipboard monitor unavailable.");
+                return;
+            }
+
+            var applied = await _clipboardMonitor.ApplyRemotePayloadAsync(payload).ConfigureAwait(true);
+            if (applied)
+            {
+                _mainWindow?.ShowNotice($"已同步来自 {payload.SenderName} 的{(payload.Kind == "image" ? "图片" : "文本")}（{transport}）");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("Clipboard", $"ApplyRemoteClipboardAsync failed for event={payload.EventId}: {ex.Message}", ex);
+            _mainWindow?.ShowNotice("写入 Windows 剪贴板失败，可在历史记录中点击重新复制");
+        }
     }
 
     private async Task<bool> HandlePairApprovalAsync(PairApprovalRequest request, CancellationToken ct)

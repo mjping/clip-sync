@@ -1553,17 +1553,34 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             .ToList();
     }
 
+    internal static Uri? BuildLanWsUri(string host, int wsPort)
+    {
+        if (wsPort is <= 0 or > 65535 || string.IsNullOrWhiteSpace(host))
+            return null;
+        var trimmed = host.Trim();
+        var formattedHost = trimmed.Contains(':') && !trimmed.StartsWith('[')
+            ? $"[{trimmed}]"
+            : trimmed;
+        return Uri.TryCreate($"ws://{formattedHost}:{wsPort}/ws", UriKind.Absolute, out var uri)
+            ? uri
+            : null;
+    }
+
+    internal static bool IsSameEndpoint(Uri a, Uri b) =>
+        Uri.Compare(a, b, UriComponents.HostAndPort | UriComponents.Path, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0;
+
     public void ConnectOutboundLanPeer(string deviceId, string host, int wsPort)
     {
-        if (_disposed || wsPort <= 0 || string.IsNullOrWhiteSpace(host)) return;
+        if (_disposed || string.IsNullOrWhiteSpace(deviceId)) return;
+        var uri = BuildLanWsUri(host, wsPort);
+        if (uri is null) return;
 
-        if (_outboundLanPeers.TryGetValue(deviceId, out var existing))
+        if (_outboundLanPeers.TryGetValue(deviceId, out var fastExisting) && IsSameEndpoint(fastExisting.Endpoint, uri))
         {
-            existing.TriggerImmediateReconnect();
+            fastExisting.TriggerImmediateReconnect();
             return;
         }
 
-        var uri = new Uri($"ws://{host}:{wsPort}/ws");
         var client = new ManagedWsClient(
             uri,
             _keys,
@@ -1573,30 +1590,42 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             relayToken: null,
             GetLatestMetaTuple);
 
-        if (!_outboundLanPeers.TryAdd(deviceId, client))
-        {
-            _ = client.DisposeAsync();
-            return;
-        }
-
         var channelId = $"lan-out:{deviceId}";
         client.StateChanged += (_, _) =>
         {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
             EmitStatus();
             EmitDiscoveredDevices();
         };
         client.SessionDisconnected += () =>
         {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
             _fileTransferManager?.OnChannelDisconnected(channelId);
             EmitDiscoveredDevices();
         };
-        client.AckReceived += ack => HandleAck(ack, "局域网");
-        client.DeleteItemReceived += del => _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: deviceId);
-        client.Authenticated += authOk => _ = HandleAuthenticatedAsync(client, authOk, isLanDirect: true, transportLabel: "局域网");
+        client.AckReceived += ack =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
+            HandleAck(ack, "局域网");
+        };
+        client.DeleteItemReceived += del =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
+            _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: deviceId);
+        };
+        client.Authenticated += authOk =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
+            _ = HandleAuthenticatedAsync(client, authOk, isLanDirect: true, transportLabel: "局域网");
+        };
         client.EnvelopeReceived += env =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
             _ = HandleIncomingEnvelopeAsync(env, "局域网", (ack, ct) => client.SendControlAsync(ack, ct));
+        };
         client.FileOfferReceived += offer =>
         {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
             var ch = new StreamTransportChannel(
                 channelId,
                 "局域网",
@@ -1606,13 +1635,76 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 client.SendBinaryFrameAsync);
             _fileTransferManager?.HandleIncomingOffer(offer, ch);
         };
-        client.FileChunkReceived += frame => _fileTransferManager?.HandleIncomingChunk(frame);
-        client.FileDoneReceived += done => _fileTransferManager?.HandleIncomingDone(done);
-        client.FileAckReceived += ack => _fileTransferManager?.HandleIncomingAck(ack, channelId);
-        client.FileCancelReceived += cancel => _fileTransferManager?.HandleIncomingCancel(cancel);
+        client.FileChunkReceived += frame =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
+            _fileTransferManager?.HandleIncomingChunk(frame);
+        };
+        client.FileDoneReceived += done =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
+            _fileTransferManager?.HandleIncomingDone(done);
+        };
+        client.FileAckReceived += ack =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
+            _fileTransferManager?.HandleIncomingAck(ack, channelId);
+        };
+        client.FileCancelReceived += cancel =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
+            _fileTransferManager?.HandleIncomingCancel(cancel);
+        };
+
+        ManagedWsClient? replaced = null;
+        while (true)
+        {
+            if (_disposed)
+            {
+                _ = DisposeClientQuietlyAsync(client);
+                return;
+            }
+            if (_outboundLanPeers.TryGetValue(deviceId, out var existing))
+            {
+                if (IsSameEndpoint(existing.Endpoint, uri))
+                {
+                    _ = DisposeClientQuietlyAsync(client);
+                    existing.TriggerImmediateReconnect();
+                    return;
+                }
+                if (_outboundLanPeers.TryUpdate(deviceId, client, existing))
+                {
+                    replaced = existing;
+                    break;
+                }
+            }
+            else if (_outboundLanPeers.TryAdd(deviceId, client))
+            {
+                break;
+            }
+        }
+
+        if (replaced is not null)
+        {
+            AppLogger.Info("LAN", $"Outbound LAN peer {deviceId} endpoint changed: {replaced.Endpoint} -> {uri}; replacing client.");
+            _ = DisposeClientQuietlyAsync(replaced);
+        }
+
         client.Start();
         EmitStatus();
         EmitDiscoveredDevices();
+    }
+
+    private static async Task DisposeClientQuietlyAsync(ManagedWsClient client)
+    {
+        try
+        {
+            await client.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("LAN", $"Error disposing replaced outbound LAN client ({client.Endpoint}): {ex.Message}");
+        }
     }
 
     public async Task DisconnectLanDeviceAsync(string deviceId)
@@ -1636,7 +1728,17 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         if (string.Equals(packet.DeviceId, _settings.DeviceId, StringComparison.Ordinal)) return;
         _sameGroupLanDeviceIds[packet.DeviceId] = 1;
         if (_outboundLanPeers.TryGetValue(packet.DeviceId, out var outbound))
-            outbound.WakeIfNotReady();
+        {
+            var discoveredUri = BuildLanWsUri(ip.ToString(), packet.WsPort);
+            if (!outbound.IsReady && discoveredUri is not null && !IsSameEndpoint(outbound.Endpoint, discoveredUri))
+            {
+                ConnectOutboundLanPeer(packet.DeviceId, ip.ToString(), packet.WsPort);
+            }
+            else
+            {
+                outbound.WakeIfNotReady();
+            }
+        }
         UpsertDiscoveredLanDevice(ip, packet, isVerifiedSameGroup: true);
     }
 

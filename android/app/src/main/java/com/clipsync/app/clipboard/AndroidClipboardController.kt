@@ -14,8 +14,14 @@ import com.clipsync.app.data.HistoryStore
 import com.clipsync.app.protocol.EventIdGenerator
 import com.clipsync.app.protocol.LoopGuard
 import com.clipsync.app.protocol.ProtocolConstants
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 
 data class LocalCapturedClip(
     val kind: String,
@@ -25,6 +31,15 @@ data class LocalCapturedClip(
     val text: String?,
     val html: String? = null,
     val rtf: String? = null
+)
+
+/**
+ * 前台有窗口焦点时捕获的系统剪贴板轻量快照，耗时的 ContentProvider 流读取与 SHA-256 哈希延迟到 IO 线程执行。
+ */
+data class ForegroundClipboardSnapshot(
+    val clip: ClipData,
+    val originId: String?,
+    val lastHandledSha: String?
 )
 
 class AndroidClipboardController(
@@ -54,6 +69,7 @@ class AndroidClipboardController(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val clipStatePrefs = context.getSharedPreferences(PREFS_CLIP_STATE, Context.MODE_PRIVATE)
     private val handledGate = Any()
     @Volatile
@@ -118,43 +134,65 @@ class AndroidClipboardController(
         html: String?,
         imageFilePath: String?
     ) {
+        ioScope.launch {
+            copyFromHistoryLocallySuspend(kind, mime, text, html, imageFilePath)
+        }
+    }
+
+    /**
+     * 在 IO 线程完成大文本编码或本地图片流式 SHA-256 哈希，仅在主线程执行轻量的 setPrimaryClip。
+     */
+    suspend fun copyFromHistoryLocallySuspend(
+        kind: String,
+        mime: String,
+        text: String?,
+        html: String?,
+        imageFilePath: String?
+    ): Boolean {
         val fakeId = "re-${EventIdGenerator.next()}"
-        mainHandler.post {
+        val prepared = withContext(Dispatchers.IO) {
             runCatching {
                 val extras = PersistableBundle().apply { putString(EXTRA_ORIGIN_EVENT_ID, fakeId) }
                 if (kind == ProtocolConstants.KIND_TEXT && text != null) {
                     val encoded = ClipboardPayload.encodeTextContent(text, html, null)
                     val encodedSha = SyncCrypto.sha256Hex(encoded.data)
-                    // Tag EXTRA_ORIGIN_EVENT_ID only (no SHA suppression) so manual re-copying the same text is never dropped.
-                    loopGuard.recordRemoteApply(fakeId, "")
-                    recordHandledClipSha(encodedSha)
                     val clip = if (!html.isNullOrBlank()) {
                         ClipData.newHtmlText("ClipSync", text, html)
                     } else {
                         ClipData.newPlainText("ClipSync", text)
                     }
                     clip.description.extras = extras
-                    clipboardManager.setPrimaryClip(clip)
+                    clip to encodedSha
                 } else if (kind == ProtocolConstants.KIND_IMAGE && !imageFilePath.isNullOrBlank()) {
                     val file = File(imageFilePath)
-                    if (file.exists()) {
-                        val sha = SyncCrypto.sha256Hex(file.readBytes())
-                        loopGuard.recordRemoteApply(fakeId, "")
-                        recordHandledClipSha(sha)
-                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                        val clip = ClipData.newUri(context.contentResolver, "ClipSync Image", uri)
-                        clip.description.extras = extras
-                        clipboardManager.setPrimaryClip(clip)
-                    }
+                    if (!file.exists()) return@runCatching null
+                    val sha = sha256FileHex(file) ?: return@runCatching null
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    val clip = ClipData.newUri(context.contentResolver, "ClipSync Image", uri)
+                    clip.description.extras = extras
+                    clip to sha
+                } else {
+                    null
                 }
-            }
+            }.getOrNull()
+        } ?: return false
+
+        val (clip, sha) = prepared
+        return withContext(Dispatchers.Main.immediate) {
+            runCatching {
+                // Tag EXTRA_ORIGIN_EVENT_ID only (no SHA suppression) so manual re-copying the same content is never dropped.
+                loopGuard.recordRemoteApply(fakeId, "")
+                recordHandledClipSha(sha)
+                clipboardManager.setPrimaryClip(clip)
+                true
+            }.getOrDefault(false)
         }
     }
 
     /**
-     * Reads clipboard from foreground context (used by QuickSyncActivity / Tile / Foreground resume fallback).
+     * 在主线程（窗口具焦点）快速抓取 ClipData 句柄，不触碰 ContentProvider 输入流或计算大文件哈希。
      */
-    fun readForegroundClipboard(): LocalCapturedClip? {
+    fun captureForegroundSnapshot(): ForegroundClipboardSnapshot? {
         val clip = runCatching { clipboardManager.primaryClip }.getOrNull() ?: return null
         if (clip.itemCount <= 0) return null
 
@@ -164,7 +202,17 @@ class AndroidClipboardController(
         if (shouldSkipForegroundClip(originId, null, lastSha) || loopGuard.shouldSuppress(originId, null)) {
             return null
         }
+        return ForegroundClipboardSnapshot(clip, originId, lastSha)
+    }
 
+    /**
+     * 在后台 IO 线程解析剪贴板内容（含最高 10MB 图片流读取与 SHA-256 哈希）。
+     */
+    fun resolveForegroundSnapshot(snapshot: ForegroundClipboardSnapshot): LocalCapturedClip? {
+        val clip = snapshot.clip
+        val desc = clip.description
+        val originId = snapshot.originId
+        val lastSha = snapshot.lastHandledSha
         val item = clip.getItemAt(0)
         val uri = item.uri
         if (uri != null) {
@@ -181,7 +229,7 @@ class AndroidClipboardController(
         }
 
         val html = item.htmlText?.takeIf { it.isNotBlank() }
-        val text = item.text?.toString() ?: item.coerceToText(context)?.toString() ?: ""
+        val text = item.text?.toString() ?: runCatching { item.coerceToText(context)?.toString() }.getOrNull() ?: ""
         if (text.isEmpty() && html == null) return null
         val plainBytes = text.toByteArray(Charsets.UTF_8)
         if (plainBytes.size > ProtocolConstants.MAX_TEXT_BYTES) return null
@@ -201,6 +249,26 @@ class AndroidClipboardController(
             html = encoded.html,
             rtf = encoded.rtf
         )
+    }
+
+    /**
+     * 异步前台读取剪贴板：主线程获取焦点态 ClipData 快照，IO 线程完成图片/文本流读取与哈希计算。
+     */
+    suspend fun readForegroundClipboardAsync(): LocalCapturedClip? {
+        val snapshot = withContext(Dispatchers.Main.immediate) {
+            captureForegroundSnapshot()
+        } ?: return null
+        return withContext(Dispatchers.IO) {
+            resolveForegroundSnapshot(snapshot)
+        }
+    }
+
+    /**
+     * Reads clipboard from foreground context (kept for synchronous callers/tests).
+     */
+    fun readForegroundClipboard(): LocalCapturedClip? {
+        val snapshot = captureForegroundSnapshot() ?: return null
+        return resolveForegroundSnapshot(snapshot)
     }
 
     fun readImageUri(uri: android.net.Uri): LocalCapturedClip? {
@@ -236,6 +304,19 @@ class AndroidClipboardController(
             else -> ProtocolConstants.MIME_IMAGE_PNG
         }
     }
+
+    private fun sha256FileHex(file: File): String? = runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        SyncCrypto.toHexLower(digest.digest())
+    }.getOrNull()
 
     private fun readUriBounded(uri: android.net.Uri, maxBytes: Int): ByteArray? {
         return runCatching {

@@ -63,6 +63,42 @@ enum class WsClientState {
     AuthFailed
 }
 
+/**
+ * 弱网/大文件上传场景下的 WebSocket 心跳与二进制发送背压策略（纯逻辑，便于 JVM 单测）。
+ */
+internal object WsHeartbeatPolicy {
+    const val LAN_BINARY_QUEUE_LIMIT_BYTES = 1024L * 1024L
+    const val RELAY_BINARY_QUEUE_LIMIT_BYTES = 512L * 1024L
+    const val QUEUE_DRAIN_WAIT_MAX_MS = 30_000L
+    const val TRANSFER_PONG_TIMEOUT_MS = 25_000L
+    const val QUEUE_POLL_SLICE_MS = 50L
+
+    fun maxBinaryQueueBytes(isLanDirect: Boolean): Long =
+        if (isLanDirect) LAN_BINARY_QUEUE_LIMIT_BYTES else RELAY_BINARY_QUEUE_LIMIT_BYTES
+
+    fun isTransferBusy(
+        queueSizeBytes: Long,
+        lastBinarySendAtMs: Long,
+        hasSentBinary: Boolean,
+        nowMs: Long,
+        intervalMs: Long
+    ): Boolean {
+        if (queueSizeBytes > 0L) return true
+        if (!hasSentBinary) return false
+        val elapsed = nowMs - lastBinarySendAtMs
+        return elapsed in 0L..intervalMs
+    }
+
+    fun effectivePongTimeoutMs(transferBusy: Boolean): Long =
+        if (transferBusy) TRANSFER_PONG_TIMEOUT_MS else ProtocolConstants.PONG_TIMEOUT_MS
+
+    fun shouldTreatInboundAsAlive(
+        transferBusy: Boolean,
+        pingSentAtMs: Long,
+        lastInboundActivityMs: Long
+    ): Boolean = transferBusy && (lastInboundActivityMs - pingSentAtMs) > 0L
+}
+
 class ManagedWsClient(
     private val endpointUrl: String,
     private val keys: DerivedKeys,
@@ -113,7 +149,7 @@ class ManagedWsClient(
         .connectTimeout(if (isLanDirect) 5_000L else 12_000L, TimeUnit.MILLISECONDS)
         .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(if (isLanDirect) 10L else 25L, TimeUnit.SECONDS)
+        .pingInterval(if (isLanDirect) 15L else 25L, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -140,7 +176,21 @@ class ManagedWsClient(
     @Volatile
     private var wakeSignal: CompletableDeferred<Unit>? = null
 
+    @Volatile
+    private var lastInboundActivityMs: Long = 0L
+
+    @Volatile
+    private var lastBinarySendAtMs: Long = 0L
+
+    @Volatile
+    private var hasSentBinaryInSession: Boolean = false
+
+    @Volatile
+    private var heartbeatYieldPending: Boolean = false
+
     private var runJob: Job? = null
+
+    private fun nowMonotonicMs(): Long = System.nanoTime() / 1_000_000L
 
     val isReady: Boolean get() = state == WsClientState.Ready && activeSocket != null
 
@@ -273,14 +323,19 @@ class ManagedWsClient(
         val ws = activeSocket ?: return false
         if (state != WsClientState.Ready) return false
 
-        val maxQueuedBytes = 2L * 1024L * 1024L
-        val deadline = System.currentTimeMillis() + ProtocolConstants.FILE_STREAM_ACK_TIMEOUT_MS
-        while (ws.queueSize() >= maxQueuedBytes) {
+        val maxQueuedBytes = WsHeartbeatPolicy.maxBinaryQueueBytes(isLanDirect)
+        val startMs = nowMonotonicMs()
+        while (ws.queueSize() >= maxQueuedBytes || heartbeatYieldPending) {
             if (activeSocket !== ws || state != WsClientState.Ready) return false
-            if (System.currentTimeMillis() > deadline) return false
+            if (nowMonotonicMs() - startMs > ProtocolConstants.FILE_STREAM_ACK_TIMEOUT_MS) return false
             delay(10L)
         }
-        return runCatching { ws.send(frame.toByteString()) }.getOrDefault(false)
+        val sent = runCatching { ws.send(frame.toByteString()) }.getOrDefault(false)
+        if (sent) {
+            lastBinarySendAtMs = nowMonotonicMs()
+            hasSentBinaryInSession = true
+        }
+        return sent
     }
 
     fun stop() {
@@ -333,12 +388,16 @@ class ManagedWsClient(
                         webSocket.cancel()
                         return
                     }
+                    lastInboundActivityMs = nowMonotonicMs()
+                    hasSentBinaryInSession = false
+                    heartbeatYieldPending = false
                     AppLogger.info("WsClient", "WebSocket opened ($transportTag) to $endpointUrl; awaiting challenge")
                     setState(WsClientState.Authenticating, "")
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     if (sessionDone.isCompleted) return
+                    lastInboundActivityMs = nowMonotonicMs()
                     val type = ProtocolJson.peekType(text) ?: return
                     when (type) {
                         "challenge" -> {
@@ -526,6 +585,8 @@ class ManagedWsClient(
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    if (sessionDone.isCompleted) return
+                    lastInboundActivityMs = nowMonotonicMs()
                     runCatching {
                         val raw = bytes.toByteArray()
                         if (raw.isNotEmpty() && raw[0] == ProtocolConstants.BINARY_FRAME_TYPE_FILE_CHUNK) {
@@ -570,6 +631,8 @@ class ManagedWsClient(
             val reason = sessionDone.await()
             handshakeTimeoutJob.cancel()
             heartbeatJob?.cancel()
+            heartbeatYieldPending = false
+            hasSentBinaryInSession = false
             if (activeSocket === ws) activeSocket = null
             if (currentSocket === ws) currentSocket = null
             if (currentSessionDone === sessionDone) currentSessionDone = null
@@ -612,15 +675,55 @@ class ManagedWsClient(
         }
         while (scope.isActive && !sessionDone.isCompleted) {
             delay(intervalMs)
-            if (sessionDone.isCompleted) break
+            if (sessionDone.isCompleted || activeSocket !== ws) break
+
+            val startMs = nowMonotonicMs()
+            val hadQueueBeforePing = ws.queueSize() > 0L
+            val transferBusy = WsHeartbeatPolicy.isTransferBusy(
+                queueSizeBytes = ws.queueSize(),
+                lastBinarySendAtMs = lastBinarySendAtMs,
+                hasSentBinary = hasSentBinaryInSession,
+                nowMs = startMs,
+                intervalMs = intervalMs
+            )
 
             val seq = pingSeq.incrementAndGet()
             val pongWaiter = CompletableDeferred<Boolean>()
             pendingPongs[seq] = pongWaiter
 
-            val sent = runCatching {
-                ws.send(ProtocolJson.encode(PingMessage(seq = seq, ts = System.currentTimeMillis())))
-            }.getOrDefault(false)
+            var sent = false
+            var pingSentAtMs = startMs
+            if (hadQueueBeforePing) {
+                // 暂停继续向 OkHttp 队列塞入大文件二进制分片，避免应用层 ping 长期堵在队尾误触发超时
+                heartbeatYieldPending = true
+            }
+            try {
+                if (hadQueueBeforePing) {
+                    while (scope.isActive && !sessionDone.isCompleted && activeSocket === ws && ws.queueSize() > 0L) {
+                        if (nowMonotonicMs() - startMs >= WsHeartbeatPolicy.QUEUE_DRAIN_WAIT_MAX_MS) {
+                            if (lastInboundActivityMs - startMs <= 0L) {
+                                pendingPongs.remove(seq)
+                                ws.cancel()
+                                sessionDone.complete("发送队列阻塞超时，正在重连")
+                                return
+                            }
+                            break
+                        }
+                        delay(WsHeartbeatPolicy.QUEUE_POLL_SLICE_MS)
+                    }
+                    if (sessionDone.isCompleted || activeSocket !== ws) {
+                        pendingPongs.remove(seq)
+                        return
+                    }
+                }
+
+                pingSentAtMs = nowMonotonicMs()
+                sent = runCatching {
+                    ws.send(ProtocolJson.encode(PingMessage(seq = seq, ts = System.currentTimeMillis())))
+                }.getOrDefault(false)
+            } finally {
+                heartbeatYieldPending = false
+            }
 
             if (!sent) {
                 pendingPongs.remove(seq)
@@ -629,9 +732,17 @@ class ManagedWsClient(
                 return
             }
 
-            val gotPong = withTimeoutOrNull(ProtocolConstants.PONG_TIMEOUT_MS) { pongWaiter.await() }
+            val pongTimeoutMs = WsHeartbeatPolicy.effectivePongTimeoutMs(transferBusy)
+            val gotPong = withTimeoutOrNull(pongTimeoutMs) { pongWaiter.await() }
             pendingPongs.remove(seq)
             if (gotPong != true) {
+                if (WsHeartbeatPolicy.shouldTreatInboundAsAlive(transferBusy, pingSentAtMs, lastInboundActivityMs)) {
+                    AppLogger.info(
+                        "WsClient",
+                        "Heartbeat pong delayed during active transfer ($endpointUrl), but inbound traffic is healthy; keeping session."
+                    )
+                    continue
+                }
                 ws.cancel()
                 sessionDone.complete("心跳超时，正在重连")
                 return

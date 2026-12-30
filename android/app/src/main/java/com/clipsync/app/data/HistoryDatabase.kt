@@ -23,6 +23,14 @@ data class HistoryDeleteResult(
     val imageStillReferenced: Boolean
 )
 
+/**
+ * 过期清理剪贴板历史的返回结果（附带已删除条数与不再被引用的孤立图片路径）。
+ */
+data class HistoryPruneResult(
+    val deletedCount: Int,
+    val orphanedImagePaths: List<String>
+)
+
 data class HistoryBody(
     val fullText: String?,
     val htmlContent: String?,
@@ -46,6 +54,18 @@ data class PlannedHistoryQuery(
  */
 object HistoryQueryPlanner {
     const val MAX_PREVIEW_CHARS = 200
+    private val TRIGRAM_TOKENIZER_REGEX = Regex("""tokenize\s*=\s*['"]?trigram\b""", RegexOption.IGNORE_CASE)
+
+    /**
+     * 根据 sqlite_master 中保存的建表 SQL 识别 FTS5 虚表实际生效的分词器模式，避免系统升级后误判。
+     */
+    fun detectFtsModeFromCreateSql(createSql: String?): HistoryFtsMode {
+        val sql = createSql?.trim().orEmpty()
+        if (sql.isEmpty()) return HistoryFtsMode.NONE
+        if (TRIGRAM_TOKENIZER_REGEX.containsMatchIn(sql)) return HistoryFtsMode.TRIGRAM
+        if (sql.contains("fts5", ignoreCase = true)) return HistoryFtsMode.UNICODE61
+        return HistoryFtsMode.NONE
+    }
 
     fun truncatePreview(text: String?): String {
         if (text.isNullOrEmpty()) return ""
@@ -73,7 +93,7 @@ object HistoryQueryPlanner {
         val ftsTokens = ArrayList<String>()
         val filterTokens = ArrayList<String>()
         for (tok in tokens) {
-            if (ftsMode == HistoryFtsMode.TRIGRAM && tok.length >= 3) {
+            if (ftsMode == HistoryFtsMode.TRIGRAM && tok.codePointCount(0, tok.length) >= 3) {
                 ftsTokens.add(tok)
             } else {
                 filterTokens.add(tok)
@@ -209,8 +229,79 @@ class HistoryDatabaseHelper(
         onCreate(db)
     }
 
+    private fun readActualFtsMode(db: SQLiteDatabase): HistoryFtsMode {
+        val sql = runCatching {
+            db.rawQuery(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'clipboard_history_fts' LIMIT 1",
+                null
+            ).use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+            }
+        }.getOrNull()
+        return HistoryQueryPlanner.detectFtsModeFromCreateSql(sql)
+    }
+
+    private fun supportsFts5Trigram(db: SQLiteDatabase): Boolean {
+        val probeName = "clipsync_fts_trigram_probe"
+        return runCatching {
+            db.execSQL("DROP TABLE IF EXISTS temp.$probeName")
+            db.execSQL("CREATE VIRTUAL TABLE temp.$probeName USING fts5(x, tokenize='trigram')")
+            db.execSQL("DROP TABLE IF EXISTS temp.$probeName")
+            true
+        }.getOrElse {
+            runCatching { db.execSQL("DROP TABLE IF EXISTS temp.$probeName") }
+            false
+        }
+    }
+
+    private fun backfillFtsInsideTx(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            INSERT INTO clipboard_history_fts(rowid, content_text, sender_name)
+            SELECT h.id, COALESCE(b.full_text, h.preview_text), ''
+            FROM clipboard_history h
+            LEFT JOIN clipboard_history_body b ON b.history_id = h.id
+            """.trimIndent()
+        )
+    }
+
     private fun ensureFtsTable(db: SQLiteDatabase): HistoryFtsMode {
-        val trigramOk = runCatching {
+        val existingMode = readActualFtsMode(db)
+        if (existingMode == HistoryFtsMode.TRIGRAM) {
+            return HistoryFtsMode.TRIGRAM
+        }
+
+        if (existingMode == HistoryFtsMode.UNICODE61) {
+            if (supportsFts5Trigram(db)) {
+                runCatching {
+                    synchronized(writeGate) {
+                        db.beginTransactionNonExclusive()
+                        try {
+                            db.execSQL("DROP TABLE IF EXISTS clipboard_history_fts")
+                            db.execSQL(
+                                """
+                                CREATE VIRTUAL TABLE clipboard_history_fts USING fts5(
+                                    content_text,
+                                    sender_name,
+                                    tokenize='trigram'
+                                )
+                                """.trimIndent()
+                            )
+                            backfillFtsInsideTx(db)
+                            db.setTransactionSuccessful()
+                        } finally {
+                            db.endTransaction()
+                        }
+                    }
+                    AppLogger.info("HistoryDb", "Upgraded clipboard_history_fts from unicode61 to trigram.")
+                }.onFailure { err ->
+                    AppLogger.warn("HistoryDb", "Failed to upgrade FTS5 table to trigram; keeping existing mode: ${err.message}")
+                }
+            }
+            return readActualFtsMode(db)
+        }
+
+        val createdTrigram = runCatching {
             db.execSQL(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_history_fts USING fts5(
@@ -221,20 +312,39 @@ class HistoryDatabaseHelper(
                 """.trimIndent()
             )
         }.isSuccess
-        if (trigramOk) return HistoryFtsMode.TRIGRAM
-
-        val unicodeOk = runCatching {
-            db.execSQL(
-                """
-                CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_history_fts USING fts5(
-                    content_text,
-                    sender_name,
-                    tokenize='unicode61'
+        if (!createdTrigram) {
+            runCatching {
+                db.execSQL(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_history_fts USING fts5(
+                        content_text,
+                        sender_name,
+                        tokenize='unicode61'
+                    )
+                    """.trimIndent()
                 )
-                """.trimIndent()
-            )
-        }.isSuccess
-        return if (unicodeOk) HistoryFtsMode.UNICODE61 else HistoryFtsMode.NONE
+            }
+        }
+
+        val actualMode = readActualFtsMode(db)
+        if (actualMode != HistoryFtsMode.NONE) {
+            runCatching {
+                synchronized(writeGate) {
+                    db.beginTransactionNonExclusive()
+                    try {
+                        val hasHistory = db.rawQuery("SELECT 1 FROM clipboard_history LIMIT 1", null).use { it.moveToFirst() }
+                        val hasFts = db.rawQuery("SELECT 1 FROM clipboard_history_fts LIMIT 1", null).use { it.moveToFirst() }
+                        if (hasHistory && !hasFts) {
+                            backfillFtsInsideTx(db)
+                        }
+                        db.setTransactionSuccessful()
+                    } finally {
+                        db.endTransaction()
+                    }
+                }
+            }
+        }
+        return actualMode
     }
 
     private fun normalizeStalePending(db: SQLiteDatabase) {
@@ -275,13 +385,15 @@ class HistoryDatabaseHelper(
         return null
     }
 
-    fun insert(item: SyncHistoryItem) {
+    fun insert(item: SyncHistoryItem): List<String> {
         synchronized(writeGate) {
             val db = writableDatabase
             db.beginTransactionNonExclusive()
             try {
-                insertInsideTx(db, item, deduplicateUnpinned = true)
+                val (_, candidateRemovedImages) = insertInsideTx(db, item, deduplicateUnpinned = true)
+                val orphanedImages = collectUnreferencedImagePathsInsideTx(db, candidateRemovedImages)
                 db.setTransactionSuccessful()
+                return orphanedImages
             } finally {
                 db.endTransaction()
             }
@@ -298,6 +410,25 @@ class HistoryDatabaseHelper(
         }
     }
 
+    private fun collectUnreferencedImagePathsInsideTx(
+        db: SQLiteDatabase,
+        candidatePaths: Collection<String>
+    ): List<String> {
+        if (candidatePaths.isEmpty()) return emptyList()
+        val orphaned = ArrayList<String>()
+        for (path in candidatePaths) {
+            if (path.isBlank()) continue
+            val stillReferenced = db.rawQuery(
+                "SELECT 1 FROM clipboard_history WHERE image_file_path = ? LIMIT 1",
+                arrayOf(path)
+            ).use { c -> c.moveToFirst() }
+            if (!stillReferenced) {
+                orphaned.add(path)
+            }
+        }
+        return orphaned
+    }
+
     private fun removeDuplicateUnpinnedInsideTx(
         db: SQLiteDatabase,
         kind: String,
@@ -305,14 +436,21 @@ class HistoryDatabaseHelper(
         truncatedPreview: String,
         matchText: String?,
         incomingEventId: String
-    ) {
+    ): List<String> {
         val ids = LinkedHashSet<Long>()
+        val removedImagePaths = LinkedHashSet<String>()
         if (!contentSha.isNullOrBlank()) {
             db.rawQuery(
-                "SELECT id FROM clipboard_history WHERE is_pinned = 0 AND kind = ? AND content_sha = ? AND event_id != ?",
+                "SELECT id, image_file_path FROM clipboard_history WHERE is_pinned = 0 AND kind = ? AND content_sha = ? AND event_id != ?",
                 arrayOf(kind, contentSha, incomingEventId)
             ).use { c ->
-                while (c.moveToNext()) ids.add(c.getLong(0))
+                while (c.moveToNext()) {
+                    ids.add(c.getLong(0))
+                    if (!c.isNull(1)) {
+                        val imgPath = c.getString(1)
+                        if (!imgPath.isNullOrBlank()) removedImagePaths.add(imgPath)
+                    }
+                }
             }
         }
 
@@ -340,15 +478,20 @@ class HistoryDatabaseHelper(
             }
             db.delete("clipboard_history", "id = ?", arrayOf(id.toString()))
         }
+        return removedImagePaths.toList()
     }
 
-    private fun insertInsideTx(db: SQLiteDatabase, item: SyncHistoryItem, deduplicateUnpinned: Boolean = false): Long {
+    private fun insertInsideTx(
+        db: SQLiteDatabase,
+        item: SyncHistoryItem,
+        deduplicateUnpinned: Boolean = false
+    ): Pair<Long, List<String>> {
         val cleanHtml = item.htmlContent?.takeIf { it.isNotBlank() }
         val cleanRtf = item.rtfContent?.takeIf { it.isNotBlank() }
         val preview = HistoryQueryPlanner.truncatePreview(item.previewText)
         val resolvedSha = computeContentSha(item)
 
-        if (deduplicateUnpinned && !item.isPinned) {
+        val removedImages = if (deduplicateUnpinned && !item.isPinned) {
             removeDuplicateUnpinnedInsideTx(
                 db = db,
                 kind = item.kind,
@@ -357,6 +500,8 @@ class HistoryDatabaseHelper(
                 matchText = item.fullText ?: item.previewText,
                 incomingEventId = item.eventId
             )
+        } else {
+            emptyList()
         }
 
         val cv = ContentValues().apply {
@@ -381,7 +526,7 @@ class HistoryDatabaseHelper(
         }
 
         val rowId = db.insertWithOnConflict("clipboard_history", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
-        if (rowId <= 0L) return -1L
+        if (rowId <= 0L) return -1L to removedImages
 
         if (item.fullText != null || cleanHtml != null || cleanRtf != null) {
             val bodyCv = ContentValues().apply {
@@ -402,7 +547,7 @@ class HistoryDatabaseHelper(
             db.insert("clipboard_history_fts", null, ftsCv)
         }
 
-        return rowId
+        return rowId to removedImages
     }
 
     fun updateStatus(
@@ -581,13 +726,23 @@ class HistoryDatabaseHelper(
         return out
     }
 
-    fun pruneExpired(retentionHours: Int, nowMs: Long): Int {
-        if (retentionHours <= 0) return 0
+    fun pruneExpired(retentionHours: Int, nowMs: Long): HistoryPruneResult {
+        if (retentionHours <= 0) return HistoryPruneResult(0, emptyList())
         val cutoffMs = nowMs - retentionHours.toLong() * 3_600_000L
         synchronized(writeGate) {
             val db = writableDatabase
             db.beginTransactionNonExclusive()
             try {
+                val candidateImages = LinkedHashSet<String>()
+                db.rawQuery(
+                    "SELECT image_file_path FROM clipboard_history WHERE is_pinned = 0 AND time_ms < ? AND image_file_path IS NOT NULL AND image_file_path != ''",
+                    arrayOf(cutoffMs.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val path = c.getString(0)
+                        if (!path.isNullOrBlank()) candidateImages.add(path)
+                    }
+                }
                 if (ftsMode != HistoryFtsMode.NONE) {
                     db.execSQL(
                         "DELETE FROM clipboard_history_fts WHERE rowid IN (SELECT id FROM clipboard_history WHERE is_pinned = 0 AND time_ms < ?)",
@@ -595,8 +750,9 @@ class HistoryDatabaseHelper(
                     )
                 }
                 val deleted = db.delete("clipboard_history", "is_pinned = 0 AND time_ms < ?", arrayOf(cutoffMs.toString()))
+                val orphaned = collectUnreferencedImagePathsInsideTx(db, candidateImages)
                 db.setTransactionSuccessful()
-                return deleted
+                return HistoryPruneResult(deleted, orphaned)
             } finally {
                 db.endTransaction()
             }
@@ -696,7 +852,7 @@ class HistoryDatabaseHelper(
                     } else {
                         item
                     }
-                    if (insertInsideTx(db, normalized) > 0L) imported++
+                    if (insertInsideTx(db, normalized).first > 0L) imported++
                 }
                 db.setTransactionSuccessful()
             } finally {

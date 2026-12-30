@@ -70,6 +70,7 @@ public partial class QuickClipboardWindow : Window
     private bool _isLoadingMore;
     private bool _isClosingForExit;
     private bool _suppressDeactivate;
+    private bool _isModalDialogOpen;
     private bool _handlingPinClick;
 
     public event Action<SyncHistoryItem, IntPtr>? PasteRequested;
@@ -120,6 +121,20 @@ public partial class QuickClipboardWindow : Window
 
     public void ToggleOrShow(string shortcutLabel)
     {
+        if (_isModalDialogOpen)
+        {
+            // 模态确认框展示期间禁止隐藏 Owner，避免弹窗被遮盖导致浮窗假死
+            foreach (Window owned in OwnedWindows)
+            {
+                if (owned.IsVisible)
+                {
+                    owned.Activate();
+                    break;
+                }
+            }
+            return;
+        }
+
         if (IsVisible)
         {
             HidePopupInternal(restoreFocus: true);
@@ -191,6 +206,10 @@ public partial class QuickClipboardWindow : Window
         ResetQueryCts();
         _searchDebounceTimer.Stop();
         _isClosingForExit = true;
+        foreach (Window owned in OwnedWindows.Cast<Window>().ToArray())
+        {
+            try { owned.Close(); } catch { }
+        }
         Close();
     }
 
@@ -827,8 +846,10 @@ public partial class QuickClipboardWindow : Window
 
     private void RequestDeleteFromPopup(SyncHistoryItem item)
     {
+        if (_isModalDialogOpen) return;
         if (item.IsPinned)
         {
+            _isModalDialogOpen = true;
             _suppressDeactivate = true;
             StopOutsideClickWatch();
             try
@@ -854,6 +875,7 @@ public partial class QuickClipboardWindow : Window
             }
             finally
             {
+                _isModalDialogOpen = false;
                 Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
                 {
                     _suppressDeactivate = false;
@@ -973,6 +995,8 @@ public partial class QuickClipboardWindow : Window
 
     private void HidePopupInternal(bool restoreFocus)
     {
+        if (_isModalDialogOpen && !_isClosingForExit) return;
+
         StopOutsideClickWatch();
         _hasCardRect = false;
         ResetQueryCts();
@@ -999,7 +1023,7 @@ public partial class QuickClipboardWindow : Window
 
     private void OnWindowDeactivated(object? sender, EventArgs e)
     {
-        if (_suppressDeactivate || !IsVisible) return;
+        if (_suppressDeactivate || _isModalDialogOpen || !IsVisible) return;
         HidePopupInternal(restoreFocus: false);
     }
 

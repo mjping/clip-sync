@@ -69,16 +69,48 @@ public sealed class Win32ClipboardMonitor : IDisposable
         });
     }
 
-    public Task ApplyRemotePayloadAsync(ClipboardPayload payload)
+    public Task<bool> ApplyRemotePayloadAsync(ClipboardPayload payload)
     {
         return _dispatcher.InvokeAsync(() =>
         {
-            _loopGuard.RecordRemoteApply(payload.EventId, payload.Sha256Hex);
-            if (payload.Kind == ProtocolConstants.KindText)
+            RichTextBundle? richText = null;
+            BitmapImage? decodedBmp = null;
+            byte[]? pngBytes = null;
+            var suppressionHashes = new List<string>(3);
+            if (!string.IsNullOrEmpty(payload.Sha256Hex))
+                suppressionHashes.Add(payload.Sha256Hex);
+
+            try
             {
-                var plain = payload.GetTextUtf8();
-                if (!string.IsNullOrEmpty(plain))
-                    _loopGuard.RecordRemoteApply(payload.EventId, SyncCrypto.Sha256Hex(plain));
+                if (payload.Kind == ProtocolConstants.KindText)
+                {
+                    richText = payload.GetRichText();
+                    if (!string.IsNullOrEmpty(richText.Text))
+                    {
+                        var plainSha = SyncCrypto.Sha256Hex(richText.Text);
+                        if (!suppressionHashes.Contains(plainSha, StringComparer.OrdinalIgnoreCase))
+                            suppressionHashes.Add(plainSha);
+                    }
+                }
+                else if (payload.Kind == ProtocolConstants.KindImage)
+                {
+                    decodedBmp = DecodeBitmap(payload.Data);
+                    pngBytes = payload.Mime == ProtocolConstants.MimeImagePng
+                        ? payload.Data
+                        : EncodePng(decodedBmp);
+                    if (payload.Mime != ProtocolConstants.MimeImagePng)
+                    {
+                        var transcodedPngSha = SyncCrypto.Sha256Hex(pngBytes);
+                        if (!suppressionHashes.Contains(transcodedPngSha, StringComparer.OrdinalIgnoreCase))
+                            suppressionHashes.Add(transcodedPngSha);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("Clipboard", $"Failed to prepare remote {payload.Kind} payload (event={payload.EventId}): {ex.Message}", ex);
+                ClipboardWarning?.Invoke("写入 Windows 剪贴板失败（内容格式异常）");
+                return false;
             }
 
             for (var attempt = 0; attempt < 6; attempt++)
@@ -88,39 +120,59 @@ public sealed class Win32ClipboardMonitor : IDisposable
                     var dataObj = new System.Windows.DataObject();
                     dataObj.SetData(OriginEventFormatName, payload.EventId);
 
-                    if (payload.Kind == ProtocolConstants.KindText)
+                    if (payload.Kind == ProtocolConstants.KindText && richText is not null)
                     {
-                        var rich = payload.GetRichText();
-                        dataObj.SetText(rich.Text, System.Windows.TextDataFormat.UnicodeText);
-                        if (!string.IsNullOrWhiteSpace(rich.Html))
-                            dataObj.SetText(HtmlClipboardCodec.BuildCfHtml(rich.Html), System.Windows.TextDataFormat.Html);
-                        if (!string.IsNullOrWhiteSpace(rich.Rtf))
-                            dataObj.SetText(rich.Rtf, System.Windows.TextDataFormat.Rtf);
+                        dataObj.SetText(richText.Text, System.Windows.TextDataFormat.UnicodeText);
+                        if (!string.IsNullOrWhiteSpace(richText.Html))
+                            dataObj.SetText(HtmlClipboardCodec.BuildCfHtml(richText.Html), System.Windows.TextDataFormat.Html);
+                        if (!string.IsNullOrWhiteSpace(richText.Rtf))
+                            dataObj.SetText(richText.Rtf, System.Windows.TextDataFormat.Rtf);
                     }
-                    else if (payload.Kind == ProtocolConstants.KindImage)
+                    else if (payload.Kind == ProtocolConstants.KindImage && decodedBmp is not null && pngBytes is not null)
                     {
-                        var bmp = DecodeBitmap(payload.Data);
-                        dataObj.SetImage(bmp);
-
-                        var pngBytes = payload.Mime == ProtocolConstants.MimeImagePng
-                            ? payload.Data
-                            : EncodePng(bmp);
+                        dataObj.SetImage(decodedBmp);
                         dataObj.SetData("PNG", new MemoryStream(pngBytes, writable: false));
                     }
 
+                    // 在实际写入前及成功后刷新 LoopGuard 计时，避免大图编解码或 COM 重试耗尽防回环时间窗
+                    RecordLoopGuardHashes(payload.EventId, suppressionHashes);
                     System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
                     _lastSelfWriteSeq = GetClipboardSequenceNumber();
-                    return;
+                    RecordLoopGuardHashes(payload.EventId, suppressionHashes);
+                    return true;
                 }
-                catch (COMException) when (attempt < 5)
+                catch (COMException)
                 {
-                    Thread.Sleep(40 * (attempt + 1));
+                    if (attempt < 5)
+                    {
+                        Thread.Sleep(40 * (attempt + 1));
+                        continue;
+                    }
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("Clipboard", $"Unexpected error writing remote {payload.Kind} payload (event={payload.EventId}): {ex.Message}", ex);
+                    ClipboardWarning?.Invoke("写入 Windows 剪贴板失败（剪贴板不可用）");
+                    return false;
                 }
             }
 
             AppLogger.Warn("Clipboard", $"Failed to write remote {payload.Kind} payload (event={payload.EventId}) after 6 attempts; clipboard busy.");
             ClipboardWarning?.Invoke("写入 Windows 剪贴板失败（剪贴板被其他程序占用）");
+            return false;
         }).Task;
+    }
+
+    private void RecordLoopGuardHashes(string eventId, IReadOnlyList<string> hashes)
+    {
+        if (hashes.Count == 0)
+        {
+            _loopGuard.RecordRemoteApply(eventId, string.Empty);
+            return;
+        }
+        foreach (var hash in hashes)
+            _loopGuard.RecordRemoteApply(eventId, hash);
     }
 
     public Task<bool> CopyLocalHistoryAsync(
@@ -134,47 +186,67 @@ public sealed class Win32ClipboardMonitor : IDisposable
         return _dispatcher.InvokeAsync(() =>
         {
             var fakeId = "re-" + EventIdGenerator.Next();
+            BitmapImage? decodedBmp = null;
+            byte[]? pngBytes = null;
+
+            if (kind == ProtocolConstants.KindImage)
+            {
+                if (string.IsNullOrEmpty(imagePath) || !File.Exists(imagePath))
+                    return false;
+                try
+                {
+                    var bytes = File.ReadAllBytes(imagePath);
+                    decodedBmp = DecodeBitmap(bytes);
+                    pngBytes = mime == ProtocolConstants.MimeImagePng ? bytes : EncodePng(decodedBmp);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("Clipboard", $"Failed to prepare local history image: {ex.Message}", ex);
+                    return false;
+                }
+            }
+            else if (kind != ProtocolConstants.KindText || text is null)
+            {
+                return false;
+            }
+
             for (var attempt = 0; attempt < 6; attempt++)
             {
                 try
                 {
+                    // Only tag OriginEventId + clipboard sequence number (do NOT add SHA to LoopGuard)
+                    // so a manual Ctrl+C of the same content immediately afterwards is never suppressed.
+                    var dataObj = new System.Windows.DataObject();
+                    dataObj.SetData(OriginEventFormatName, fakeId);
+
                     if (kind == ProtocolConstants.KindText && text is not null)
                     {
-                        // Only tag OriginEventId + clipboard sequence number (do NOT add SHA to LoopGuard)
-                        // so a manual Ctrl+C of the same text immediately afterwards is never suppressed.
-                        _loopGuard.RecordRemoteApply(fakeId, string.Empty);
-
-                        var dataObj = new System.Windows.DataObject();
-                        dataObj.SetData(OriginEventFormatName, fakeId);
                         dataObj.SetText(text, System.Windows.TextDataFormat.UnicodeText);
                         if (!string.IsNullOrWhiteSpace(html))
                             dataObj.SetText(HtmlClipboardCodec.BuildCfHtml(html), System.Windows.TextDataFormat.Html);
                         if (!string.IsNullOrWhiteSpace(rtf))
                             dataObj.SetText(rtf, System.Windows.TextDataFormat.Rtf);
-                        System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
-                        _lastSelfWriteSeq = GetClipboardSequenceNumber();
-                        return true;
                     }
-
-                    if (kind == ProtocolConstants.KindImage && !string.IsNullOrEmpty(imagePath) && File.Exists(imagePath))
+                    else if (decodedBmp is not null && pngBytes is not null)
                     {
-                        var bytes = File.ReadAllBytes(imagePath);
-                        _loopGuard.RecordRemoteApply(fakeId, string.Empty);
-                        var bmp = DecodeBitmap(bytes);
-                        var dataObj = new System.Windows.DataObject();
-                        dataObj.SetData(OriginEventFormatName, fakeId);
-                        dataObj.SetImage(bmp);
-                        dataObj.SetData("PNG", new MemoryStream(mime == ProtocolConstants.MimeImagePng ? bytes : EncodePng(bmp), writable: false));
-                        System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
-                        _lastSelfWriteSeq = GetClipboardSequenceNumber();
-                        return true;
+                        dataObj.SetImage(decodedBmp);
+                        dataObj.SetData("PNG", new MemoryStream(pngBytes, writable: false));
                     }
 
-                    return false;
+                    _loopGuard.RecordRemoteApply(fakeId, string.Empty);
+                    System.Windows.Clipboard.SetDataObject(dataObj, copy: true);
+                    _lastSelfWriteSeq = GetClipboardSequenceNumber();
+                    _loopGuard.RecordRemoteApply(fakeId, string.Empty);
+                    return true;
                 }
-                catch (COMException) when (attempt < 5)
+                catch (COMException)
                 {
-                    Thread.Sleep(35 * (attempt + 1));
+                    if (attempt < 5)
+                    {
+                        Thread.Sleep(35 * (attempt + 1));
+                        continue;
+                    }
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -183,6 +255,7 @@ public sealed class Win32ClipboardMonitor : IDisposable
                 }
             }
 
+            AppLogger.Warn("Clipboard", $"Failed to copy local history {kind} item after 6 attempts; clipboard busy.");
             ClipboardWarning?.Invoke("写入 Windows 剪贴板失败（剪贴板被其他程序占用）");
             return false;
         }).Task;
@@ -374,9 +447,15 @@ public sealed class Win32ClipboardMonitor : IDisposable
                     $"[图片 {imgBytes.Length / 1024.0:F0} KB]"));
                 return;
             }
-            catch (COMException) when (attempt < 5)
+            catch (COMException)
             {
-                Thread.Sleep(40 * (attempt + 1));
+                if (attempt < 5)
+                {
+                    Thread.Sleep(40 * (attempt + 1));
+                    continue;
+                }
+                AppLogger.Warn("Clipboard", "Failed to read local clipboard after 6 attempts; clipboard busy.");
+                return;
             }
             catch (Exception ex)
             {

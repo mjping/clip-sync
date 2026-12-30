@@ -76,14 +76,138 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_VER: ${{ steps.ver.outputs.semver }}
         run: |
           New-Item -ItemType Directory -Force -Path publish/velopack | Out-Null
           $ErrorActionPreference = 'Continue'
-          gh release download --pattern "releases.win.json" --pattern "RELEASES" --pattern "ClipSyncApp-*-full.nupkg" --dir publish/velopack --clobber 2>&1 | Write-Host
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "No previous Velopack release assets found (first Velopack release); building full package."
-            $global:LASTEXITCODE = 0
+
+          function Parse-SemVer([string]$raw) {
+            if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+            $trimmed = $raw.Trim() -replace '^[vV]', ''
+            if ($trimmed -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$') { return $null }
+            return [pscustomobject]@{
+              Major      = [int]$Matches[1]
+              Minor      = [int]$Matches[2]
+              Patch      = [int]$Matches[3]
+              PreRelease = if ($Matches[4]) { $Matches[4] } else { '' }
+            }
           }
+
+          function Compare-SemVer($a, $b) {
+            if ($a.Major -ne $b.Major) { return $a.Major.CompareTo($b.Major) }
+            if ($a.Minor -ne $b.Minor) { return $a.Minor.CompareTo($b.Minor) }
+            if ($a.Patch -ne $b.Patch) { return $a.Patch.CompareTo($b.Patch) }
+            if ([string]::IsNullOrEmpty($a.PreRelease) -and [string]::IsNullOrEmpty($b.PreRelease)) { return 0 }
+            if ([string]::IsNullOrEmpty($a.PreRelease)) { return 1 }
+            if ([string]::IsNullOrEmpty($b.PreRelease)) { return -1 }
+            $ap = $a.PreRelease.Split('.')
+            $bp = $b.PreRelease.Split('.')
+            $len = [Math]::Min($ap.Length, $bp.Length)
+            for ($i = 0; $i -lt $len; $i++) {
+              $ai = 0; $bi = 0
+              $aNum = [int]::TryParse($ap[$i], [ref]$ai)
+              $bNum = [int]::TryParse($bp[$i], [ref]$bi)
+              if ($aNum -and $bNum) {
+                if ($ai -ne $bi) { return $ai.CompareTo($bi) }
+              } elseif ($aNum -ne $bNum) {
+                return $(if ($aNum) { -1 } else { 1 })
+              } else {
+                $cmp = [string]::CompareOrdinal($ap[$i], $bp[$i])
+                if ($cmp -ne 0) { return $cmp }
+              }
+            }
+            return $ap.Length.CompareTo($bp.Length)
+          }
+
+          $targetSv = Parse-SemVer $env:TARGET_VER
+          if ($null -eq $targetSv) {
+            Write-Host "Target version '$($env:TARGET_VER)' is not valid SemVer; skipping previous Velopack baseline download."
+            exit 0
+          }
+
+          $releasesJson = gh release list --exclude-drafts --limit 50 --json tagName,isPrerelease 2>$null
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($releasesJson)) {
+            Write-Host "No previous GitHub releases found; building full package."
+            $global:LASTEXITCODE = 0
+            exit 0
+          }
+
+          $candidates = @()
+          foreach ($rel in ($releasesJson | ConvertFrom-Json)) {
+            if ([string]::IsNullOrEmpty($targetSv.PreRelease) -and $rel.isPrerelease) { continue }
+            $sv = Parse-SemVer $rel.tagName
+            if ($null -eq $sv) { continue }
+            if ((Compare-SemVer $sv $targetSv) -lt 0) {
+              $candidates += [pscustomobject]@{ Tag = $rel.tagName; SemVer = $sv }
+            }
+          }
+
+          # 按语义化版本倒序尝试严格早于当前版本的发布作为差量基线，避免重跑同版/历史标签导致 vpk pack 失败
+          for ($i = 0; $i -lt $candidates.Count; $i++) {
+            for ($j = $i + 1; $j -lt $candidates.Count; $j++) {
+              if ((Compare-SemVer $candidates[$j].SemVer $candidates[$i].SemVer) -gt 0) {
+                $tmp = $candidates[$i]; $candidates[$i] = $candidates[$j]; $candidates[$j] = $tmp
+              }
+            }
+          }
+
+          $stageDir = "publish/velopack-stage"
+          $baselineLoaded = $false
+          foreach ($cand in $candidates) {
+            if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+            Write-Host "Trying strictly older release '$($cand.Tag)' as Velopack delta baseline for $($env:TARGET_VER)..."
+            gh release download $cand.Tag --pattern "releases.win.json" --pattern "RELEASES" --pattern "ClipSyncApp-*-full.nupkg" --dir $stageDir --clobber 2>&1 | Write-Host
+            $feedPath = Join-Path $stageDir "releases.win.json"
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $feedPath)) {
+              $global:LASTEXITCODE = 0
+              continue
+            }
+
+            $validBaseline = $true
+            try {
+              $feed = Get-Content $feedPath -Raw | ConvertFrom-Json
+              foreach ($asset in @($feed.Assets)) {
+                $assetSv = Parse-SemVer ([string]$asset.Version)
+                if ($null -eq $assetSv -or (Compare-SemVer $assetSv $targetSv) -ge 0) {
+                  Write-Host "Skipping '$($cand.Tag)': releases.win.json contains version '$($asset.Version)' >= '$($env:TARGET_VER)'."
+                  $validBaseline = $false
+                  break
+                }
+              }
+            } catch {
+              Write-Host "Skipping '$($cand.Tag)': failed to parse releases.win.json ($($_.Exception.Message))."
+              $validBaseline = $false
+            }
+
+            if ($validBaseline) {
+              foreach ($pkg in (Get-ChildItem $stageDir -Filter "ClipSyncApp-*-full.nupkg")) {
+                if ($pkg.Name -match '^ClipSyncApp-(.+)-full\.nupkg$') {
+                  $pkgSv = Parse-SemVer $Matches[1]
+                  if ($null -eq $pkgSv -or (Compare-SemVer $pkgSv $targetSv) -ge 0) {
+                    Write-Host "Skipping '$($cand.Tag)': package '$($pkg.Name)' version >= '$($env:TARGET_VER)'."
+                    $validBaseline = $false
+                    break
+                  }
+                }
+              }
+            }
+
+            if ($validBaseline) {
+              Get-ChildItem $stageDir | Copy-Item -Destination publish/velopack -Force
+              Write-Host "Loaded previous Velopack baseline from '$($cand.Tag)'."
+              $baselineLoaded = $true
+              break
+            }
+          }
+
+          if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+          if (-not $baselineLoaded) {
+            Get-ChildItem publish/velopack -ErrorAction SilentlyContinue | Remove-Item -Force -Recurse
+            Write-Host "No strictly older Velopack release baseline found for $($env:TARGET_VER); building clean full package."
+          }
+          $global:LASTEXITCODE = 0
 
       - name: Publish Windows App & Pack Velopack Installer + Portable
         shell: pwsh

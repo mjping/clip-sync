@@ -112,6 +112,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lobbyRoomAdapter: LobbyRoomAdapter
     private var currentTab: MainTab = MainTab.CLIPBOARD
     private var activePairJob: Job? = null
+    private var foregroundClipReadJob: Job? = null
+    private var pushNowJob: Job? = null
     private var relaySettingsExpanded: Boolean = false
     private var advancedSettingsExpanded: Boolean = false
     private var loadingSettingsUi: Boolean = false
@@ -279,8 +281,15 @@ class MainActivity : AppCompatActivity() {
         // Foreground fallback: if background clipboard monitor is not active, check clipboard once when returning to app
         val cfg = app.configStore.current
         if (!app.backgroundMonitor.status.value.active && cfg.syncEnabled && cfg.syncKey.isNotBlank()) {
-            app.clipboardController.readForegroundClipboard()?.let { captured ->
-                app.syncEngine.publishLocalCapture(captured)
+            val snapshot = app.clipboardController.captureForegroundSnapshot() ?: return
+            foregroundClipReadJob?.cancel()
+            foregroundClipReadJob = lifecycleScope.launch {
+                val captured = withContext(Dispatchers.IO) {
+                    app.clipboardController.resolveForegroundSnapshot(snapshot)
+                }
+                if (captured != null) {
+                    app.syncEngine.publishLocalCapture(captured)
+                }
             }
         }
     }
@@ -353,7 +362,8 @@ class MainActivity : AppCompatActivity() {
         historyAdapter = HistoryAdapter(
             onClick = { item -> copyHistoryItemLocally(item) },
             onPinClick = { item -> togglePinHistoryItem(item) },
-            onLongClick = { item -> showHistoryItemActionMenu(item) }
+            onLongClick = { item -> showHistoryItemActionMenu(item) },
+            thumbnailScope = lifecycleScope
         )
         val historyLm = LinearLayoutManager(this)
         binding.rvHistory.layoutManager = historyLm
@@ -394,17 +404,21 @@ class MainActivity : AppCompatActivity() {
     private fun copyHistoryItemLocally(item: SyncHistoryItem) {
         lifecycleScope.launch {
             val body = withContext(Dispatchers.IO) { app.historyStore.getBody(item.eventId) }
-            app.clipboardController.copyFromHistoryLocally(
+            val ok = app.clipboardController.copyFromHistoryLocallySuspend(
                 item.kind,
                 item.mime,
                 body?.fullText ?: item.fullText ?: item.previewText,
                 body?.htmlContent ?: item.htmlContent,
                 item.imageFilePath
             )
-            if (!item.isPinned) {
+            if (ok && !item.isPinned) {
                 withContext(Dispatchers.IO) { app.historyStore.touchToTop(item.eventId) }
             }
-            Toast.makeText(this@MainActivity, "已复制到本机剪贴板", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this@MainActivity,
+                if (ok) "已复制到本机剪贴板" else "复制失败，缓存文件可能已失效",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -802,16 +816,27 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "剪贴板同步已暂停（仅传文件模式），请先开启剪贴板同步", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            val captured = app.clipboardController.readForegroundClipboard()
-            if (captured != null) {
-                val sent = app.syncEngine.publishLocalCapture(captured)
-                Toast.makeText(
-                    this,
-                    if (sent) "正在发送当前剪贴板到电脑" else "同步服务尚未就绪，请稍后重试",
-                    Toast.LENGTH_SHORT
-                ).show()
-            } else {
+            if (pushNowJob?.isActive == true) return@setOnClickListener
+            val snapshot = app.clipboardController.captureForegroundSnapshot()
+            if (snapshot == null) {
                 Toast.makeText(this, "剪贴板为空、已同步过或超过 10MB", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            pushNowJob = lifecycleScope.launch {
+                val captured = withContext(Dispatchers.IO) {
+                    app.clipboardController.resolveForegroundSnapshot(snapshot)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (captured != null) {
+                    val sent = app.syncEngine.publishLocalCapture(captured)
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (sent) "正在发送当前剪贴板到电脑" else "同步服务尚未就绪，请稍后重试",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "剪贴板为空、已同步过或超过 10MB", Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
