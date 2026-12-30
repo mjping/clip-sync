@@ -202,6 +202,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<IReadOnlyList<LobbyRoomDisplayItem>, string?>? LobbyRoomsChanged;
     public event Action<string, bool>? RoomMetaSynced;
     public event Action<string>? RelayPublicRoomIdAssigned;
+    public event Action<string>? StartupNotice;
 
     public HybridSyncEngine(
         AppSettings settings,
@@ -270,6 +271,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         _lanServer.FileAckReceived += (ack, peerId) => _fileTransferManager?.HandleIncomingAck(ack, $"lan-in:{peerId}");
         _lanServer.FileCancelReceived += (cancel, _) => _fileTransferManager?.HandleIncomingCancel(cancel);
         _lanServer.Start();
+        if (!_lanServer.IsListening && !string.IsNullOrWhiteSpace(_lanServer.LastStartError))
+            StartupNotice?.Invoke(_lanServer.LastStartError);
 
         _udpDiscovery = new LanUdpDiscovery(
             _settings.LanUdpPort,
@@ -543,7 +546,10 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         IReadOnlyList<SavedRoom>? savedRooms,
         CancellationToken ct = default)
     {
-        var normalized = RoomNameGenerator.Normalize(rawName, string.Empty);
+        if (string.IsNullOrWhiteSpace(rawName))
+            return (false, "房间名不能为空");
+
+        var normalized = RoomNameGenerator.Normalize(rawName);
         if (string.IsNullOrWhiteSpace(normalized))
             return (false, "房间名不能为空");
 
@@ -1508,9 +1514,12 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         foreach (var kv in _discoveredLanDevices)
         {
             var dev = kv.Value;
+            var isSameGroup = dev.IsSameGroup ||
+                _sameGroupLanDeviceIds.ContainsKey(dev.DeviceId) ||
+                string.Equals(dev.GroupId, _keys.GroupId, StringComparison.OrdinalIgnoreCase);
             merged[kv.Key] = dev with
             {
-                IsSameGroup = string.Equals(dev.GroupId, _keys.GroupId, StringComparison.OrdinalIgnoreCase),
+                IsSameGroup = isSameGroup,
                 IsConnected = connectedIds.Contains(dev.DeviceId)
             };
         }
@@ -1650,13 +1659,17 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var publicRoomId = !string.IsNullOrWhiteSpace(packet.PublicRoomId) ? packet.PublicRoomId.Trim() : existing?.PublicRoomId;
         var peerCount = packet.PeerCount is > 0 ? packet.PeerCount.Value : (existing?.PeerCount ?? 1);
 
+        var resolvedGroupId = !string.IsNullOrWhiteSpace(packet.GroupId)
+            ? packet.GroupId
+            : (existing?.GroupId ?? string.Empty);
+
         _discoveredLanDevices[packet.DeviceId] = new DiscoveredLanDevice(
             packet.DeviceId,
             string.IsNullOrWhiteSpace(packet.DeviceName) ? packet.DeviceId : packet.DeviceName.Trim(),
             string.IsNullOrWhiteSpace(packet.Platform) ? ProtocolConstants.PlatformWindows : packet.Platform.Trim().ToLowerInvariant(),
             host,
             packet.WsPort,
-            packet.GroupId ?? string.Empty,
+            resolvedGroupId,
             isVerifiedSameGroup || (existing?.IsSameGroup ?? false),
             isConnected,
             DateTimeOffset.UtcNow,

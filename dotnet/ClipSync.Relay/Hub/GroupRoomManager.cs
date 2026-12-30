@@ -73,10 +73,13 @@ public sealed class GroupRoom
 
 public sealed class GroupRoomManager
 {
+    private const int MaxTrackedRateLimitIps = 4096;
     private readonly Lock _globalGate = new();
+    private readonly Lock _rateLimitGate = new();
     private readonly Dictionary<string, GroupRoom> _rooms = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, GroupRoom> _roomsByPublicId = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _passwordFailuresByIp = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Queue<DateTimeOffset>> _passwordFailuresByIp = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Queue<(DateTimeOffset At, string GroupId)>> _groupProbesByIp = new(StringComparer.OrdinalIgnoreCase);
     private readonly RelayOptions _options;
     private readonly ILogger<GroupRoomManager> _logger;
     private long _totalCachedBytes;
@@ -181,34 +184,117 @@ public sealed class GroupRoomManager
     public bool IsPasswordRateLimited(string clientIp)
     {
         var max = Math.Max(1, _options.MaxRoomPasswordFailuresPerMinute);
-        if (!_passwordFailuresByIp.TryGetValue(clientIp, out var queue))
-            return false;
-
         var cutoff = DateTimeOffset.UtcNow.AddSeconds(-60);
-        lock (queue)
+        lock (_rateLimitGate)
         {
+            if (!_passwordFailuresByIp.TryGetValue(clientIp, out var queue))
+                return false;
+
             while (queue.Count > 0 && queue.Peek() < cutoff)
                 queue.Dequeue();
+
+            if (queue.Count == 0)
+            {
+                _passwordFailuresByIp.Remove(clientIp);
+                return false;
+            }
             return queue.Count >= max;
         }
     }
 
     public void RecordPasswordFailure(string clientIp)
     {
-        var queue = _passwordFailuresByIp.GetOrAdd(clientIp, _ => new Queue<DateTimeOffset>());
         var now = DateTimeOffset.UtcNow;
         var cutoff = now.AddSeconds(-60);
-        lock (queue)
+        lock (_rateLimitGate)
         {
+            PruneStaleRateLimitEntriesLocked(cutoff);
+            if (!_passwordFailuresByIp.TryGetValue(clientIp, out var queue))
+            {
+                queue = new Queue<DateTimeOffset>();
+                _passwordFailuresByIp[clientIp] = queue;
+            }
             while (queue.Count > 0 && queue.Peek() < cutoff)
                 queue.Dequeue();
             queue.Enqueue(now);
         }
     }
 
-    public (bool Available, string? Message) CheckRoomNameAvailable(string rawRoomName, string? excludeGroupId = null)
+    /// <summary>
+    /// 限制单 IP 每分钟对大量不同 GroupId 的盲测探测（允许同一房间正常重连），防止省略 expectedPublicRoomId 绕过大厅密码限流。
+    /// </summary>
+    public bool TryRecordGroupAuthAttempt(string clientIp, string groupId)
     {
-        var normalized = RoomNameGenerator.Normalize(rawRoomName, string.Empty);
+        var maxDistinctGroups = Math.Max(20, _options.MaxRoomPasswordFailuresPerMinute * 3);
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now.AddSeconds(-60);
+        lock (_rateLimitGate)
+        {
+            PruneStaleRateLimitEntriesLocked(cutoff);
+            if (!_groupProbesByIp.TryGetValue(clientIp, out var queue))
+            {
+                queue = new Queue<(DateTimeOffset, string)>();
+                _groupProbesByIp[clientIp] = queue;
+            }
+
+            while (queue.Count > 0 && queue.Peek().At < cutoff)
+                queue.Dequeue();
+
+            var seenGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in queue)
+                seenGroups.Add(entry.GroupId);
+
+            if (!seenGroups.Contains(groupId) && seenGroups.Count >= maxDistinctGroups)
+                return false;
+
+            queue.Enqueue((now, groupId));
+            return true;
+        }
+    }
+
+    private void PruneStaleRateLimitEntriesLocked(DateTimeOffset cutoff)
+    {
+        if (_passwordFailuresByIp.Count > 64)
+        {
+            var expiredIps = new List<string>();
+            foreach (var kv in _passwordFailuresByIp)
+            {
+                while (kv.Value.Count > 0 && kv.Value.Peek() < cutoff)
+                    kv.Value.Dequeue();
+                if (kv.Value.Count == 0)
+                    expiredIps.Add(kv.Key);
+            }
+            foreach (var ip in expiredIps)
+                _passwordFailuresByIp.Remove(ip);
+
+            if (_passwordFailuresByIp.Count >= MaxTrackedRateLimitIps)
+                _passwordFailuresByIp.Clear();
+        }
+
+        if (_groupProbesByIp.Count > 64)
+        {
+            var expiredProbeIps = new List<string>();
+            foreach (var kv in _groupProbesByIp)
+            {
+                while (kv.Value.Count > 0 && kv.Value.Peek().At < cutoff)
+                    kv.Value.Dequeue();
+                if (kv.Value.Count == 0)
+                    expiredProbeIps.Add(kv.Key);
+            }
+            foreach (var ip in expiredProbeIps)
+                _groupProbesByIp.Remove(ip);
+
+            if (_groupProbesByIp.Count >= MaxTrackedRateLimitIps)
+                _groupProbesByIp.Clear();
+        }
+    }
+
+    public (bool Available, string? Message) CheckRoomNameAvailable(string? rawRoomName, string? excludeGroupId = null)
+    {
+        if (string.IsNullOrWhiteSpace(rawRoomName))
+            return (false, "房间名不能为空");
+
+        var normalized = RoomNameGenerator.Normalize(rawRoomName);
         if (string.IsNullOrWhiteSpace(normalized))
             return (false, "房间名不能为空");
 
@@ -319,6 +405,9 @@ public sealed class GroupRoomManager
                 if (_rooms.Count >= _options.MaxGroups)
                     EvictIdleRoomLocked();
 
+                if (_rooms.Count >= _options.MaxGroups)
+                    throw new RelayCapacityExceededException("当前中转站活跃房间已达上限，请稍后再试");
+
                 room = new GroupRoom(session.GroupId);
                 _rooms[session.GroupId] = room;
                 _roomsByPublicId[room.PublicRoomId] = room;
@@ -365,7 +454,7 @@ public sealed class GroupRoomManager
                     .Select(p => p.ToPeerInfo())
                     .ToList();
 
-                latestMeta = GetValidLatestLocked(room)?.Envelope.ToLatestMeta();
+                latestMeta = GetValidLatestUnderGlobalGateLocked(room)?.Envelope.ToLatestMeta();
             }
         }
 
@@ -477,6 +566,9 @@ public sealed class GroupRoomManager
         FileDoneMessage done,
         CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(done.TransferId))
+            return;
+
         sender.FileRoutes.TryRemove(done.TransferId, out var route);
         var targets = GetFileForwardTargets(room, sender.DeviceId, route);
 
@@ -501,6 +593,9 @@ public sealed class GroupRoomManager
         FileAckMessage ack,
         CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(ack.TransferId) || string.IsNullOrWhiteSpace(ack.SenderId))
+            return;
+
         RelayPeerSession? senderPeer = null;
         lock (room.Gate)
         {
@@ -529,6 +624,9 @@ public sealed class GroupRoomManager
         FileCancelMessage cancel,
         CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(cancel.TransferId))
+            return;
+
         from.FileRoutes.TryRemove(cancel.TransferId, out var route);
 
         List<RelayPeerSession> targets;
@@ -700,21 +798,41 @@ public sealed class GroupRoomManager
 
     public async Task HandlePullLatestAsync(GroupRoom room, RelayPeerSession requester, string requestedEventId, CancellationToken ct)
     {
-        EncryptedBlobEnvelope? envelope;
+        EncryptedBlobEnvelope? envelope = null;
+        var needsExpiryCleanup = false;
+        var ttl = TimeSpan.FromMinutes(Math.Max(1, _options.LatestCacheTtlMinutes));
+
         lock (room.Gate)
         {
-            var latest = GetValidLatestLocked(room);
+            var latest = room.Latest;
             if (latest is null)
                 return;
 
-            if (!string.Equals(requestedEventId, "*", StringComparison.Ordinal) &&
-                !string.Equals(latest.Envelope.EventId, requestedEventId, StringComparison.Ordinal))
+            if (DateTimeOffset.UtcNow - latest.StoredAtUtc > ttl)
             {
-                return;
+                needsExpiryCleanup = true;
             }
-
-            envelope = latest.Envelope;
+            else if (string.Equals(requestedEventId, "*", StringComparison.Ordinal) ||
+                     string.Equals(latest.Envelope.EventId, requestedEventId, StringComparison.Ordinal))
+            {
+                envelope = latest.Envelope;
+            }
         }
+
+        if (needsExpiryCleanup)
+        {
+            lock (_globalGate)
+            {
+                lock (room.Gate)
+                {
+                    _ = GetValidLatestUnderGlobalGateLocked(room);
+                }
+            }
+            return;
+        }
+
+        if (envelope is null)
+            return;
 
         var frames = BinaryChunkCodec.SplitIntoFrames(envelope, isBackfill: true);
         foreach (var frame in frames)
@@ -748,7 +866,7 @@ public sealed class GroupRoomManager
         }
     }
 
-    private CachedLatestEntry? GetValidLatestLocked(GroupRoom room)
+    private CachedLatestEntry? GetValidLatestUnderGlobalGateLocked(GroupRoom room)
     {
         if (room.Latest is null) return null;
         var ttl = TimeSpan.FromMinutes(Math.Max(1, _options.LatestCacheTtlMinutes));
@@ -756,7 +874,7 @@ public sealed class GroupRoomManager
         {
             var expiredSize = room.Latest.SizeBytes;
             room.Latest = null;
-            Interlocked.Add(ref _totalCachedBytes, -expiredSize);
+            _totalCachedBytes = Math.Max(0, _totalCachedBytes - expiredSize);
             return null;
         }
         return room.Latest;
@@ -797,21 +915,36 @@ public sealed class GroupRoomManager
 
     private void EvictIdleRoomLocked()
     {
-        string? victimKey = null;
-        DateTimeOffset oldest = DateTimeOffset.MaxValue;
+        string? emptyVictimKey = null;
+        DateTimeOffset oldestEmpty = DateTimeOffset.MaxValue;
+        string? cachedVictimKey = null;
+        DateTimeOffset oldestCached = DateTimeOffset.MaxValue;
 
         foreach (var kv in _rooms)
         {
             lock (kv.Value.Gate)
             {
-                if (kv.Value.Peers.Count == 0 && kv.Value.LastActivityUtc < oldest)
+                if (kv.Value.Peers.Count != 0)
+                    continue;
+
+                // 优先淘汰无离线缓存的空房间，避免短连随机建房轻易挤空正常离线房间的待补发缓存
+                if (kv.Value.Latest is null)
                 {
-                    oldest = kv.Value.LastActivityUtc;
-                    victimKey = kv.Key;
+                    if (kv.Value.LastActivityUtc < oldestEmpty)
+                    {
+                        oldestEmpty = kv.Value.LastActivityUtc;
+                        emptyVictimKey = kv.Key;
+                    }
+                }
+                else if (kv.Value.LastActivityUtc < oldestCached)
+                {
+                    oldestCached = kv.Value.LastActivityUtc;
+                    cachedVictimKey = kv.Key;
                 }
             }
         }
 
+        var victimKey = emptyVictimKey ?? cachedVictimKey;
         if (victimKey is not null && _rooms.Remove(victimKey, out var removed))
         {
             _roomsByPublicId.Remove(removed.PublicRoomId);
@@ -853,3 +986,5 @@ public sealed class GroupRoomManager
         }
     }
 }
+
+public sealed class RelayCapacityExceededException(string message) : Exception(message);

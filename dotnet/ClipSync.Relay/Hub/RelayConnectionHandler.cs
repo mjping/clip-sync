@@ -1,5 +1,6 @@
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Text.Json;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Transport;
 using ClipSync.Protocol.Wire;
@@ -81,16 +82,17 @@ public sealed class RelayConnectionHandler
                 return;
             }
 
+            var clientIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var normalizedGroupId = auth.GroupId.ToLowerInvariant();
             if (!string.IsNullOrWhiteSpace(auth.ExpectedPublicRoomId))
             {
-                var clientIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
                 if (_rooms.IsPasswordRateLimited(clientIp))
                 {
                     await SendAuthErrorAndCloseAsync(conn, "RATE_LIMITED", "密码尝试过于频繁，请 1 分钟后再试", ct).ConfigureAwait(false);
                     return;
                 }
 
-                if (!_rooms.ValidateExpectedPublicRoom(auth.ExpectedPublicRoomId, auth.GroupId.ToLowerInvariant(), out var roomErrCode, out var roomErrMsg))
+                if (!_rooms.ValidateExpectedPublicRoom(auth.ExpectedPublicRoomId, normalizedGroupId, out var roomErrCode, out var roomErrMsg))
                 {
                     if (roomErrCode == "ROOM_PASSWORD_INVALID")
                         _rooms.RecordPasswordFailure(clientIp);
@@ -98,12 +100,17 @@ public sealed class RelayConnectionHandler
                     return;
                 }
             }
+            else if (!_rooms.TryRecordGroupAuthAttempt(clientIp, normalizedGroupId))
+            {
+                await SendAuthErrorAndCloseAsync(conn, "RATE_LIMITED", "房间连接尝试过于频繁，请 1 分钟后再试", ct).ConfigureAwait(false);
+                return;
+            }
 
             var normalizedRoomName = string.IsNullOrWhiteSpace(auth.RoomName)
                 ? null
                 : RoomNameGenerator.Normalize(auth.RoomName);
             session = new RelayPeerSession(
-                auth.GroupId.ToLowerInvariant(),
+                normalizedGroupId,
                 auth.DeviceId.Trim(),
                 string.IsNullOrWhiteSpace(auth.DeviceName) ? auth.DeviceId : auth.DeviceName.Trim(),
                 auth.Platform.Trim().ToLowerInvariant(),
@@ -111,7 +118,18 @@ public sealed class RelayConnectionHandler
                 normalizedRoomName,
                 auth.RoomVisible);
 
-            var (room, otherPeers, latestMeta) = await _rooms.JoinAsync(session, ct).ConfigureAwait(false);
+            GroupRoom room;
+            List<PeerInfo> otherPeers;
+            LatestItemMeta? latestMeta;
+            try
+            {
+                (room, otherPeers, latestMeta) = await _rooms.JoinAsync(session, ct).ConfigureAwait(false);
+            }
+            catch (RelayCapacityExceededException capEx)
+            {
+                await SendAuthErrorAndCloseAsync(conn, "SERVER_BUSY", capEx.Message, ct).ConfigureAwait(false);
+                return;
+            }
             joinedRoom = room;
 
             await conn.SendControlAsync(
@@ -171,10 +189,16 @@ public sealed class RelayConnectionHandler
             if (session is not null)
                 _logger.LogInformation("Peer timed out or cancelled: device={Device}", session.DeviceId);
         }
-        catch (Exception ex) when (ex is WebSocketException or InvalidDataException)
+        catch (Exception ex) when (ex is WebSocketException or InvalidDataException or JsonException or FormatException or ArgumentException)
         {
+            if (joinedRoom is null && conn.IsOpen && ex is not WebSocketException)
+            {
+                await SendAuthErrorAndCloseAsync(conn, "PROTOCOL_ERROR", "Malformed protocol message.", CancellationToken.None).ConfigureAwait(false);
+            }
             if (session is not null)
                 _logger.LogInformation("Peer disconnected ({Reason}): device={Device}", ex.Message, session.DeviceId);
+            else
+                _logger.LogDebug("Rejected malformed client frame before auth: {Reason}", ex.Message);
         }
         finally
         {
@@ -316,6 +340,13 @@ public sealed class RelayConnectionHandler
         {
             errCode = "INVALID_DEVICE";
             errMsg = "Invalid deviceId.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(auth.Platform) || auth.Platform.Length > 32)
+        {
+            errCode = "INVALID_PLATFORM";
+            errMsg = "Invalid platform.";
             return false;
         }
 

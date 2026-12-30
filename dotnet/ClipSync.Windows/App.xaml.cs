@@ -227,6 +227,7 @@ public partial class App : System.Windows.Application
         };
         engine.DiscoveredDevicesChanged += devices => _mainWindow?.UpdateLanDevices(devices);
         engine.LobbyRoomsChanged += (rooms, notice) => _mainWindow?.UpdateLobbyRooms(rooms, notice);
+        engine.StartupNotice += notice => _mainWindow?.ShowNotice(notice);
         engine.RelayPublicRoomIdAssigned += pubId =>
         {
             Dispatcher.Invoke(() =>
@@ -478,6 +479,11 @@ public partial class App : System.Windows.Application
                 _mainWindow?.ShowNotice($"{restoredNote}快捷浮窗快捷键已设为 {res.ActiveLabel}");
             }
         }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Shortcut", "Failed applying quick popup shortcut configuration", ex);
+            _mainWindow?.ShowNotice($"快捷键设置失败：{ex.Message}");
+        }
         finally
         {
             _mainWindow?.SetQuickPopupControlsEnabled(true);
@@ -507,43 +513,82 @@ public partial class App : System.Windows.Application
         await GlobalShortcutHost.PasteIntoWindowAsync(targetHwnd).ConfigureAwait(false);
     }
 
+    private void InvalidatePendingUpdateIfNotReady()
+    {
+        if (_updateBusy || _updateDownloaded || _pendingUpdate is null) return;
+        _pendingUpdate = null;
+        _updateDialog?.Close();
+        RefreshIdleUpdateUi();
+    }
+
     private async void OnRelayEnabledChanged(bool enabled)
     {
-        await RunExclusiveRoomSwitchAsync("正在切换中转连接...", async () =>
+        try
         {
-            _settings.RelayEnabled = enabled;
-            AppSettingsStore.Save(_settings);
-            if (_syncEngine is not null)
-                await _syncEngine.ApplyRelaySwitchAsync();
-        }, waitForInitialConnect: false);
+            await RunExclusiveRoomSwitchAsync("正在切换中转连接...", async () =>
+            {
+                _settings.RelayEnabled = enabled;
+                AppSettingsStore.Save(_settings);
+                InvalidatePendingUpdateIfNotReady();
+                if (_syncEngine is not null)
+                    await _syncEngine.ApplyRelaySwitchAsync();
+            }, waitForInitialConnect: false);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("App", "Unhandled error toggling relay", ex);
+            _mainWindow?.ShowNotice($"切换中转失败：{ex.Message}");
+        }
     }
 
     private async void OnSettingsSaved(AppSettings updated)
     {
         if (!GuardNotSwitchingRoom("正在切换房间，请稍后再保存设置")) return;
 
-        var saved = await RunExclusiveRoomSwitchAsync("正在应用设置并重新连接...", async () =>
+        try
         {
-            AppSettingsStore.Save(updated);
-            _settings = updated;
-            _mainWindow?.LoadSettingsIntoForm(_settings);
-            await RestartSyncEngineAsync().ConfigureAwait(true);
-        }).ConfigureAwait(true);
-        if (saved) _mainWindow?.ShowNotice("设置已保存并重新连接");
+            var relayChanged = _settings.RelayEnabled != updated.RelayEnabled ||
+                               !string.Equals(_settings.RelayUrl, updated.RelayUrl, StringComparison.Ordinal) ||
+                               !string.Equals(_settings.RelayToken, updated.RelayToken, StringComparison.Ordinal);
+
+            var saved = await RunExclusiveRoomSwitchAsync("正在应用设置并重新连接...", async () =>
+            {
+                AppSettingsStore.Save(updated);
+                _settings = updated;
+                if (relayChanged)
+                    InvalidatePendingUpdateIfNotReady();
+                _mainWindow?.LoadSettingsIntoForm(_settings);
+                await RestartSyncEngineAsync().ConfigureAwait(true);
+            }).ConfigureAwait(true);
+            if (saved) _mainWindow?.ShowNotice("设置已保存并重新连接");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("App", "Unhandled error saving settings", ex);
+            _mainWindow?.ShowNotice($"保存设置失败：{ex.Message}");
+        }
     }
 
     private async void OnCreateRoomCompleted(string roomName, string password, bool visibleInLobby)
     {
-        var ok = await RunExclusiveRoomSwitchAsync($"正在创建并进入房间「{roomName}」...", async () =>
+        try
         {
-            _settings.UpsertCurrentRoomIntoSaved();
-            _settings = _settings.WithSyncKey(password, roomName, visibleInLobby);
-            AppSettingsStore.Save(_settings);
-            _mainWindow?.LoadPairingSettings(_settings);
-            await RestartSyncEngineAsync().ConfigureAwait(true);
-        }).ConfigureAwait(true);
-        if (ok)
-            _mainWindow?.ShowNotice($"已新建并进入房间「{_settings.RoomName}」");
+            var ok = await RunExclusiveRoomSwitchAsync($"正在创建并进入房间「{roomName}」...", async () =>
+            {
+                _settings.UpsertCurrentRoomIntoSaved();
+                _settings = _settings.WithSyncKey(password, roomName, visibleInLobby);
+                AppSettingsStore.Save(_settings);
+                _mainWindow?.LoadPairingSettings(_settings);
+                await RestartSyncEngineAsync().ConfigureAwait(true);
+            }).ConfigureAwait(true);
+            if (ok)
+                _mainWindow?.ShowNotice($"已新建并进入房间「{_settings.RoomName}」");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("App", "Unhandled error creating room", ex);
+            _mainWindow?.ShowNotice($"创建房间失败：{ex.Message}");
+        }
     }
 
     private async void OnDirectJoinRoomRequested(string password, bool filesOnly)
@@ -555,28 +600,36 @@ public partial class App : System.Windows.Application
         try { targetGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(key).GroupId; }
         catch { return; }
 
-        var ok = await RunExclusiveRoomSwitchAsync("正在切换并连接目标房间...", async () =>
+        try
         {
-            _settings.UpsertCurrentRoomIntoSaved();
-            var existingSaved = _settings.SavedRooms.FirstOrDefault(r =>
-                string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
-            var initialName = existingSaved is not null && !string.IsNullOrWhiteSpace(existingSaved.RoomName)
-                ? existingSaved.RoomName
-                : (_syncEngine?.PickUniqueRandomRoomName(_settings.SavedRooms) ?? RoomNameGenerator.Generate());
-            var visible = existingSaved?.VisibleInLobby ?? false;
+            var ok = await RunExclusiveRoomSwitchAsync("正在切换并连接目标房间...", async () =>
+            {
+                _settings.UpsertCurrentRoomIntoSaved();
+                var existingSaved = _settings.SavedRooms.FirstOrDefault(r =>
+                    string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
+                var initialName = existingSaved is not null && !string.IsNullOrWhiteSpace(existingSaved.RoomName)
+                    ? existingSaved.RoomName
+                    : (_syncEngine?.PickUniqueRandomRoomName(_settings.SavedRooms) ?? RoomNameGenerator.Generate());
+                var visible = existingSaved?.VisibleInLobby ?? false;
 
-            _settings = _settings.WithSyncKey(key, initialName, visible);
-            _settings.SyncEnabled = !filesOnly;
-            AppSettingsStore.Save(_settings);
-            _mainWindow?.LoadPairingSettings(_settings);
-            await RestartSyncEngineAsync().ConfigureAwait(true);
-        }).ConfigureAwait(true);
+                _settings = _settings.WithSyncKey(key, initialName, visible);
+                _settings.SyncEnabled = !filesOnly;
+                AppSettingsStore.Save(_settings);
+                _mainWindow?.LoadPairingSettings(_settings);
+                await RestartSyncEngineAsync().ConfigureAwait(true);
+            }).ConfigureAwait(true);
 
-        if (ok)
+            if (ok)
+            {
+                _mainWindow?.ShowNotice(filesOnly
+                    ? $"已进入房间「{_settings.RoomName}」（已临时关闭剪贴板，仅传文件）"
+                    : $"已进入房间「{_settings.RoomName}」");
+            }
+        }
+        catch (Exception ex)
         {
-            _mainWindow?.ShowNotice(filesOnly
-                ? $"已进入房间「{_settings.RoomName}」（已临时关闭剪贴板，仅传文件）"
-                : $"已进入房间「{_settings.RoomName}」");
+            AppLogger.Error("App", "Unhandled error joining room directly", ex);
+            _mainWindow?.ShowNotice($"进入房间失败：{ex.Message}");
         }
     }
 
@@ -584,15 +637,23 @@ public partial class App : System.Windows.Application
     {
         if (string.IsNullOrWhiteSpace(room.SyncKey)) return;
         var label = string.IsNullOrWhiteSpace(room.RoomName) ? "目标房间" : room.RoomName;
-        var ok = await RunExclusiveRoomSwitchAsync($"正在切换到房间「{label}」...", async () =>
+        try
         {
-            _settings = _settings.WithSyncKey(room.SyncKey, room.RoomName, room.VisibleInLobby);
-            AppSettingsStore.Save(_settings);
-            _mainWindow?.LoadPairingSettings(_settings);
-            await RestartSyncEngineAsync().ConfigureAwait(true);
-        }).ConfigureAwait(true);
-        if (ok)
-            _mainWindow?.ShowNotice($"已切换到房间「{_settings.RoomName}」");
+            var ok = await RunExclusiveRoomSwitchAsync($"正在切换到房间「{label}」...", async () =>
+            {
+                _settings = _settings.WithSyncKey(room.SyncKey, room.RoomName, room.VisibleInLobby);
+                AppSettingsStore.Save(_settings);
+                _mainWindow?.LoadPairingSettings(_settings);
+                await RestartSyncEngineAsync().ConfigureAwait(true);
+            }).ConfigureAwait(true);
+            if (ok)
+                _mainWindow?.ShowNotice($"已切换到房间「{_settings.RoomName}」");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("App", "Unhandled error switching saved room", ex);
+            _mainWindow?.ShowNotice($"切换房间失败：{ex.Message}");
+        }
     }
 
     private void OnDeleteSavedRoomRequested(string groupId)
@@ -607,33 +668,41 @@ public partial class App : System.Windows.Application
 
     private async void OnJoinLobbyRoomRequested(LobbyRoomDisplayItem room, string verifiedPassword, bool filesOnly)
     {
-        var ok = await RunExclusiveRoomSwitchAsync($"正在进入房间「{room.RoomName}」...", async () =>
+        try
         {
-            _settings.UpsertCurrentRoomIntoSaved();
-            string targetGid = string.Empty;
-            try { targetGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(verifiedPassword).GroupId; } catch { }
-            var existingSaved = string.IsNullOrWhiteSpace(targetGid)
-                ? null
-                : _settings.SavedRooms.FirstOrDefault(r => string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
-            var visible = existingSaved?.VisibleInLobby ?? true;
+            var ok = await RunExclusiveRoomSwitchAsync($"正在进入房间「{room.RoomName}」...", async () =>
+            {
+                _settings.UpsertCurrentRoomIntoSaved();
+                string targetGid = string.Empty;
+                try { targetGid = ClipSync.Protocol.Crypto.SyncCrypto.DeriveKeys(verifiedPassword).GroupId; } catch { }
+                var existingSaved = string.IsNullOrWhiteSpace(targetGid)
+                    ? null
+                    : _settings.SavedRooms.FirstOrDefault(r => string.Equals(r.GroupId, targetGid, StringComparison.OrdinalIgnoreCase));
+                var visible = existingSaved?.VisibleInLobby ?? true;
 
-            _settings = _settings.WithSyncKey(verifiedPassword, room.RoomName, visibleInLobby: visible);
-            if (!string.IsNullOrWhiteSpace(room.PublicRoomId))
-                _settings.UpdateCurrentRoomPublicId(room.PublicRoomId);
-            _settings.SyncEnabled = !filesOnly;
-            AppSettingsStore.Save(_settings);
-            _mainWindow?.LoadPairingSettings(_settings);
-            await RestartSyncEngineAsync().ConfigureAwait(true);
+                _settings = _settings.WithSyncKey(verifiedPassword, room.RoomName, visibleInLobby: visible);
+                if (!string.IsNullOrWhiteSpace(room.PublicRoomId))
+                    _settings.UpdateCurrentRoomPublicId(room.PublicRoomId);
+                _settings.SyncEnabled = !filesOnly;
+                AppSettingsStore.Save(_settings);
+                _mainWindow?.LoadPairingSettings(_settings);
+                await RestartSyncEngineAsync().ConfigureAwait(true);
 
-            if (room.HasLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0 && !string.IsNullOrWhiteSpace(room.LanDeviceId))
-                _syncEngine?.ConnectOutboundLanPeer(room.LanDeviceId, room.LanHost, room.LanWsPort);
-        }).ConfigureAwait(true);
+                if (room.HasLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0 && !string.IsNullOrWhiteSpace(room.LanDeviceId))
+                    _syncEngine?.ConnectOutboundLanPeer(room.LanDeviceId, room.LanHost, room.LanWsPort);
+            }).ConfigureAwait(true);
 
-        if (ok)
+            if (ok)
+            {
+                _mainWindow?.ShowNotice(filesOnly
+                    ? $"已进入房间「{_settings.RoomName}」（已临时关闭剪贴板，仅传文件）"
+                    : $"已进入房间「{_settings.RoomName}」");
+            }
+        }
+        catch (Exception ex)
         {
-            _mainWindow?.ShowNotice(filesOnly
-                ? $"已进入房间「{_settings.RoomName}」（已临时关闭剪贴板，仅传文件）"
-                : $"已进入房间「{_settings.RoomName}」");
+            AppLogger.Error("App", "Unhandled error joining lobby room", ex);
+            _mainWindow?.ShowNotice($"进入房间失败：{ex.Message}");
         }
     }
 
@@ -661,6 +730,12 @@ public partial class App : System.Windows.Application
             if (waitForInitialConnect && _syncEngine is not null)
                 await _syncEngine.WaitForInitialConnectSettledAsync(4_000).ConfigureAwait(true);
             return true;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("App", $"Room/settings operation failed: {ex.Message}", ex);
+            _mainWindow?.ShowNotice($"操作失败：{ex.Message}");
+            return false;
         }
         finally
         {
@@ -711,29 +786,45 @@ public partial class App : System.Windows.Application
     private async void CopyPairingTextLocally(string text, string notice)
     {
         if (_clipboardMonitor is null) return;
-        var copied = await _clipboardMonitor.CopyLocalHistoryAsync(
-            ProtocolConstants.KindText, ProtocolConstants.MimeTextPlain, text, null, null, null);
-        _mainWindow?.ShowNotice(copied ? notice : "复制失败，请重试");
+        try
+        {
+            var copied = await _clipboardMonitor.CopyLocalHistoryAsync(
+                ProtocolConstants.KindText, ProtocolConstants.MimeTextPlain, text, null, null, null);
+            _mainWindow?.ShowNotice(copied ? notice : "复制失败，请重试");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("App", $"CopyPairingTextLocally failed: {ex.Message}", ex);
+            _mainWindow?.ShowNotice("复制失败，请重试");
+        }
     }
 
     private async void OnHistoryRecopyRequested(SyncHistoryItem item)
     {
         if (_clipboardMonitor is null) return;
-        var body = await Task.Run(() => _historyDb.GetBody(item.EventId)).ConfigureAwait(true);
-        var ok = await _clipboardMonitor.CopyLocalHistoryAsync(
-            item.Kind,
-            item.Mime,
-            body?.FullText ?? item.PreviewText,
-            body?.HtmlContent,
-            body?.RtfContent,
-            item.ImageFilePath).ConfigureAwait(true);
-        if (ok && !item.IsPinned)
+        try
         {
-            var now = DateTimeOffset.UtcNow;
-            if (await Task.Run(() => _historyDb.TouchToTop(item.EventId, now.ToUnixTimeMilliseconds())).ConfigureAwait(true))
-                _mainWindow?.PromoteHistoryItemToTop(item.EventId, now.LocalDateTime);
+            var body = await Task.Run(() => _historyDb.GetBody(item.EventId)).ConfigureAwait(true);
+            var ok = await _clipboardMonitor.CopyLocalHistoryAsync(
+                item.Kind,
+                item.Mime,
+                body?.FullText ?? item.PreviewText,
+                body?.HtmlContent,
+                body?.RtfContent,
+                item.ImageFilePath).ConfigureAwait(true);
+            if (ok && !item.IsPinned)
+            {
+                var now = DateTimeOffset.UtcNow;
+                if (await Task.Run(() => _historyDb.TouchToTop(item.EventId, now.ToUnixTimeMilliseconds())).ConfigureAwait(true))
+                    _mainWindow?.PromoteHistoryItemToTop(item.EventId, now.LocalDateTime);
+            }
+            _mainWindow?.ShowNotice(ok ? "已复制到本机剪贴板" : "复制失败，剪贴板正被占用或缓存文件已失效");
         }
-        _mainWindow?.ShowNotice("已复制到本机剪贴板");
+        catch (Exception ex)
+        {
+            AppLogger.Warn("App", $"OnHistoryRecopyRequested failed: {ex.Message}", ex);
+            _mainWindow?.ShowNotice("复制失败，请重试");
+        }
     }
 
     private async Task DeleteHistoryItemAsync(SyncHistoryItem item)
@@ -935,15 +1026,30 @@ public partial class App : System.Windows.Application
                 readyToDownload,
                 p =>
                 {
-                    var progressText = $"正在下载 v{readyToDownload.TargetVersion}（{deltaHint}包）...";
+                    var progressText = $"正在通过{readyToDownload.SourceLabel}下载 v{readyToDownload.TargetVersion}（{deltaHint}包）...";
                     _mainWindow?.UpdateAppUpdateUi(
                         readyToDownload.CurrentVersion,
                         true,
-                        $"正在下载 v{readyToDownload.TargetVersion}（{p}%）...",
+                        $"正在通过{readyToDownload.SourceLabel}下载 v{readyToDownload.TargetVersion}（{p}%）...",
                         "下载中...",
                         buttonEnabled: false,
                         progressPercent: p);
                     _updateDialog?.SetDownloading(progressText, p);
+                },
+                onSourceFallback: fallbackSource =>
+                {
+                    Dispatcher.Invoke(() =>
+                    {
+                        var fbText = $"中转下载失败，正在回退至 {fallbackSource} 下载 v{readyToDownload.TargetVersion}...";
+                        _mainWindow?.UpdateAppUpdateUi(
+                            readyToDownload.CurrentVersion,
+                            true,
+                            fbText,
+                            "下载中...",
+                            buttonEnabled: false,
+                            progressPercent: 0);
+                        _updateDialog?.SetDownloading(fbText, 0);
+                    });
                 }).ConfigureAwait(true);
 
             _updateDownloaded = true;

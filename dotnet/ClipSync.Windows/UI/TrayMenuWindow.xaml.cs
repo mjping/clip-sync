@@ -129,6 +129,17 @@ public partial class TrayMenuWindow : Window
         Close();
     }
 
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        if (!_isClosingForExit)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+        base.OnClosing(e);
+    }
+
     private void ApplyAutoStartVisual(bool enabled)
     {
         AutoStartBadge.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;

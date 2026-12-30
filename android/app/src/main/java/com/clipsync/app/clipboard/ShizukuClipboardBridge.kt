@@ -61,9 +61,15 @@ class ShizukuClipboardBridge(
         true
     }.getOrDefault(false)
 
+    private val stateLock = Any()
+
     @Volatile
     private var monitorService: IClipboardMonitorService? = null
+
+    @Volatile
     private var started = false
+
+    @Volatile
     private var bound = false
 
     private val userServiceArgs: Shizuku.UserServiceArgs by lazy {
@@ -76,6 +82,7 @@ class ShizukuClipboardBridge(
 
     private val eventCallback = object : IClipboardEventCallback.Stub() {
         override fun onTextChanged(text: String?, html: String?, originEventId: String?) {
+            if (!started) return
             val cleanHtml = html?.takeIf { it.isNotBlank() }
             if (!text.isNullOrEmpty() || cleanHtml != null) {
                 onTextCaptured(text.orEmpty(), cleanHtml, originEventId ?: "")
@@ -83,6 +90,10 @@ class ShizukuClipboardBridge(
         }
 
         override fun onImageChanged(mime: String?, pfd: ParcelFileDescriptor?, length: Int, originEventId: String?) {
+            if (!started) {
+                runCatching { pfd?.close() }
+                return
+            }
             if (mime.isNullOrBlank() || pfd == null || length <= 0) return
             try {
                 ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
@@ -94,7 +105,7 @@ class ShizukuClipboardBridge(
                         out.write(buf, 0, n)
                     }
                     val bytes = out.toByteArray()
-                    if (bytes.isNotEmpty()) {
+                    if (bytes.isNotEmpty() && started) {
                         onImageCaptured(mime, bytes, originEventId ?: "")
                     }
                 }
@@ -104,6 +115,7 @@ class ShizukuClipboardBridge(
         }
 
         override fun onStatusChanged(active: Boolean, message: String?) {
+            if (!started) return
             if (!message.isNullOrBlank() &&
                 (message.contains("失败") || message.contains("超过") || message.contains("异常"))
             ) {
@@ -121,27 +133,54 @@ class ShizukuClipboardBridge(
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             if (service == null || !service.pingBinder()) return
             val iface = IClipboardMonitorService.Stub.asInterface(service)
-            monitorService = iface
-            bound = true
+            val shouldStart = synchronized(stateLock) {
+                if (!started) {
+                    monitorService = null
+                    bound = false
+                    false
+                } else {
+                    monitorService = iface
+                    bound = true
+                    true
+                }
+            }
+            if (!shouldStart) {
+                AppLogger.info(tag, "Shizuku service connected after stop(); unbinding stale user service.")
+                runCatching { iface.stopMonitoring() }
+                runCatching { Shizuku.unbindUserService(userServiceArgs, this, true) }
+                return
+            }
             runCatching { iface.startMonitoring(eventCallback) }
                 .onSuccess { AppLogger.info(tag, "Shizuku clipboard monitor service connected and active.") }
                 .onFailure {
                     AppLogger.error(tag, "Failed to start Shizuku monitoring", it)
-                    _status.value = ShizukuStatus(true, true, true, false, "启动后台监听异常：${it.message}")
+                    if (started) {
+                        _status.value = ShizukuStatus(true, true, true, false, "启动后台监听异常：${it.message}")
+                    }
                 }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            monitorService = null
-            bound = false
+            val shouldRebind = synchronized(stateLock) {
+                monitorService = null
+                bound = false
+                started
+            }
+            if (!shouldRebind) return
             refreshAndBind()
         }
     }
 
-    private val binderReceivedListener = Shizuku.OnBinderReceivedListener { refreshAndBind() }
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        if (started) refreshAndBind()
+    }
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        monitorService = null
-        bound = false
+        val active = synchronized(stateLock) {
+            monitorService = null
+            bound = false
+            started
+        }
+        if (!active) return@OnBinderDeadListener
         val installed = isShizukuInstalled()
         _status.value = ShizukuStatus(
             installed = installed,
@@ -152,6 +191,7 @@ class ShizukuClipboardBridge(
         )
     }
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { code, result ->
+        if (!started) return@OnRequestPermissionResultListener
         if (code == requestCode) {
             if (result == PackageManager.PERMISSION_GRANTED) {
                 refreshAndBind()
@@ -185,8 +225,10 @@ class ShizukuClipboardBridge(
     }
 
     fun start() {
-        if (started) return
-        started = true
+        synchronized(stateLock) {
+            if (started) return
+            started = true
+        }
         Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
         Shizuku.addBinderDeadListener(binderDeadListener)
         Shizuku.addRequestPermissionResultListener(permissionListener)
@@ -215,6 +257,7 @@ class ShizukuClipboardBridge(
     }
 
     fun refreshAndBind() {
+        if (!started) return
         val installed = isShizukuInstalled()
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
@@ -254,17 +297,20 @@ class ShizukuClipboardBridge(
     }
 
     fun stop() {
-        if (!started) return
-        started = false
+        val oldService: IClipboardMonitorService?
+        synchronized(stateLock) {
+            if (!started) return
+            started = false
+            oldService = monitorService
+            monitorService = null
+            bound = false
+        }
         runCatching { Shizuku.removeBinderReceivedListener(binderReceivedListener) }
         runCatching { Shizuku.removeBinderDeadListener(binderDeadListener) }
         runCatching { Shizuku.removeRequestPermissionResultListener(permissionListener) }
-        runCatching { monitorService?.stopMonitoring() }
-        if (bound) {
-            runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
-        }
-        monitorService = null
-        bound = false
+        runCatching { oldService?.stopMonitoring() }
+        // 无论 bound 是否已完成均执行 unbind，拦截仍在进行中的异步绑定请求
+        runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
         _status.value = probePassiveStatus().copy(monitorActive = false)
     }
 }

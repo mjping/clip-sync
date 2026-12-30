@@ -17,6 +17,7 @@ class QuickSyncActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        (application as ClipSyncApplication).syncEngine.ensureStarted()
         SyncForegroundService.start(this)
     }
 
@@ -25,16 +26,26 @@ class QuickSyncActivity : Activity() {
         if (!hasFocus || !handled.compareAndSet(false, true)) return
 
         val app = application as ClipSyncApplication
+        app.syncEngine.ensureStarted()
         if (app.configStore.current.syncKey.isBlank()) {
             Toast.makeText(this, "ClipSync 尚未配对，请先扫码配置", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        if (!app.configStore.current.syncEnabled) {
+            Toast.makeText(this, "剪贴板同步已暂停（仅传文件模式），请先开启剪贴板同步", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
 
         val captured = app.clipboardController.readForegroundClipboard()
         if (captured != null) {
-            app.syncEngine.publishLocalCapture(captured)
-            Toast.makeText(this, "已发送剪贴板到电脑", Toast.LENGTH_SHORT).show()
+            val sent = app.syncEngine.publishLocalCapture(captured)
+            Toast.makeText(
+                this,
+                if (sent) "已发送剪贴板到电脑" else "当前正在切换房间或同步未就绪，请稍后重试",
+                Toast.LENGTH_SHORT
+            ).show()
         } else {
             Toast.makeText(this, "当前剪贴板无新内容或超过 10MB", Toast.LENGTH_SHORT).show()
         }

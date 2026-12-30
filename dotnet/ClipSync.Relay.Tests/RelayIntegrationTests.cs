@@ -1181,6 +1181,148 @@ public class RelayIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task UpdateProxy_Returns502InsteadOfStaleApkWhenUpstreamThrowsOnNewSha()
+    {
+        var tempCacheDir = Path.Combine(Path.GetTempPath(), $"clipsync-update-stale-test-{Guid.NewGuid():N}");
+        var apkV1 = "stale-apk-payload-v1"u8.ToArray();
+        var apkV2 = "fresh-apk-payload-v2"u8.ToArray();
+        var shaV1 = Convert.ToHexString(SHA256.HashData(apkV1)).ToLowerInvariant();
+        var shaV2 = Convert.ToHexString(SHA256.HashData(apkV2)).ToLowerInvariant();
+
+        var simulateUpstreamOutage = false;
+        var v1Prewarmed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var fakeHandler = new FakeUpstreamHandler(req =>
+        {
+            var fileName = Path.GetFileName(req.RequestUri!.AbsolutePath);
+            if (fileName == "latest.json")
+            {
+                var ver = simulateUpstreamOutage ? "2.2.13" : "2.2.12";
+                var sha = simulateUpstreamOutage ? shaV2 : shaV1;
+                var json = $$"""{"version":"{{ver}}","android":{"versionCode":20213,"fileName":"ClipSync-Android.apk","sha256":"{{sha}}"} }""";
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
+            }
+            if (fileName == "ClipSync-Android.apk")
+            {
+                if (simulateUpstreamOutage)
+                    throw new HttpRequestException("Simulated GitHub network outage");
+                v1Prewarmed.TrySetResult(true);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(apkV1) };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        try
+        {
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureServices(services =>
+                {
+                    var opts = new RelayOptions
+                    {
+                        EnableUpdateProxy = true,
+                        UpdateCacheDir = tempCacheDir,
+                        UpdateUpstreamBaseUrl = "https://updates.example.test/releases/",
+                        UpdateManifestTtlSeconds = 300
+                    };
+                    services.RemoveAll<RelayOptions>();
+                    services.AddSingleton(opts);
+                    services.RemoveAll<UpdateProxyService>();
+                    services.AddSingleton(sp => new UpdateProxyService(
+                        opts,
+                        sp.GetRequiredService<ILogger<UpdateProxyService>>(),
+                        new HttpClient(fakeHandler)));
+                });
+            });
+
+            using var client = factory.CreateClient();
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/updates/latest.json")).StatusCode);
+            await v1Prewarmed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(apkV1, await client.GetByteArrayAsync("/updates/ClipSync-Android.apk"));
+
+            // Refresh manifest to v2 while upstream binary endpoint throws network exceptions
+            simulateUpstreamOutage = true;
+            File.SetLastWriteTimeUtc(Path.Combine(tempCacheDir, "latest.json"), DateTime.UtcNow.AddHours(-1));
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/updates/latest.json")).StatusCode);
+
+            using var resp = await client.GetAsync("/updates/ClipSync-Android.apk");
+            Assert.Equal(HttpStatusCode.BadGateway, resp.StatusCode);
+        }
+        finally
+        {
+            if (Directory.Exists(tempCacheDir))
+                Directory.Delete(tempCacheDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Relay_RejectsMissingPlatform_MalformedJson_AndBlankRoomNameCheck()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        var wsClient = factory.Server.CreateWebSocketClient();
+        var keys = SyncCrypto.DeriveKeys("malformed-frame-test-key");
+
+        // 1. Missing platform field returns auth_err(INVALID_PLATFORM) gracefully
+        using (var rawWs = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None))
+        await using (var conn = new WebSocketConnection(rawWs))
+        {
+            var challenge = await ExpectControlAsync<ChallengeMessage>(conn, "challenge");
+            Assert.False(string.IsNullOrWhiteSpace(challenge.Nonce));
+            await conn.SendTextAsync($$"""{"t":"auth","v":1,"groupId":"{{keys.GroupId}}","deviceId":"dev-no-plat","deviceName":"NoPlat","latestTs":0,"sig":""}""", CancellationToken.None);
+            var err = await ExpectControlAsync<AuthErrorMessage>(conn, "auth_err");
+            Assert.Equal("INVALID_PLATFORM", err.Code);
+        }
+
+        // 2. Malformed JSON before auth returns auth_err(PROTOCOL_ERROR) gracefully
+        using (var rawWs = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None))
+        await using (var conn = new WebSocketConnection(rawWs))
+        {
+            _ = await ExpectControlAsync<ChallengeMessage>(conn, "challenge");
+            await conn.SendTextAsync("{not-valid-json", CancellationToken.None);
+            var err = await ExpectControlAsync<AuthErrorMessage>(conn, "auth_err");
+            Assert.Equal("PROTOCOL_ERROR", err.Code);
+        }
+
+        // 3. Blank check_room_name returns available=false instead of randomizing a room name
+        await using var peer = await ConnectAndAuthAsync(factory, keys, "dev-room-check", "PC", ProtocolConstants.PlatformWindows);
+        await peer.Conn.SendControlAsync(CheckRoomNameMessage.Create("   "), CancellationToken.None);
+        var checkRes = await ExpectControlAsync<CheckRoomNameResultMessage>(peer.Conn, "check_room_name_res");
+        Assert.False(checkRes.Available);
+        Assert.Contains("不能为空", checkRes.Message);
+    }
+
+    [Fact]
+    public async Task Relay_EnforcesMaxGroupsLimitWhenAllRoomsAreActive()
+    {
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureServices(services =>
+            {
+                var opts = new RelayOptions { MaxGroups = 2 };
+                services.RemoveAll<RelayOptions>();
+                services.AddSingleton(opts);
+            });
+        });
+
+        var keys1 = SyncCrypto.DeriveKeys("max-groups-key-001");
+        var keys2 = SyncCrypto.DeriveKeys("max-groups-key-002");
+        var keys3 = SyncCrypto.DeriveKeys("max-groups-key-003");
+
+        await using var p1 = await ConnectAndAuthAsync(factory, keys1, "dev-g1", "PC1", ProtocolConstants.PlatformWindows);
+        await using var p2 = await ConnectAndAuthAsync(factory, keys2, "dev-g2", "PC2", ProtocolConstants.PlatformWindows);
+
+        var wsClient = factory.Server.CreateWebSocketClient();
+        using var rawWs = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None);
+        await using var conn3 = new WebSocketConnection(rawWs);
+        var challenge = await ExpectControlAsync<ChallengeMessage>(conn3, "challenge");
+        var sig3 = SyncCrypto.ComputeClientAuthSignature(keys3.AuthKey, challenge.Nonce, keys3.GroupId, "dev-g3", ProtocolConstants.PlatformWindows);
+        await conn3.SendControlAsync(AuthMessage.Create(keys3.GroupId, "dev-g3", "PC3", ProtocolConstants.PlatformWindows, null, 0, sig3), CancellationToken.None);
+
+        var err = await ExpectControlAsync<AuthErrorMessage>(conn3, "auth_err");
+        Assert.Equal("SERVER_BUSY", err.Code);
+    }
+
     private sealed class GatedTwoChunkStream(byte[] firstChunk, byte[] secondChunk, Task gate) : Stream
     {
         private int _stage;

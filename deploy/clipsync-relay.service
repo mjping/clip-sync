@@ -10,9 +10,10 @@ ExecStart=/opt/clipsync-relay/ClipSync.Relay
 Environment=CLIPSYNC_BIND_URL=http://127.0.0.1:8787
 Environment=CLIPSYNC_ACCESS_TOKEN=
 Environment=CLIPSYNC_ALLOWED_GROUPS=
+Environment=CLIPSYNC_MAX_CACHE_BYTES=67108864
 Restart=always
 RestartSec=3
-MemoryMax=128M
+MemoryMax=256M
 
 [Install]
 WantedBy=multi-user.target

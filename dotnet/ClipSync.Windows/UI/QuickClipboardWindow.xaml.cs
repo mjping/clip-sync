@@ -136,7 +136,7 @@ public partial class QuickClipboardWindow : Window
         _suppressDeactivate = true;
         try
         {
-            _queryCts?.Cancel();
+            ResetQueryCts();
             _searchDebounceTimer.Stop();
             _isLoadingMore = false;
             _kindFilter = "all";
@@ -188,10 +188,18 @@ public partial class QuickClipboardWindow : Window
     public void ForceCloseForShutdown()
     {
         StopOutsideClickWatch();
-        _queryCts?.Cancel();
+        ResetQueryCts();
         _searchDebounceTimer.Stop();
         _isClosingForExit = true;
         Close();
+    }
+
+    private void ResetQueryCts()
+    {
+        var old = _queryCts;
+        _queryCts = null;
+        try { old?.Cancel(); } catch { }
+        try { old?.Dispose(); } catch { }
     }
 
     private async Task QueryResultsAsync(string query, string kindFilter, string? preserveEventId, int limit = PopupPageLimit)
@@ -923,7 +931,6 @@ public partial class QuickClipboardWindow : Window
             var container = ItemsControl.ContainerFromElement(QuickList, src) as ListBoxItem;
             clicked = container?.DataContext as SyncHistoryItem;
         }
-        clicked ??= QuickList.SelectedItem as SyncHistoryItem;
 
         if (clicked is not null)
         {
@@ -968,7 +975,7 @@ public partial class QuickClipboardWindow : Window
     {
         StopOutsideClickWatch();
         _hasCardRect = false;
-        _queryCts?.Cancel();
+        ResetQueryCts();
         _searchDebounceTimer.Stop();
         _isLoadingMore = false;
 

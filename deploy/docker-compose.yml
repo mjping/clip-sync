@@ -13,4 +13,6 @@ services:
       - CLIPSYNC_ACCESS_TOKEN=
       # Optional: comma-separated groupIds (shown in Windows Settings) to whitelist
       - CLIPSYNC_ALLOWED_GROUPS=
-    mem_limit: 128m
+      # Keep clipboard cache below container memory limit so LRU eviction triggers before OOM-Kill
+      - CLIPSYNC_MAX_CACHE_BYTES=67108864
+    mem_limit: 256m

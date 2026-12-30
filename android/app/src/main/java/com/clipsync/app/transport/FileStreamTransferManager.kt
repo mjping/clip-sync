@@ -550,6 +550,7 @@ class FileStreamTransferManager(
         )
         if (!replyChannel.sendText(acceptJson)) {
             incoming.remove(offer.transferId)
+            dedup.remove(offer.transferId)
             sink.abort()
             sessionJob.cancel()
             fileTransferStore.markFailed(offer.transferId, replyChannel.transportLabel, "连接中断，已清理临时文件")
@@ -799,6 +800,9 @@ class FileStreamTransferManager(
         } catch (ex: TransferAbortedException) {
             AppLogger.warn("FileStream", "Receive aborted: id=${session.offer.transferId}, name=${session.meta.fileName}, remoteCancelled=${ex.remoteCancelled}, reason=${ex.message}")
             if (!committed) session.sink.abort()
+            if (!committed && bytesWritten == 0L && !ex.remoteCancelled) {
+                dedup.remove(session.offer.transferId)
+            }
             if (ex.remoteCancelled) {
                 fileTransferStore.markCancelled(session.offer.transferId, ex.message ?: "发送方已取消")
                 notifier.showTransferEnded(session.offer.transferId, session.meta.fileName, isError = false, reason = ex.message ?: "发送方已取消")
@@ -1018,8 +1022,8 @@ class FileStreamTransferManager(
             synchronized(gate) {
                 val removed = receivers.values.filter { it.channel.channelId == channelId }.map { it.deviceId }
                 for (id in removed) receivers.remove(id)
-                if (removed.isNotEmpty() && receivers.isEmpty()) {
-                    if (abortReason == null) abortReason = reason
+                if (removed.isNotEmpty()) {
+                    if (receivers.isEmpty() && abortReason == null) abortReason = reason
                     notifyLocked()
                 }
             }
@@ -1029,8 +1033,8 @@ class FileStreamTransferManager(
             synchronized(gate) {
                 val removed = receivers.values.filter { !it.channel.isLan && it.deviceId !in onlineRelayPeerIds }.map { it.deviceId }
                 for (id in removed) receivers.remove(id)
-                if (removed.isNotEmpty() && receivers.isEmpty()) {
-                    if (abortReason == null) abortReason = "对端已离线"
+                if (removed.isNotEmpty()) {
+                    if (receivers.isEmpty() && abortReason == null) abortReason = "对端已离线"
                     notifyLocked()
                 }
             }

@@ -13,7 +13,12 @@ public static class Program
     {
         VelopackApp.Build()
             .OnBeforeUpdateFastCallback(_ => AndroidAdbActivator.StopManagedAdbProcessesForMaintenance())
-            .OnBeforeUninstallFastCallback(_ => AndroidAdbActivator.StopManagedAdbProcessesForMaintenance())
+            .OnBeforeUninstallFastCallback(_ =>
+            {
+                AndroidAdbActivator.StopManagedAdbProcessesForMaintenance();
+                GlobalShortcutHost.RestoreSystemWinVOnUninstall();
+                AutoStartHelper.SetEnabled(false);
+            })
             .Run();
 
         var app = new App();

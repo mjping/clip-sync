@@ -16,8 +16,8 @@ public sealed class DeduplicationCache
 {
     private readonly Lock _gate = new();
     private readonly int _capacity;
-    private readonly HashSet<string> _set = new(StringComparer.Ordinal);
-    private readonly Queue<string> _order = new();
+    private readonly Dictionary<string, LinkedListNode<string>> _nodes = new(StringComparer.Ordinal);
+    private readonly LinkedList<string> _order = new();
 
     public DeduplicationCache(int capacity = 256)
     {
@@ -30,16 +30,29 @@ public sealed class DeduplicationCache
 
         lock (_gate)
         {
-            if (!_set.Add(eventId))
+            if (_nodes.ContainsKey(eventId))
                 return false;
 
-            _order.Enqueue(eventId);
-            while (_order.Count > _capacity)
+            var node = _order.AddLast(eventId);
+            _nodes[eventId] = node;
+            while (_nodes.Count > _capacity && _order.First is { } oldest)
             {
-                var oldest = _order.Dequeue();
-                _set.Remove(oldest);
+                _order.RemoveFirst();
+                _nodes.Remove(oldest.Value);
             }
 
+            return true;
+        }
+    }
+
+    public bool Remove(string eventId)
+    {
+        if (string.IsNullOrEmpty(eventId)) return false;
+        lock (_gate)
+        {
+            if (!_nodes.Remove(eventId, out var node))
+                return false;
+            _order.Remove(node);
             return true;
         }
     }
@@ -49,7 +62,7 @@ public sealed class DeduplicationCache
         if (string.IsNullOrEmpty(eventId)) return false;
         lock (_gate)
         {
-            return _set.Contains(eventId);
+            return _nodes.ContainsKey(eventId);
         }
     }
 }

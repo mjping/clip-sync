@@ -625,6 +625,16 @@ class ProtocolVectorsTest {
         }
     }
 
+    @Test
+    fun deduplicationCache_removeAllowsRelayFallbackReentry() {
+        val cache = com.clipsync.app.protocol.DeduplicationCache(capacity = 16)
+        assertTrue(cache.tryMarkSeen("tx-fallback"))
+        assertFalse(cache.tryMarkSeen("tx-fallback"))
+        assertTrue(cache.remove("tx-fallback"))
+        assertFalse(cache.hasSeen("tx-fallback"))
+        assertTrue(cache.tryMarkSeen("tx-fallback"))
+    }
+
     private fun findVectorFile(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".")
         while (dir != null) {

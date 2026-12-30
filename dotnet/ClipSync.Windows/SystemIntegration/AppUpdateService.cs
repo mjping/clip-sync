@@ -23,12 +23,13 @@ public sealed class AppUpdateCheckResult
     public string CurrentVersion { get; init; } = string.Empty;
     public string? TargetVersion { get; init; }
     public string? ReleaseNotes { get; init; }
-    public string? SourceLabel { get; init; }
+    public string? SourceLabel { get; set; }
+    public bool ViaRelay { get; set; }
     public string? DownloadUrl { get; init; }
     public string? ErrorMessage { get; init; }
 
-    internal UpdateManager? VelopackManager { get; init; }
-    internal UpdateInfo? VelopackUpdate { get; init; }
+    internal UpdateManager? VelopackManager { get; set; }
+    internal UpdateInfo? VelopackUpdate { get; set; }
 }
 
 /// <summary>
@@ -247,6 +248,7 @@ public sealed class AppUpdateService
                     TargetVersion = targetVer,
                     ReleaseNotes = update.TargetFullRelease.NotesMarkdown,
                     SourceLabel = label,
+                    ViaRelay = viaRelay,
                     DownloadUrl = ReleasesPageUrl,
                     VelopackManager = mgr,
                     VelopackUpdate = update
@@ -373,15 +375,40 @@ public sealed class AppUpdateService
     public async Task DownloadVelopackUpdateAsync(
         AppUpdateCheckResult result,
         Action<int>? onProgress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<string>? onSourceFallback = null)
     {
         if (result.VelopackManager is null || result.VelopackUpdate is null)
             throw new InvalidOperationException("当前不是 Velopack 安装版更新任务");
 
-        await result.VelopackManager.DownloadUpdatesAsync(
-            result.VelopackUpdate,
+        try
+        {
+            await result.VelopackManager.DownloadUpdatesAsync(
+                result.VelopackUpdate,
+                progress: p => onProgress?.Invoke(Math.Clamp(p, 0, 100)),
+                cancelToken: ct).ConfigureAwait(false);
+            return;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && result.ViaRelay)
+        {
+            AppLogger.Warn("Update", $"Velopack relay download failed ({ex.Message}); falling back to GitHub");
+        }
+
+        // 中转站代理下载安装包失败时自动回退至 GitHub Releases
+        onSourceFallback?.Invoke("GitHub");
+        var githubMgr = new UpdateManager(new SimpleWebSource(DefaultGitHubDownloadBase));
+        var githubUpdate = await githubMgr.CheckForUpdatesAsync().ConfigureAwait(false)
+            ?? throw new InvalidOperationException("GitHub 未检测到对应新版本，请稍后再试");
+
+        await githubMgr.DownloadUpdatesAsync(
+            githubUpdate,
             progress: p => onProgress?.Invoke(Math.Clamp(p, 0, 100)),
             cancelToken: ct).ConfigureAwait(false);
+
+        result.VelopackManager = githubMgr;
+        result.VelopackUpdate = githubUpdate;
+        result.ViaRelay = false;
+        result.SourceLabel = "GitHub";
     }
 
     public void ApplyUpdatesAndRestart(AppUpdateCheckResult result)

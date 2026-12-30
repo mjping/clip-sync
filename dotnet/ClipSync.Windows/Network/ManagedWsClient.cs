@@ -43,7 +43,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
     private volatile WsClientState _state = WsClientState.Disconnected;
     private volatile string _lastError = string.Empty;
     private volatile string? _publicRoomId;
-    private CancellationTokenSource? _reconnectWakeCts;
+    private TaskCompletionSource<bool>? _reconnectWakeTcs;
     private CancellationTokenSource? _attemptCts;
     private List<PeerInfo> _peers = [];
     private Task? _runTask;
@@ -96,14 +96,18 @@ public sealed class ManagedWsClient : IAsyncDisposable
 
     public void TriggerImmediateReconnect()
     {
-        if (_state is WsClientState.Connecting or WsClientState.Authenticating or WsClientState.AuthFailed)
+        var currentState = _state;
+        if (currentState == WsClientState.AuthFailed)
+        {
+            SetState(WsClientState.Reconnecting, string.Empty);
+        }
+        if (currentState is WsClientState.Connecting or WsClientState.Authenticating or WsClientState.AuthFailed)
         {
             var attemptCts = Interlocked.Exchange(ref _attemptCts, null);
             try { attemptCts?.Cancel(); } catch { }
         }
-        var wake = Interlocked.Exchange(ref _reconnectWakeCts, null);
-        try { wake?.Cancel(); } catch { }
-        try { wake?.Dispose(); } catch { }
+        var wake = Interlocked.Exchange(ref _reconnectWakeTcs, null);
+        wake?.TrySetResult(true);
     }
 
     /// <summary>
@@ -266,7 +270,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
             if (_state == WsClientState.AuthFailed)
             {
                 var wait = _isLanDirect ? LanAuthRetryInterval : Timeout.InfiniteTimeSpan;
-                await WaitReconnectSignalAsync(wait, ct).ConfigureAwait(false);
+                await WaitReconnectSignalAsync(wait, ct, exitIfStateNotAuthFailed: true).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) break;
                 attempt = 0;
                 if (_isLanDirect && _state == WsClientState.AuthFailed)
@@ -538,20 +542,36 @@ public sealed class ManagedWsClient : IAsyncDisposable
         }
     }
 
-    private async Task WaitReconnectSignalAsync(TimeSpan delay, CancellationToken ct)
+    private async Task WaitReconnectSignalAsync(TimeSpan delay, CancellationToken ct, bool exitIfStateNotAuthFailed = false)
     {
-        var wake = new CancellationTokenSource();
-        var prev = Interlocked.Exchange(ref _reconnectWakeCts, wake);
-        prev?.Dispose();
+        var wake = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prev = Interlocked.Exchange(ref _reconnectWakeTcs, wake);
+        prev?.TrySetResult(true);
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, wake.Token);
+        if (exitIfStateNotAuthFailed && _state != WsClientState.AuthFailed)
+        {
+            Interlocked.CompareExchange(ref _reconnectWakeTcs, null, wake);
+            return;
+        }
+
         try
         {
-            await Task.Delay(delay, linked.Token).ConfigureAwait(false);
+            if (delay == Timeout.InfiniteTimeSpan)
+                await wake.Task.WaitAsync(ct).ConfigureAwait(false);
+            else
+                await wake.Task.WaitAsync(delay, ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // Backoff or LAN auth retry delay elapsed normally.
         }
         catch (OperationCanceledException)
         {
-            // Either woke early or stopping.
+            // Stopping.
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _reconnectWakeTcs, null, wake);
         }
     }
 

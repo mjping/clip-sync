@@ -175,14 +175,41 @@ public sealed class LanWsServer : IAsyncDisposable
         });
     }
 
+    public bool IsListening { get; private set; }
+    public string? LastStartError { get; private set; }
+
     public void Start()
     {
-        _cts = new CancellationTokenSource();
-        _listener = new TcpListener(IPAddress.Any, _port);
-        _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        _listener.Start();
-        AppLogger.Info("LanServer", $"LAN WebSocket server listening on port {_port}");
-        _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        IsListening = false;
+        LastStartError = null;
+        try
+        {
+            _cts = new CancellationTokenSource();
+            _listener = new TcpListener(IPAddress.Any, _port);
+            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _listener.Start();
+            IsListening = true;
+            AppLogger.Info("LanServer", $"LAN WebSocket server listening on port {_port}");
+            _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        }
+        catch (SocketException ex)
+        {
+            LastStartError = $"局域网监听端口 {_port} 不可用（可能被占用或受系统保留），当前仅中转模式可用，可在设置中修改端口";
+            AppLogger.Error("LanServer", $"Failed to start LAN WebSocket server on port {_port}: {ex.Message}", ex);
+            try { _listener?.Stop(); } catch { }
+            _listener = null;
+            try { _cts?.Dispose(); } catch { }
+            _cts = null;
+        }
+        catch (Exception ex)
+        {
+            LastStartError = $"局域网监听服务启动失败（端口 {_port}）：{ex.Message}";
+            AppLogger.Error("LanServer", $"Unexpected error starting LAN WebSocket server on port {_port}: {ex.Message}", ex);
+            try { _listener?.Stop(); } catch { }
+            _listener = null;
+            try { _cts?.Dispose(); } catch { }
+            _cts = null;
+        }
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)

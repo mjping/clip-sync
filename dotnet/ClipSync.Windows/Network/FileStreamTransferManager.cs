@@ -166,7 +166,8 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                     var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
                         transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
                         baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
-                    _ = await targetedLanChannel.SendTextAsync(offerJson, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    _ = await targetedLanChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
 
                     await session.WaitForOfferResponsesAsync(
                         expectedPeerCount: 1,
@@ -179,7 +180,8 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                         var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
                             transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
                             baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
-                        _ = await relayChannel.SendTextAsync(fallbackOfferJson, ct).ConfigureAwait(false);
+                        ct.ThrowIfCancellationRequested();
+                        _ = await relayChannel.SendTextAsync(fallbackOfferJson, CancellationToken.None).ConfigureAwait(false);
                         await session.WaitForAnyAcceptAsync(ProtocolConstants.FileOfferRelayTimeoutMs, ct).ConfigureAwait(false);
                     }
                 }
@@ -189,7 +191,8 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                     var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
                         transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
                         baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
-                    _ = await relayChannel.SendTextAsync(offerJson, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    _ = await relayChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
                     await session.WaitForOfferResponsesAsync(
                         expectedPeerCount: 1,
                         timeoutMs: ProtocolConstants.FileOfferRelayTimeoutMs,
@@ -206,7 +209,8 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                     var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
                         transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
                         baseNonceB64, encryptedMetaB64, excludeDeviceIds: null));
-                    _ = await ch.SendTextAsync(offerJson, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    _ = await ch.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
                 }
 
                 var offeredPeerCount = lanPeerIds.Count;
@@ -219,7 +223,8 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                     var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
                         transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
                         baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
-                    _ = await relayChannel.SendTextAsync(offerJson, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    _ = await relayChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
                     offeredPeerCount = lanPeerIds.Union(relayPeerIds).Count();
                 }
 
@@ -249,7 +254,8 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                         var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
                             transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
                             baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
-                        _ = await relayChannel.SendTextAsync(fallbackOfferJson, ct).ConfigureAwait(false);
+                        ct.ThrowIfCancellationRequested();
+                        _ = await relayChannel.SendTextAsync(fallbackOfferJson, CancellationToken.None).ConfigureAwait(false);
 
                         var failoverWait = session.AcceptedReceiverCount > 0 ? 2_500 : ProtocolConstants.FileOfferRelayTimeoutMs;
                         await session.WaitForAnyAcceptAsync(failoverWait, ct).ConfigureAwait(false);
@@ -332,7 +338,9 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
                 foreach (var ch in channelsNow)
                 {
-                    var ok = await ch.SendBinaryAsync(frame, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    var ok = await ch.SendBinaryAsync(frame, CancellationToken.None).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
                     if (!ok)
                         session.RemoveChannel(ch.ChannelId, "连接中断");
                 }
@@ -374,7 +382,9 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
             foreach (var ch in session.GetActiveAcceptedChannels())
             {
-                var ok = await ch.SendTextAsync(doneJson, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                var ok = await ch.SendTextAsync(doneJson, CancellationToken.None).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 if (!ok)
                     session.RemoveChannel(ch.ChannelId, "连接中断");
             }
@@ -524,7 +534,11 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             var ackSent = await replyChannel.SendTextAsync(acceptAckJson, CancellationToken.None).ConfigureAwait(false);
             if (!ackSent)
             {
-                session.AbortFromDisconnect("连接中断，已清理临时文件");
+                await CleanupIncomingAsync(session, committed: false).ConfigureAwait(false);
+                _incoming.TryRemove(offer.TransferId, out _);
+                _dedup.Remove(offer.TransferId);
+                session.Dispose();
+                session.Item.MarkFailed(replyChannel.TransportLabel, "连接中断，已清理临时文件");
                 return;
             }
             await RunIncomingReceiveLoopAsync(session).ConfigureAwait(false);
@@ -699,7 +713,11 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                             ackedChunk: h.ChunkIndex,
                             accepted: true,
                             completed: false));
-                        await session.ReplyChannel.SendTextAsync(ackJson, session.Cts.Token).ConfigureAwait(false);
+                        session.Cts.Token.ThrowIfCancellationRequested();
+                        var ackOk = await session.ReplyChannel.SendTextAsync(ackJson, CancellationToken.None).ConfigureAwait(false);
+                        session.Cts.Token.ThrowIfCancellationRequested();
+                        if (!ackOk)
+                            throw new TransferAbortedException("连接中断，已清理临时文件", remoteCancelled: false);
                     }
                 }
                 else if (ev is FileDoneMessage done)
@@ -753,6 +771,8 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         {
             AppLogger.Warn("FileStream", $"Receive aborted: id={session.Offer.TransferId}, name={session.Meta.FileName}, remoteCancelled={ex.RemoteCancelled}, reason={ex.Message}");
             await CleanupIncomingAsync(session, committed).ConfigureAwait(false);
+            if (!committed && bytesWritten == 0 && !ex.RemoteCancelled)
+                _dedup.Remove(session.Offer.TransferId);
             if (ex.RemoteCancelled)
             {
                 session.Item.MarkCancelled(ex.Message);
@@ -1044,9 +1064,10 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                 foreach (var id in toRemove)
                     _receivers.Remove(id);
 
-                if (toRemove.Count > 0 && _receivers.Count == 0)
+                if (toRemove.Count > 0)
                 {
-                    AbortReason ??= reason;
+                    if (_receivers.Count == 0)
+                        AbortReason ??= reason;
                     NotifyLocked();
                 }
             }
@@ -1063,9 +1084,10 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                 foreach (var id in toRemove)
                     _receivers.Remove(id);
 
-                if (toRemove.Count > 0 && _receivers.Count == 0)
+                if (toRemove.Count > 0)
                 {
-                    AbortReason ??= "对端已离线";
+                    if (_receivers.Count == 0)
+                        AbortReason ??= "对端已离线";
                     NotifyLocked();
                 }
             }

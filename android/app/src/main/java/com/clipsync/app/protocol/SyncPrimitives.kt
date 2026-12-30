@@ -29,6 +29,11 @@ class DeduplicationCache(private val capacity: Int = 256) {
         }
     }
 
+    fun remove(eventId: String): Boolean {
+        if (eventId.isEmpty()) return false
+        synchronized(gate) { return set.remove(eventId) }
+    }
+
     fun hasSeen(eventId: String): Boolean {
         if (eventId.isEmpty()) return false
         synchronized(gate) { return set.contains(eventId) }

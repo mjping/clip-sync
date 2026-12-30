@@ -40,6 +40,7 @@ class PrivilegedBridgeProvider : ContentProvider() {
         val appVersionCode = bundle.getInt(PrivilegedClipboardDaemon.EXTRA_APP_VERSION_CODE, 0)
 
         val app = context?.applicationContext as? ClipSyncApplication ?: return null
+        app.ensureCoreInitialized()
         val reattachToken = app.backgroundMonitor.onPrivilegedDaemonAttached(
             monitorBinder = monitorBinder,
             daemonUid = daemonUid,

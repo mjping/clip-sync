@@ -87,7 +87,7 @@ public sealed class HistoryDatabase : IDisposable
         {
             DataSource = dbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Cache = SqliteCacheMode.Default,
             Pooling = true
         };
         _connectionString = builder.ToString();
@@ -802,16 +802,23 @@ public sealed class HistoryDatabase : IDisposable
         var clampedOffset = Math.Max(0, offset);
 
         using var conn = OpenConnection();
-        using var reg = ct.Register(() =>
-        {
-            try { conn.Close(); } catch { }
-        });
 
         var totalCount = 0;
         using (var cntCmd = conn.CreateCommand())
         {
             cntCmd.CommandText = "SELECT COUNT(*) FROM clipboard_history;";
-            totalCount = Convert.ToInt32(cntCmd.ExecuteScalar());
+            using var cntReg = ct.Register(() =>
+            {
+                try { cntCmd.Cancel(); } catch { }
+            });
+            try
+            {
+                totalCount = Convert.ToInt32(cntCmd.ExecuteScalar());
+            }
+            catch (SqliteException) when (ct.IsCancellationRequested)
+            {
+                ct.ThrowIfCancellationRequested();
+            }
         }
 
         ct.ThrowIfCancellationRequested();
@@ -881,29 +888,40 @@ public sealed class HistoryDatabase : IDisposable
         cmd.Parameters.AddWithValue("@offset", clampedOffset);
 
         var rows = new List<HistoryRowRecord>(clampedLimit + 1);
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
+        using var cmdReg = ct.Register(() =>
+        {
+            try { cmd.Cancel(); } catch { }
+        });
+        try
+        {
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                rows.Add(new HistoryRowRecord(
+                    Id: reader.GetInt64(0),
+                    EventId: reader.GetString(1),
+                    TimeMs: reader.GetInt64(2),
+                    IsIncoming: reader.GetInt32(3) != 0,
+                    Kind: reader.GetString(4),
+                    Mime: reader.GetString(5),
+                    SenderName: reader.GetString(6),
+                    PreviewText: reader.GetString(7),
+                    ImageFilePath: reader.IsDBNull(8) ? null : reader.GetString(8),
+                    ByteSize: reader.GetInt32(9),
+                    TransportLabel: reader.GetString(10),
+                    StatusLabel: reader.GetString(11),
+                    IsError: reader.GetInt32(12) != 0,
+                    IsPendingBackfill: reader.GetInt32(13) != 0,
+                    HasHtml: reader.GetInt32(14) != 0,
+                    HasRtf: reader.GetInt32(15) != 0,
+                    IsPinned: reader.GetInt32(16) != 0,
+                    PinnedAtMs: reader.GetInt64(17)));
+            }
+        }
+        catch (SqliteException) when (ct.IsCancellationRequested)
         {
             ct.ThrowIfCancellationRequested();
-            rows.Add(new HistoryRowRecord(
-                Id: reader.GetInt64(0),
-                EventId: reader.GetString(1),
-                TimeMs: reader.GetInt64(2),
-                IsIncoming: reader.GetInt32(3) != 0,
-                Kind: reader.GetString(4),
-                Mime: reader.GetString(5),
-                SenderName: reader.GetString(6),
-                PreviewText: reader.GetString(7),
-                ImageFilePath: reader.IsDBNull(8) ? null : reader.GetString(8),
-                ByteSize: reader.GetInt32(9),
-                TransportLabel: reader.GetString(10),
-                StatusLabel: reader.GetString(11),
-                IsError: reader.GetInt32(12) != 0,
-                IsPendingBackfill: reader.GetInt32(13) != 0,
-                HasHtml: reader.GetInt32(14) != 0,
-                HasRtf: reader.GetInt32(15) != 0,
-                IsPinned: reader.GetInt32(16) != 0,
-                PinnedAtMs: reader.GetInt64(17)));
         }
 
         var hasMore = rows.Count > clampedLimit;

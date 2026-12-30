@@ -5,9 +5,12 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.clipsync.app.ClipSyncApplication
 import com.clipsync.app.clipboard.LocalCapturedClip
 import com.clipsync.app.crypto.SyncCrypto
@@ -21,6 +24,9 @@ import com.clipsync.app.service.SyncForegroundService
 import com.clipsync.app.transport.FileTargetDevice
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class ShareReceiveActivity : AppCompatActivity() {
 
@@ -29,9 +35,10 @@ class ShareReceiveActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val app = application as ClipSyncApplication
+        app.syncEngine.ensureStarted()
         SyncForegroundService.start(this)
 
-        val app = application as ClipSyncApplication
         if (app.configStore.current.syncKey.isBlank()) {
             Toast.makeText(this, "ClipSync 尚未配对，请先扫码配置", Toast.LENGTH_SHORT).show()
             finish()
@@ -57,67 +64,128 @@ class ShareReceiveActivity : AppCompatActivity() {
             Toast.makeText(this, "无效的分享内容", Toast.LENGTH_SHORT).show()
         }.getOrNull()
 
-        if (incoming != null) {
-            val (type, streamUri, text) = incoming
-            if (streamUri != null && !validateIncomingShareUri(streamUri, packageName)) {
-                AppLogger.warn(
-                    "ShareReceive",
-                    "Blocked unsafe share URI: scheme=${streamUri.scheme}, authority=${streamUri.authority}"
-                )
-                Toast.makeText(this, "不支持该来源的文件分享", Toast.LENGTH_SHORT).show()
+        if (incoming == null) {
+            finish()
+            return
+        }
+
+        val (type, streamUri, text) = incoming
+        if (streamUri != null && !validateIncomingShareUri(streamUri, packageName)) {
+            AppLogger.warn(
+                "ShareReceive",
+                "Blocked unsafe share URI: scheme=${streamUri.scheme}, authority=${streamUri.authority}"
+            )
+            Toast.makeText(this, "不支持该来源的文件分享", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+
+        if (streamUri == null && type.startsWith("text/")) {
+            if (!app.configStore.current.syncEnabled) {
+                Toast.makeText(this, "剪贴板同步已暂停（仅传文件模式），请先开启剪贴板同步", Toast.LENGTH_SHORT).show()
                 finish()
                 return
             }
-
-            if (streamUri == null && type.startsWith("text/")) {
-                if (!text.isNullOrEmpty()) {
-                    val bytes = text.toByteArray(Charsets.UTF_8)
-                    if (bytes.size <= ProtocolConstants.MAX_TEXT_BYTES) {
-                        val sha = SyncCrypto.sha256Hex(bytes)
-                        app.syncEngine.publishLocalCapture(
-                            LocalCapturedClip(ProtocolConstants.KIND_TEXT, ProtocolConstants.MIME_TEXT_PLAIN, bytes, sha, text)
-                        )
-                        Toast.makeText(this, "已通过 ClipSync 发送文本", Toast.LENGTH_SHORT).show()
-                    }
+            if (!text.isNullOrEmpty()) {
+                val bytes = text.toByteArray(Charsets.UTF_8)
+                if (bytes.size <= ProtocolConstants.MAX_TEXT_BYTES) {
+                    val sha = SyncCrypto.sha256Hex(bytes)
+                    val sent = app.syncEngine.publishLocalCapture(
+                        LocalCapturedClip(ProtocolConstants.KIND_TEXT, ProtocolConstants.MIME_TEXT_PLAIN, bytes, sha, text)
+                    )
+                    Toast.makeText(
+                        this,
+                        if (sent) "已通过 ClipSync 发送文本" else "当前正在切换房间或同步未就绪，请稍后重试",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
-            } else if (streamUri != null && type.startsWith("image/")) {
-                val captured = app.clipboardController.readImageUri(streamUri)
-                if (captured != null) {
-                    app.syncEngine.publishLocalCapture(captured)
-                    Toast.makeText(this, "已通过 ClipSync 发送图片到剪贴板", Toast.LENGTH_SHORT).show()
-                } else {
-                    if (sendAsFile(app, streamUri)) return
-                }
-            } else if (streamUri != null) {
-                if (sendAsFile(app, streamUri)) return
             }
+            finish()
+            return
+        }
+
+        if (streamUri != null) {
+            lifecycleScope.launch {
+                val keepOpen = handleIncomingStreamAsync(app, type, streamUri)
+                if (!keepOpen && !isFinishing) finish()
+            }
+            return
         }
 
         finish()
     }
 
+    private suspend fun handleIncomingStreamAsync(
+        app: ClipSyncApplication,
+        type: String,
+        streamUri: Uri
+    ): Boolean {
+        if (type.startsWith("image/") && app.configStore.current.syncEnabled) {
+            val captured = withContext(Dispatchers.IO) {
+                app.clipboardController.readImageUri(streamUri)
+            }
+            if (isFinishing || isDestroyed) return false
+            if (captured != null) {
+                val sent = app.syncEngine.publishLocalCapture(captured)
+                Toast.makeText(
+                    this,
+                    if (sent) "已通过 ClipSync 发送图片到剪贴板" else "当前正在切换房间或同步未就绪，请稍后重试",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return false
+            }
+        }
+        return sendAsFileAsync(app, streamUri)
+    }
+
     /**
      * Returns true when a multi-device target chooser bottom sheet is kept open and will finish the activity itself.
      */
-    private fun sendAsFile(app: ClipSyncApplication, uri: Uri): Boolean {
-        val inspected = app.fileTransferStore.inspectFileUri(uri, preopenFd = true)
+    private suspend fun sendAsFileAsync(app: ClipSyncApplication, uri: Uri): Boolean {
+        val inspected = withContext(Dispatchers.IO) {
+            app.fileTransferStore.inspectFileUri(uri, preopenFd = true)
+        }
         val source = inspected.getOrElse { err ->
-            Toast.makeText(this, err.message ?: "无法读取所选文件", Toast.LENGTH_LONG).show()
+            if (!isFinishing && !isDestroyed) {
+                Toast.makeText(this, err.message ?: "无法读取所选文件", Toast.LENGTH_LONG).show()
+            }
             return false
         }
 
-        val onlineTargets = app.syncEngine.getOnlineFileTargets()
+        if (isFinishing || isDestroyed) {
+            source.closeQuietly()
+            return false
+        }
+
+        var onlineTargets = app.syncEngine.getOnlineFileTargets()
+        if (onlineTargets.isEmpty()) {
+            app.syncEngine.awaitInitialConnectSettled(2_500L)
+            if (isFinishing || isDestroyed) {
+                source.closeQuietly()
+                return false
+            }
+            onlineTargets = app.syncEngine.getOnlineFileTargets()
+        }
+
         if (onlineTargets.size >= 2) {
             showTargetChooserDialog(app, source, onlineTargets)
             return true
         }
 
+        val appContext = applicationContext
+        val mainHandler = Handler(Looper.getMainLooper())
         val singleTarget = onlineTargets.firstOrNull()
         app.syncEngine.sendLocalFile(
             source = source,
             targetDeviceId = singleTarget?.deviceId,
             targetDeviceName = singleTarget?.deviceName
-        )
+        ) { err ->
+            if (!err.isNullOrBlank()) {
+                mainHandler.post {
+                    Toast.makeText(appContext, err, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
         val toastText = if (singleTarget != null) {
             "正在发给 ${singleTarget.deviceName}：${source.fileName}"
         } else {
@@ -158,6 +226,8 @@ class ShareReceiveActivity : AppCompatActivity() {
             }
         }
 
+        val appContext = applicationContext
+        val mainHandler = Handler(Looper.getMainLooper())
         for (dev in ordered) {
             val itemBinding = ItemShareTargetDeviceBinding.inflate(
                 layoutInflater,
@@ -172,7 +242,13 @@ class ShareReceiveActivity : AppCompatActivity() {
                 dispatched = true
                 pendingSourceForPicker = null
                 app.configStore.saveLastFileTargetDeviceId(dev.deviceId)
-                app.syncEngine.sendLocalFile(source, dev.deviceId, dev.deviceName)
+                app.syncEngine.sendLocalFile(source, dev.deviceId, dev.deviceName) { err ->
+                    if (!err.isNullOrBlank()) {
+                        mainHandler.post {
+                            Toast.makeText(appContext, err, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
                 Toast.makeText(this, "正在发给 ${dev.deviceName}：${source.fileName}", Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
             }

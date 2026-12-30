@@ -229,6 +229,14 @@ class HybridSyncEngine(
     @Volatile
     private var pendingLobbyRefresh: Boolean = false
 
+    private val startLock = Any()
+
+    @Volatile
+    private var started: Boolean = false
+
+    @Volatile
+    private var activeGroupId: String? = null
+
     private val connectivityManager: ConnectivityManager
         get() = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
@@ -280,6 +288,15 @@ class HybridSyncEngine(
     }
 
     fun start() {
+        ensureStarted()
+    }
+
+    /** 幂等确保同步引擎已初始化并启动（用于冷启动外部分享/快捷磁贴早于前台服务创建的场景）。 */
+    fun ensureStarted() {
+        synchronized(startLock) {
+            if (started) return
+            started = true
+        }
         registerNetworkCallback()
         applyConfigAndRestart(configStore.current)
     }
@@ -292,6 +309,8 @@ class HybridSyncEngine(
 
         if (config.syncKey.isBlank()) {
             keys = null
+            activeGroupId = null
+            synchronized(latestGate) { latestEnvelope = null }
             _status.value = SyncStatusSnapshot(StatusLevel.Unconfigured, "尚未配对", "请扫码、输入配对口令或选择局域网设备", "")
             settled.complete(Unit)
             return
@@ -300,10 +319,16 @@ class HybridSyncEngine(
         val derived = runCatching { SyncCrypto.deriveKeys(config.syncKey) }.getOrNull()
         if (derived == null) {
             keys = null
+            activeGroupId = null
+            synchronized(latestGate) { latestEnvelope = null }
             _status.value = SyncStatusSnapshot(StatusLevel.Error, "配对口令无效", "请重新扫码或输入配对口令", "")
             settled.complete(Unit)
             return
         }
+        if (activeGroupId != null && !activeGroupId.equals(derived.groupId, ignoreCase = true)) {
+            synchronized(latestGate) { latestEnvelope = null }
+        }
+        activeGroupId = derived.groupId
         keys = derived
 
         startRelayIfEnabled(config, derived)
@@ -550,8 +575,9 @@ class HybridSyncEngine(
     }
 
     suspend fun checkNewRoomNameAvailable(rawName: String): Pair<Boolean, String?> {
+        if (rawName.isBlank()) return Pair(false, "房间名不能为空")
         val cur = configStore.current
-        val normalized = RoomNameGenerator.normalize(rawName, "")
+        val normalized = RoomNameGenerator.normalize(rawName)
         if (normalized.isBlank()) return Pair(false, "房间名不能为空")
 
         if (cur.roomName.trim().equals(normalized, ignoreCase = true)) {
@@ -801,11 +827,12 @@ class HybridSyncEngine(
         emitStatus()
     }
 
-    fun publishLocalCapture(captured: LocalCapturedClip) {
+    fun publishLocalCapture(captured: LocalCapturedClip): Boolean {
         val config = configStore.current
-        if (isSwitchingRoom || !config.syncEnabled || keys == null) return
+        if (isSwitchingRoom || !config.syncEnabled || keys == null) return false
         clipboardController.recordHandledClipSha(captured.sha256Hex)
         scope.launch { publishLocalCaptureSuspend(captured) }
+        return true
     }
 
     /**
@@ -1448,7 +1475,8 @@ class HybridSyncEngine(
         }
 
         // Push local latest copy made while offline (within 30 min)
-        if (localLatest != null &&
+        if (configStore.current.syncEnabled &&
+            localLatest != null &&
             localLatest.senderId == config.deviceId &&
             (remoteLatest == null || localLatest.ts > remoteLatest.ts)
         ) {
@@ -1950,6 +1978,7 @@ class HybridSyncEngine(
     }
 
     fun stop() {
+        synchronized(startLock) { started = false }
         stopForegroundDiscoveryResponder()
         if (networkCallbackRegistered) {
             runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }

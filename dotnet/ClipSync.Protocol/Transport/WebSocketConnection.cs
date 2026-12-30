@@ -41,10 +41,13 @@ public sealed class WebSocketConnection : IAsyncDisposable
 
     private async Task SendRawAsync(ReadOnlyMemory<byte> payload, WebSocketMessageType type, CancellationToken ct)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new WebSocketException("WebSocket is disposed.");
+
         await _sendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_socket.State != WebSocketState.Open)
+            if (Volatile.Read(ref _disposed) != 0 || _socket.State != WebSocketState.Open)
                 throw new WebSocketException("WebSocket is not open.");
 
             await _socket.SendAsync(payload, type, endOfMessage: true, ct).ConfigureAwait(false);
@@ -86,17 +89,26 @@ public sealed class WebSocketConnection : IAsyncDisposable
 
     public async Task TryCloseAsync(WebSocketCloseStatus status, string description)
     {
+        var lockAcquired = false;
         try
         {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await _sendLock.WaitAsync(cts.Token).ConfigureAwait(false);
+            lockAcquired = true;
+
             if (_socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 await _socket.CloseOutputAsync(status, description, cts.Token).ConfigureAwait(false);
             }
         }
         catch
         {
             // Ignore close errors on already-broken sockets.
+        }
+        finally
+        {
+            if (lockAcquired)
+                _sendLock.Release();
         }
     }
 
@@ -106,7 +118,23 @@ public sealed class WebSocketConnection : IAsyncDisposable
             return;
 
         await TryCloseAsync(WebSocketCloseStatus.NormalClosure, "dispose").ConfigureAwait(false);
-        _socket.Dispose();
-        _sendLock.Dispose();
+
+        // Drain any concurrent writer before disposing the underlying WebSocket;
+        // intentionally keep _sendLock undisposed (no kernel WaitHandle is allocated) to avoid ObjectDisposedException races.
+        var lockAcquired = false;
+        try
+        {
+            lockAcquired = await _sendLock.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            _socket.Dispose();
+        }
+        catch
+        {
+            // Ignore disposal errors.
+        }
+        finally
+        {
+            if (lockAcquired)
+                _sendLock.Release();
+        }
     }
 }

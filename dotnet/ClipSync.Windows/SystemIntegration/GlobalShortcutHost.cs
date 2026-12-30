@@ -257,6 +257,11 @@ public sealed class GlobalShortcutHost : IDisposable
         }
     }
 
+    /// <summary>
+    /// 卸载前清理可能写入的 Win + V 禁用项，避免卸载后系统原生剪贴板历史快捷键永久失效。
+    /// </summary>
+    internal static bool RestoreSystemWinVOnUninstall() => SetWinVDisabledInRegistry(disableWinV: false);
+
     private static bool SetWinVDisabledInRegistry(bool disableWinV)
     {
         try

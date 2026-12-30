@@ -347,6 +347,8 @@ public sealed partial class UpdateProxyService : IDisposable
         var shaPath = dl.TargetPath + ".sha256";
         var upstreamUrl = BuildUpstreamUrl(dl.FileName);
         var downloadSucceeded = false;
+        var expectedSha = _expectedSha256.TryGetValue(dl.FileName, out var exp) ? exp : null;
+        var cachedMatchesExpected = string.IsNullOrWhiteSpace(expectedSha) || CachedFileMatchesSha(dl.TargetPath, expectedSha);
 
         try
         {
@@ -355,8 +357,6 @@ public sealed partial class UpdateProxyService : IDisposable
             var ct = downloadCts.Token;
 
             using var req = new HttpRequestMessage(HttpMethod.Get, upstreamUrl);
-            var expectedSha = _expectedSha256.TryGetValue(dl.FileName, out var exp) ? exp : null;
-            var cachedMatchesExpected = string.IsNullOrWhiteSpace(expectedSha) || CachedFileMatchesSha(dl.TargetPath, expectedSha);
             if (cachedMatchesExpected && File.Exists(dl.TargetPath) && File.Exists(etagPath))
             {
                 var savedEtag = (await File.ReadAllTextAsync(etagPath, ct).ConfigureAwait(false)).Trim();
@@ -437,7 +437,7 @@ public sealed partial class UpdateProxyService : IDisposable
 
             if (!dl.HeadersReady.Task.IsCompleted)
             {
-                if (File.Exists(dl.TargetPath))
+                if (File.Exists(dl.TargetPath) && cachedMatchesExpected)
                     dl.MarkUseExistingCache();
                 else
                     dl.MarkHeaderFailure(StatusCodes.Status502BadGateway);
@@ -712,6 +712,9 @@ public sealed partial class UpdateProxyService : IDisposable
             lock (_sync)
             {
                 _writeCompleted = true;
+                // Stop admitting new temp-file readers before signalling drain completion
+                // so no late reader attaches to TempPath right before File.Move.
+                _draining = true;
                 if (_activeReaders == 0)
                     _readersDrainedTcs.TrySetResult(true);
             }

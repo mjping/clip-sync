@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -39,12 +40,17 @@ class SyncForegroundService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, SyncForegroundService::class.java).apply { action = ACTION_START }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }.onFailure { err ->
+                AppLogger.warn("Service", "Unable to start SyncForegroundService from background: ${err.message}")
+            }
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var startedEngine = false
+    private var foregroundPromoted = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -52,17 +58,28 @@ class SyncForegroundService : Service() {
         super.onCreate()
         createNotificationChannel()
         val notification = buildNotification("ClipSync 启动中", "正在连接同步通道...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        val promoted = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }.onFailure { err ->
+            AppLogger.warn("Service", "startForeground blocked by OS background restrictions: ${err.message}")
+        }.isSuccess
+
+        if (!promoted) {
+            foregroundPromoted = false
+            stopSelf()
+            return
         }
+        foregroundPromoted = true
 
         val app = application as ClipSyncApplication
         if (!startedEngine) {
             startedEngine = true
             AppLogger.info("Service", "SyncForegroundService starting engine and background clipboard monitor.")
-            app.syncEngine.start()
+            app.syncEngine.ensureStarted()
             app.backgroundMonitor.start()
         }
 
@@ -84,6 +101,10 @@ class SyncForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!foregroundPromoted) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val app = application as ClipSyncApplication
         when (intent?.action) {
             ACTION_RECONNECT -> {
@@ -108,7 +129,12 @@ class SyncForegroundService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val app = application as ClipSyncApplication
-        if (app.configStore.current.syncEnabled) {
+        val canRestartInBackground = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        }.getOrDefault(false)
+
+        if (app.configStore.current.syncEnabled && canRestartInBackground) {
             AppLogger.info("Service", "App task swiped away; keeping SyncForegroundService alive and scheduling fallback restart.")
             runCatching {
                 val restartIntent = Intent(applicationContext, SyncForegroundService::class.java).apply {

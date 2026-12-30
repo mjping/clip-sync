@@ -715,6 +715,91 @@ public class ProtocolTests
         }
     }
 
+    [Fact]
+    public void DeduplicationCache_RemoveAllowsReacceptingTransferAndPreservesCapacity()
+    {
+        var cache = new DeduplicationCache(capacity: 16);
+        Assert.True(cache.TryMarkSeen("tx-1"));
+        Assert.False(cache.TryMarkSeen("tx-1"));
+        Assert.True(cache.HasSeen("tx-1"));
+
+        Assert.True(cache.Remove("tx-1"));
+        Assert.False(cache.HasSeen("tx-1"));
+        Assert.False(cache.Remove("tx-1"));
+        Assert.True(cache.TryMarkSeen("tx-1"));
+
+        for (var i = 0; i < 20; i++)
+            Assert.True(cache.TryMarkSeen($"tx-fill-{i}"));
+
+        // Oldest entry ("tx-1") should have been evicted after exceeding capacity 16
+        Assert.False(cache.HasSeen("tx-1"));
+        Assert.True(cache.HasSeen("tx-fill-19"));
+    }
+
+    [Fact]
+    public async Task HistoryDatabase_ConcurrentWritesAndCancelledQueriesDoNotFail()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"clipsync-conc-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var dbPath = Path.Combine(tempDir, "history.db");
+
+        try
+        {
+            var t0 = 1_800_000_000_000L;
+            using var db = new HistoryDatabase(dbPath);
+            for (var i = 0; i < 120; i++)
+            {
+                db.Insert($"seed-{i}", t0 + i, false, ProtocolConstants.KindText, ProtocolConstants.MimeTextPlain,
+                    "PC", $"clip-item-{i} 并发检索文本", $"clip-item-{i} 并发检索文本", null, null, null, 24, "局域网", "已同步");
+            }
+
+            using var writerCts = new CancellationTokenSource();
+            var writer = Task.Run(() =>
+            {
+                var idx = 0;
+                while (!writerCts.IsCancellationRequested && idx < 80)
+                {
+                    db.Insert($"live-{idx}", t0 + 1000 + idx, true, ProtocolConstants.KindText, ProtocolConstants.MimeTextPlain,
+                        "Phone", $"live-item-{idx} 实时写入", $"live-item-{idx} 实时写入", null, null, null, 24, "中转", "已同步");
+                    idx++;
+                }
+            });
+
+            var readers = Enumerable.Range(0, 6).Select(r => Task.Run(async () =>
+            {
+                for (var i = 0; i < 25; i++)
+                {
+                    using var qCts = new CancellationTokenSource();
+                    if (i % 3 == 0)
+                        qCts.CancelAfter(1);
+                    try
+                    {
+                        var page = db.QueryPage(i % 2 == 0 ? "并发检索" : "live", "all", 50, 0, qCts.Token);
+                        Assert.True(page.TotalCount >= 120);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Expected clean cancellation via sqlite3_interrupt / token check
+                    }
+                    await Task.Yield();
+                }
+            })).ToArray();
+
+            await Task.WhenAll(readers);
+            writerCts.Cancel();
+            await writer;
+
+            var finalPage = db.QueryPage("并发检索", "all", 200, 0);
+            Assert.Equal(120, finalPage.Items.Count);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private static string FindRepoFile(string relativePath)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

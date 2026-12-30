@@ -54,6 +54,7 @@ public partial class MainWindow : Window
     private string _currentPairingUri = string.Empty;
     private RelayStatusLevel _lastRelayLevel = RelayStatusLevel.Disabled;
     private bool _allowClose;
+    private bool _isClosed;
     private bool _loadingSettingsForm;
     private bool _autoJoiningLobbyRoom;
     private bool _engineRoomSwitching;
@@ -1848,6 +1849,12 @@ public partial class MainWindow : Window
         base.OnClosing(e);
     }
 
+    protected override void OnClosed(EventArgs e)
+    {
+        _isClosed = true;
+        base.OnClosed(e);
+    }
+
     private void OnReconnectClick(object sender, RoutedEventArgs e)
     {
         if (!GuardNotRoomBusy()) return;
@@ -1903,87 +1910,104 @@ public partial class MainWindow : Window
         if (!GuardNotRoomBusy()) return;
         if (sender is not FrameworkElement { Tag: LobbyRoomDisplayItem room }) return;
 
-        if (room.CanDirectConnectLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0 && !string.IsNullOrWhiteSpace(room.LanDeviceId))
+        try
         {
-            ConnectLanDeviceRequested?.Invoke(new DiscoveredLanDevice(
-                room.LanDeviceId,
-                room.LanDeviceName ?? room.RoomName,
-                ProtocolConstants.PlatformWindows,
-                room.LanHost,
-                room.LanWsPort,
-                _currentGroupId,
-                IsSameGroup: true,
-                IsConnected: false,
-                DateTimeOffset.UtcNow,
-                room.RoomName,
-                room.PublicRoomId,
-                room.PeerCount));
-            return;
-        }
-
-        if (VerifyLobbyRoomPasswordHandler is null) return;
-
-        // If this lobby room is already saved locally, silently verify the remembered password and enter directly.
-        var remembered = FindMatchingSavedRoomHandler?.Invoke(room);
-        string? fallbackError = null;
-        if (remembered is not null && !string.IsNullOrWhiteSpace(remembered.SyncKey))
-        {
-            if (IsRoomBusy) return;
-            _autoJoiningLobbyRoom = true;
-            _autoJoinBannerText = $"正在验证并进入房间「{room.RoomName}」...";
-            ApplyRoomBusyUiState();
-            ShowNotice($"正在直接进入已记住的房间「{room.RoomName}」...");
-            try
+            if (room.CanDirectConnectLan && !string.IsNullOrWhiteSpace(room.LanHost) && room.LanWsPort > 0 && !string.IsNullOrWhiteSpace(room.LanDeviceId))
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(13));
-                var verify = await VerifyLobbyRoomPasswordHandler(room, remembered.SyncKey, cts.Token).ConfigureAwait(true);
-                if (verify.Success)
-                {
-                    JoinLobbyRoomRequested?.Invoke(room, remembered.SyncKey, false);
-                    return;
-                }
-
-                var err = verify.ErrorMessage ?? "房间密码错误";
-                if (err.Contains("密码错误", StringComparison.Ordinal) || err.Contains("不匹配", StringComparison.Ordinal))
-                {
-                    fallbackError = "本地记住的密码已不匹配，请输入新密码";
-                }
-                else if (err.Contains("已关闭", StringComparison.Ordinal) || err.Contains("无人在线", StringComparison.Ordinal))
-                {
-                    // This is a room already saved in "我的房间" whose last peer just left — re-enter it directly.
-                    SwitchSavedRoomRequested?.Invoke(remembered);
-                    return;
-                }
-                else
-                {
-                    ShowNotice($"直接进入「{room.RoomName}」失败：{err}");
-                    return;
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowNotice($"直接进入「{room.RoomName}」失败：{ex.Message}");
+                ConnectLanDeviceRequested?.Invoke(new DiscoveredLanDevice(
+                    room.LanDeviceId,
+                    room.LanDeviceName ?? room.RoomName,
+                    ProtocolConstants.PlatformWindows,
+                    room.LanHost,
+                    room.LanWsPort,
+                    _currentGroupId,
+                    IsSameGroup: true,
+                    IsConnected: false,
+                    DateTimeOffset.UtcNow,
+                    room.RoomName,
+                    room.PublicRoomId,
+                    room.PeerCount));
                 return;
             }
-            finally
+
+            if (VerifyLobbyRoomPasswordHandler is null) return;
+
+            // If this lobby room is already saved locally, silently verify the remembered password and enter directly.
+            var remembered = FindMatchingSavedRoomHandler?.Invoke(room);
+            string? fallbackError = null;
+            if (remembered is not null && !string.IsNullOrWhiteSpace(remembered.SyncKey))
             {
-                _autoJoiningLobbyRoom = false;
-                _autoJoinBannerText = null;
+                if (IsRoomBusy) return;
+                _autoJoiningLobbyRoom = true;
+                _autoJoinBannerText = $"正在验证并进入房间「{room.RoomName}」...";
                 ApplyRoomBusyUiState();
+                ShowNotice($"正在直接进入已记住的房间「{room.RoomName}」...");
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(13));
+                    var verify = await VerifyLobbyRoomPasswordHandler(room, remembered.SyncKey, cts.Token).ConfigureAwait(true);
+                    if (_isClosed || _allowClose || !IsLoaded)
+                        return;
+
+                    if (verify.Success)
+                    {
+                        JoinLobbyRoomRequested?.Invoke(room, remembered.SyncKey, false);
+                        return;
+                    }
+
+                    var err = verify.ErrorMessage ?? "房间密码错误";
+                    if (err.Contains("密码错误", StringComparison.Ordinal) || err.Contains("不匹配", StringComparison.Ordinal))
+                    {
+                        fallbackError = "本地记住的密码已不匹配，请输入新密码";
+                    }
+                    else if (err.Contains("已关闭", StringComparison.Ordinal) || err.Contains("无人在线", StringComparison.Ordinal))
+                    {
+                        // This is a room already saved in "我的房间" whose last peer just left — re-enter it directly.
+                        SwitchSavedRoomRequested?.Invoke(remembered);
+                        return;
+                    }
+                    else
+                    {
+                        ShowNotice($"直接进入「{room.RoomName}」失败：{err}");
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!_isClosed && !_allowClose)
+                        ShowNotice($"直接进入「{room.RoomName}」失败：{ex.Message}");
+                    return;
+                }
+                finally
+                {
+                    _autoJoiningLobbyRoom = false;
+                    _autoJoinBannerText = null;
+                    if (!_isClosed && !_allowClose)
+                        ApplyRoomBusyUiState();
+                }
             }
+
+            if (_isClosed || _allowClose || !IsLoaded || !IsVisible)
+                return;
+
+            var dialog = new JoinRoomWindow(room, VerifyLobbyRoomPasswordHandler, fallbackError) { Owner = this };
+            if (dialog.ShowDialog() != true) return;
+
+            if (dialog.RequestedLanPairing)
+            {
+                RequestLanPairForRoomRequested?.Invoke(room);
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(dialog.VerifiedPassword))
+                JoinLobbyRoomRequested?.Invoke(room, dialog.VerifiedPassword, dialog.FilesOnly);
         }
-
-        var dialog = new JoinRoomWindow(room, VerifyLobbyRoomPasswordHandler, fallbackError) { Owner = this };
-        if (dialog.ShowDialog() != true) return;
-
-        if (dialog.RequestedLanPairing)
+        catch (Exception ex)
         {
-            RequestLanPairForRoomRequested?.Invoke(room);
-            return;
+            AppLogger.Error("MainWindow", $"OnLobbyRoomActionClick failed: {ex.Message}", ex);
+            if (!_isClosed && !_allowClose)
+                ShowNotice($"进入房间失败：{ex.Message}");
         }
-
-        if (!string.IsNullOrWhiteSpace(dialog.VerifiedPassword))
-            JoinLobbyRoomRequested?.Invoke(room, dialog.VerifiedPassword, dialog.FilesOnly);
     }
 
     private void RebuildSavedRoomsPanel()

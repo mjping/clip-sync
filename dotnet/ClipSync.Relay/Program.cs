@@ -1,3 +1,4 @@
+using System.Net;
 using System.Reflection;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Relay;
@@ -55,10 +56,17 @@ if (!string.IsNullOrWhiteSpace(bindUrl))
 
 var app = builder.Build();
 
-app.UseForwardedHeaders(new ForwardedHeadersOptions
+var forwardedOptions = new ForwardedHeadersOptions
 {
-    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
-});
+    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+    ForwardLimit = 1
+};
+// 信任宿主机反代经 Docker bridge / 内网网段转发的 X-Forwarded-For，避免所有用户共享同一网桥网关 IP 限流
+forwardedOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(IPAddress.Parse("10.0.0.0"), 8));
+forwardedOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(IPAddress.Parse("172.16.0.0"), 12));
+forwardedOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(IPAddress.Parse("192.168.0.0"), 16));
+forwardedOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(IPAddress.Parse("fc00::"), 7));
+app.UseForwardedHeaders(forwardedOptions);
 
 app.UseWebSockets(new WebSocketOptions
 {

@@ -798,10 +798,18 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "请先扫码、输入配对口令或选择局域网设备", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            if (!app.configStore.current.syncEnabled) {
+                Toast.makeText(this, "剪贴板同步已暂停（仅传文件模式），请先开启剪贴板同步", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             val captured = app.clipboardController.readForegroundClipboard()
             if (captured != null) {
-                app.syncEngine.publishLocalCapture(captured)
-                Toast.makeText(this, "正在发送当前剪贴板到电脑", Toast.LENGTH_SHORT).show()
+                val sent = app.syncEngine.publishLocalCapture(captured)
+                Toast.makeText(
+                    this,
+                    if (sent) "正在发送当前剪贴板到电脑" else "同步服务尚未就绪，请稍后重试",
+                    Toast.LENGTH_SHORT
+                ).show()
             } else {
                 Toast.makeText(this, "剪贴板为空、已同步过或超过 10MB", Toast.LENGTH_SHORT).show()
             }
