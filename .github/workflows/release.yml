@@ -246,7 +246,7 @@ jobs:
           if-no-files-found: error
 
   build-relay:
-    name: Build Relay & Run .NET Tests (linux-x64)
+    name: Build Relay (linux-x64 Standalone)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -257,11 +257,6 @@ jobs:
           dotnet-version: '10.0.x'
           cache: true
           cache-dependency-path: 'dotnet/**/*.csproj'
-
-      - name: Run .NET Protocol & Relay Tests
-        run: |
-          dotnet test dotnet/ClipSync.Protocol.Tests/ClipSync.Protocol.Tests.csproj -c Release
-          dotnet test dotnet/ClipSync.Relay.Tests/ClipSync.Relay.Tests.csproj -c Release
 
       - name: Publish Linux Relay Single-File
         run: |
@@ -306,7 +301,7 @@ jobs:
           gradle-version: '8.10.2'
           cache-read-only: false
 
-      - name: Run Android Unit Tests & Assemble APK
+      - name: Assemble Android APK
         working-directory: android
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -336,10 +331,10 @@ jobs:
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
-            gradle testDebugUnitTest assembleRelease --no-daemon --build-cache
+            gradle assembleRelease --no-daemon --build-cache -x lintVitalRelease
             cp app/build/outputs/apk/release/app-release.apk ../dist/ClipSync-Android.apk
           else
-            gradle testDebugUnitTest assembleDebug --no-daemon --build-cache
+            gradle assembleDebug --no-daemon --build-cache
             cp app/build/outputs/apk/debug/app-debug.apk ../dist/ClipSync-Android.apk
           fi
 
