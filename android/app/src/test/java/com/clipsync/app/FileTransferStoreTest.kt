@@ -268,4 +268,39 @@ class FileTransferStoreTest {
         assertFalse(orphanPart.exists())
         assertTrue(realFile.exists())
     }
+
+    @Test
+    fun clearFinishedWithResult_deletesOnlyUnreferencedReceivedFilesAndProtectsOutgoingAndInProgress() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files").apply { mkdirs() }
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+
+        val recvFileA = File(fallbackDir, "recv-a.txt").apply { writeText("a") }
+        val recvFileDup = File(fallbackDir, "recv-dup.txt").apply { writeText("dup") }
+        val recvFileInProg = File(fallbackDir, "recv-inprog.txt").apply { writeText("inprog") }
+        val outSourceFile = File(fallbackDir, "outgoing-src.txt").apply { writeText("src") }
+
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        store.add(sampleItem("r-a", isIncoming = true, localUri = recvFileA.toURI().toString()))
+        store.add(sampleItem("r-dup-1", isIncoming = true, localUri = recvFileDup.toURI().toString()))
+        store.add(sampleItem("r-dup-2", isIncoming = true, localUri = recvFileDup.toURI().toString()))
+        store.add(sampleItem("r-shared-fin", isIncoming = true, localUri = recvFileInProg.toURI().toString()))
+        store.add(sampleItem("r-shared-inprog", isIncoming = true, isInProgress = true, status = "接收中 50%", localUri = recvFileInProg.toURI().toString()))
+        store.add(sampleItem("out-fin", isIncoming = false, localUri = outSourceFile.toURI().toString()))
+
+        // 可删已收到文件数：recvFileA + recvFileDup（去重后计 2 个，跳过发送原文件与仍被进行中任务引用的 recvFileInProg）
+        assertEquals(2, store.countDeletableFinishedReceivedFiles())
+
+        // 勾选删除本机已收到文件
+        val res = store.clearFinishedWithResult(deleteLocalFiles = true)
+        assertEquals(5, res.removedRecordCount)
+        assertEquals(2, res.deletedLocalFileCount)
+        assertEquals(0, res.failedLocalFileCount)
+
+        // 仅进行中任务保留在列表中
+        assertEquals(listOf("r-shared-inprog"), store.items.value.map { it.eventId })
+        assertFalse(recvFileA.exists())
+        assertFalse(recvFileDup.exists())
+        assertTrue(recvFileInProg.exists())
+        assertTrue(outSourceFile.exists())
+    }
 }

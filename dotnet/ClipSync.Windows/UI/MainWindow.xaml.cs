@@ -1482,22 +1482,128 @@ public partial class MainWindow : Window
         FilesSendRequested?.Invoke(filesOnly, target);
     }
 
-    private void OnClearFilesClick(object sender, RoutedEventArgs e)
+    private async void OnClearFilesClick(object sender, RoutedEventArgs e)
     {
-        var removedAny = false;
+        var finishedItems = _files.Where(f => !f.IsInProgress).ToList();
+        var inProgressItems = _files.Where(f => f.IsInProgress).ToList();
+        if (finishedItems.Count == 0)
+        {
+            ShowNotice(inProgressItems.Count > 0
+                ? "当前暂无可清空的已完成记录（进行中的传输不受影响）"
+                : "文件传输记录已经是空的");
+            return;
+        }
+
+        var inProgressPaths = inProgressItems
+            .Where(f => !string.IsNullOrWhiteSpace(f.LocalFilePath))
+            .Select(f => f.LocalFilePath.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // 仅统计已收到且存在、且未被进行中任务引用的本地文件（绝不删除发出的原文件）
+        var candidatePaths = finishedItems
+            .Where(f => f.IsIncoming && !f.IsError && !f.IsCancelled && !string.IsNullOrWhiteSpace(f.LocalFilePath))
+            .Select(f => f.LocalFilePath.Trim())
+            .Where(p => !inProgressPaths.Contains(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var existingReceivedPaths = await Task.Run(() =>
+            candidatePaths.Where(File.Exists).ToList()).ConfigureAwait(true);
+
+        var dialog = new ClearFileTransfersWindow(
+            finishedItems.Count,
+            inProgressItems.Count,
+            existingReceivedPaths.Count)
+        {
+            Owner = this
+        };
+        if (dialog.ShowDialog() != true)
+            return;
+
+        var deleteLocalFiles = dialog.DeleteLocalFiles && existingReceivedPaths.Count > 0;
+        var removedCount = 0;
+        var removedFinishedItems = new List<FileTransferItem>();
         for (var i = _files.Count - 1; i >= 0; i--)
         {
             if (!_files[i].IsInProgress)
             {
-                _files[i].TerminalStateChanged -= OnFileTransferTerminalStateChanged;
+                var item = _files[i];
+                item.TerminalStateChanged -= OnFileTransferTerminalStateChanged;
                 _files.RemoveAt(i);
-                removedAny = true;
+                removedFinishedItems.Add(item);
+                removedCount++;
             }
         }
-        if (removedAny)
+
+        if (removedCount > 0)
             PersistFileTransfers();
         ClearUnreadFilesBadge();
-        ShowNotice("已清空已完成的文件记录");
+
+        if (!deleteLocalFiles)
+        {
+            ShowNotice($"已清空 {removedCount} 条已完成的文件记录");
+            return;
+        }
+
+        // 重新基于实际移除项和当前仍在列表中的进行中项计算要删除的已收到文件路径，避免弹窗等待期间新状态变化导致误删
+        var stillInProgressPaths = _files
+            .Where(f => !string.IsNullOrWhiteSpace(f.LocalFilePath))
+            .Select(f => f.LocalFilePath.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var targetDeletePaths = removedFinishedItems
+            .Where(f => f.IsIncoming && !f.IsError && !f.IsCancelled && !string.IsNullOrWhiteSpace(f.LocalFilePath))
+            .Select(f => f.LocalFilePath.Trim())
+            .Where(p => !stillInProgressPaths.Contains(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var (deletedFiles, failedFiles) = await Task.Run(() =>
+        {
+            var deleted = 0;
+            var failed = 0;
+            foreach (var path in targetDeletePaths)
+            {
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    try
+                    {
+                        Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
+                            path,
+                            Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                            Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+                    }
+                    catch
+                    {
+                        if (File.Exists(path))
+                            File.Delete(path);
+                    }
+                    deleted++;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    AppLogger.Warn("FileHistory", $"Failed to delete local file '{path}' during clear: {ex.Message}", ex);
+                }
+            }
+            return (deleted, failed);
+        }).ConfigureAwait(true);
+
+        if (failedFiles > 0)
+        {
+            ShowNotice(deletedFiles > 0
+                ? $"已清空 {removedCount} 条记录，移入回收站 {deletedFiles} 个文件，{failedFiles} 个删除失败"
+                : $"已清空 {removedCount} 条记录，但 {failedFiles} 个本地文件删除失败");
+        }
+        else if (deletedFiles > 0)
+        {
+            ShowNotice($"已清空 {removedCount} 条记录，并将 {deletedFiles} 个已收到文件移入回收站");
+        }
+        else
+        {
+            ShowNotice($"已清空 {removedCount} 条已完成的文件记录");
+        }
     }
 
     private void OnCancelFileTransferClick(object sender, RoutedEventArgs e)

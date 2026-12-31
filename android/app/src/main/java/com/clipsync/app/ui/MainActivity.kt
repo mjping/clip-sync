@@ -54,6 +54,7 @@ import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.SavedRoom
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
+import com.clipsync.app.databinding.BottomSheetClearFilesBinding
 import com.clipsync.app.databinding.BottomSheetClearHistoryBinding
 import com.clipsync.app.databinding.BottomSheetConfirmBinding
 import com.clipsync.app.databinding.BottomSheetCreateRoomBinding
@@ -854,8 +855,24 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnClearFiles.setOnClickListener {
             lifecycleScope.launch {
-                withContext(Dispatchers.IO) { app.fileTransferStore.clearFinished() }
-                Toast.makeText(this@MainActivity, "已清空已完成的文件记录", Toast.LENGTH_SHORT).show()
+                val (finishedCount, inProgressCount, deletableReceivedCount) = withContext(Dispatchers.IO) {
+                    val items = app.fileTransferStore.items.value
+                    val inProg = items.count { it.isInProgress }
+                    val finished = items.size - inProg
+                    val deletable = if (finished > 0) app.fileTransferStore.countDeletableFinishedReceivedFiles() else 0
+                    Triple(finished, inProg, deletable)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (finishedCount <= 0) {
+                    val msg = if (inProgressCount > 0) {
+                        "当前暂无可清空的已完成记录（进行中的传输不受影响）"
+                    } else {
+                        "文件传输记录已经是空的"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                showClearFilesBottomSheet(finishedCount, inProgressCount, deletableReceivedCount)
             }
         }
 
@@ -1726,6 +1743,60 @@ class MainActivity : AppCompatActivity() {
         applyFilterChipStyle(binding.chipRetention7d, selectedRetentionHours == 168)
         applyFilterChipStyle(binding.chipRetention30d, selectedRetentionHours == 720)
         applyFilterChipStyle(binding.chipRetentionForever, selectedRetentionHours == 0)
+    }
+
+    private fun showClearFilesBottomSheet(
+        finishedCount: Int,
+        inProgressCount: Int,
+        deletableReceivedCount: Int
+    ) {
+        val sheetBinding = BottomSheetClearFilesBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+        sheetBinding.tvClearFilesSubtitle.text = if (inProgressCount > 0) {
+            "将清空本机 $finishedCount 条已完成记录（保留 $inProgressCount 个传输中任务）"
+        } else {
+            "将清空本机 $finishedCount 条已完成的文件传输记录"
+        }
+
+        if (deletableReceivedCount > 0) {
+            sheetBinding.layoutClearFilesDeleteLocalOption.visibility = View.VISIBLE
+            sheetBinding.tvClearFilesRecordOnlyHint.visibility = View.GONE
+            sheetBinding.tvClearFilesDeleteLocalTitle.text = "同时删除手机中已收到的 $deletableReceivedCount 个文件"
+            sheetBinding.cbClearFilesDeleteLocal.isChecked = false
+            sheetBinding.layoutClearFilesDeleteLocalOption.setOnClickListener {
+                sheetBinding.cbClearFilesDeleteLocal.isChecked = !sheetBinding.cbClearFilesDeleteLocal.isChecked
+            }
+        } else {
+            sheetBinding.layoutClearFilesDeleteLocalOption.visibility = View.GONE
+            sheetBinding.tvClearFilesRecordOnlyHint.visibility = View.VISIBLE
+            sheetBinding.cbClearFilesDeleteLocal.isChecked = false
+        }
+
+        sheetBinding.btnClearFilesCancel.setOnClickListener { dialog.dismiss() }
+        sheetBinding.btnClearFilesConfirm.setOnClickListener {
+            val deleteLocalFiles = deletableReceivedCount > 0 && sheetBinding.cbClearFilesDeleteLocal.isChecked
+            dialog.dismiss()
+            lifecycleScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    app.fileTransferStore.clearFinishedWithResult(deleteLocalFiles)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                val msg = when {
+                    !deleteLocalFiles -> "已清空 ${res.removedRecordCount} 条已完成的文件记录"
+                    res.failedLocalFileCount > 0 && res.deletedLocalFileCount > 0 ->
+                        "已清空 ${res.removedRecordCount} 条记录，删除 ${res.deletedLocalFileCount} 个文件，${res.failedLocalFileCount} 个删除失败"
+                    res.failedLocalFileCount > 0 ->
+                        "已清空 ${res.removedRecordCount} 条记录，但 ${res.failedLocalFileCount} 个本地文件删除失败"
+                    res.deletedLocalFileCount > 0 ->
+                        "已清空 ${res.removedRecordCount} 条记录并删除 ${res.deletedLocalFileCount} 个已收到文件"
+                    else -> "已清空 ${res.removedRecordCount} 条已完成的文件记录"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        dialog.show()
     }
 
     private fun showClearHistoryBottomSheet(unpinnedCount: Int, pinnedCount: Int) {

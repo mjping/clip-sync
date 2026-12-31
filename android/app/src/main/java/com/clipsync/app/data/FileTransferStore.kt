@@ -101,6 +101,19 @@ data class RemoveFileTransferResult(
     val localFileDeleteFailed: Boolean = false
 )
 
+/**
+ * 批量清空已完成文件传输记录的结果。
+ *
+ * @property removedRecordCount 移除的已完成传输记录条数
+ * @property deletedLocalFileCount 成功删除的本机已收到文件个数
+ * @property failedLocalFileCount 尝试删除但失败的本机已收到文件个数
+ */
+data class ClearFileTransfersResult(
+    val removedRecordCount: Int,
+    val deletedLocalFileCount: Int = 0,
+    val failedLocalFileCount: Int = 0
+)
+
 class FileTransferStore internal constructor(
     private val context: Context?,
     private val fallbackDir: File,
@@ -366,15 +379,71 @@ class FileTransferStore internal constructor(
         }.getOrDefault(false)
     }
 
-    fun clearFinished() {
+    /**
+     * 统计已完成记录中可安全删除的本机已收到文件数量（自动去重、跳过发送原文件及仍被进行中任务引用的 URI）。
+     */
+    fun countDeletableFinishedReceivedFiles(): Int {
+        val finished: List<FileTransferItem>
+        val inProgressUris: Set<String>
+        synchronized(gate) {
+            val (inProg, fin) = _items.value.partition { it.isInProgress }
+            finished = fin
+            inProgressUris = inProg.mapNotNullTo(HashSet()) { it.localUri.trim().takeIf(String::isNotEmpty) }
+        }
+        val seenUris = HashSet<String>()
+        var count = 0
+        for (item in finished) {
+            val uri = item.localUri.trim()
+            if (uri.isEmpty() || uri in inProgressUris || !seenUris.add(uri)) continue
+            if (canDeleteLocalFile(item)) count++
+        }
+        return count
+    }
+
+    /**
+     * 清空全部已完成的文件传输记录（保留进行中的传输），并按需删除本机已收到的文件副本（保护发出的原文件）。
+     */
+    fun clearFinishedWithResult(deleteLocalFiles: Boolean = false): ClearFileTransfersResult {
+        val dropped: List<FileTransferItem>
+        val keptUris: Set<String>
         synchronized(gate) {
             val current = _items.value
-            val (kept, dropped) = current.partition { it.isInProgress }
-            if (dropped.isEmpty()) return
+            val (kept, fin) = current.partition { it.isInProgress }
+            if (fin.isEmpty()) return ClearFileTransfersResult(removedRecordCount = 0)
             _items.value = kept
             persistSnapshot(kept)
-            releaseDroppedUriPermissions(dropped, kept)
+            releaseDroppedUriPermissions(fin, kept)
+            dropped = fin
+            keptUris = kept.mapNotNullTo(HashSet()) { it.localUri.trim().takeIf(String::isNotEmpty) }
         }
+
+        if (!deleteLocalFiles) {
+            return ClearFileTransfersResult(removedRecordCount = dropped.size)
+        }
+
+        val seenUris = HashSet<String>()
+        var deletedCount = 0
+        var failedCount = 0
+        for (item in dropped) {
+            if (!item.isIncoming || item.isError || item.isCancelled) continue
+            val uri = item.localUri.trim()
+            if (uri.isEmpty() || uri in keptUris || !seenUris.add(uri)) continue
+            if (!canDeleteLocalFile(item)) continue
+            if (deleteLocalFileQuietly(item)) {
+                deletedCount++
+            } else {
+                failedCount++
+            }
+        }
+        return ClearFileTransfersResult(
+            removedRecordCount = dropped.size,
+            deletedLocalFileCount = deletedCount,
+            failedLocalFileCount = failedCount
+        )
+    }
+
+    fun clearFinished() {
+        clearFinishedWithResult(deleteLocalFiles = false)
     }
 
     fun clear() {
