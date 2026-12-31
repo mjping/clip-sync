@@ -27,6 +27,8 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+          cache: true
+          cache-dependency-path: 'dotnet/**/*.csproj'
 
       - name: Resolve Version
         id: ver
@@ -60,12 +62,6 @@ jobs:
               sed -nE 's/^(feat|fix|perf|refactor)(\([^)]+\))?!?:[[:space:]]*/- /p')"
           fi
           printf '%s\n' "$notes" > publish/update-notes.md
-
-      - name: Run .NET Protocol Tests
-        run: dotnet test dotnet/ClipSync.Protocol.Tests/ClipSync.Protocol.Tests.csproj -c Release
-
-      - name: Run .NET Relay Integration Tests
-        run: dotnet test dotnet/ClipSync.Relay.Tests/ClipSync.Relay.Tests.csproj -c Release
 
       - name: Install Velopack CLI (vpk)
         shell: pwsh
@@ -250,7 +246,7 @@ jobs:
           if-no-files-found: error
 
   build-relay:
-    name: Build Relay (linux-x64 Standalone)
+    name: Build Relay & Run .NET Tests (linux-x64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -259,6 +255,13 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+          cache: true
+          cache-dependency-path: 'dotnet/**/*.csproj'
+
+      - name: Run .NET Protocol & Relay Tests
+        run: |
+          dotnet test dotnet/ClipSync.Protocol.Tests/ClipSync.Protocol.Tests.csproj -c Release
+          dotnet test dotnet/ClipSync.Relay.Tests/ClipSync.Relay.Tests.csproj -c Release
 
       - name: Publish Linux Relay Single-File
         run: |
@@ -292,7 +295,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -301,6 +304,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
+          cache-read-only: false
 
       - name: Run Android Unit Tests & Assemble APK
         working-directory: android
@@ -327,16 +331,15 @@ jobs:
           export CLIPSYNC_VERSION_CODE="$FINAL_VER_CODE"
           echo "Building Android versionName=$CLIPSYNC_VERSION_NAME versionCode=$CLIPSYNC_VERSION_CODE"
 
-          gradle testDebugUnitTest --no-daemon
           mkdir -p ../dist
 
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
-            gradle assembleRelease --no-daemon
+            gradle testDebugUnitTest assembleRelease --no-daemon --build-cache
             cp app/build/outputs/apk/release/app-release.apk ../dist/ClipSync-Android.apk
           else
-            gradle assembleDebug --no-daemon
+            gradle testDebugUnitTest assembleDebug --no-daemon --build-cache
             cp app/build/outputs/apk/debug/app-debug.apk ../dist/ClipSync-Android.apk
           fi
 

@@ -500,7 +500,7 @@ public sealed partial class UpdateProxyService : IDisposable
     {
         var moved = false;
         Exception? lastMoveError = null;
-        for (var attempt = 0; attempt < 8; attempt++)
+        for (var attempt = 0; attempt < 16; attempt++)
         {
             try
             {
@@ -511,39 +511,80 @@ public sealed partial class UpdateProxyService : IDisposable
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 lastMoveError = ex;
-                if (attempt < 7)
-                    await Task.Delay(25, ct).ConfigureAwait(false);
+                if (attempt < 15)
+                {
+                    var delayMs = attempt < 6 ? 25 : (attempt < 12 ? 75 : 150);
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                }
             }
         }
 
         if (!moved)
         {
-            // Fallback when a slow reader still holds an open handle on Windows
-            try
+            // Fallback when a slow reader or OS scanner still holds an open handle on Windows
+            for (var attempt = 0; attempt < 6; attempt++)
             {
-                File.Copy(dl.TempPath, dl.TargetPath, overwrite: true);
-                dl.ScheduleTempCleanup();
+                try
+                {
+                    File.Copy(dl.TempPath, dl.TargetPath, overwrite: true);
+                    dl.ScheduleTempCleanup();
+                    lastMoveError = null;
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    lastMoveError = ex;
+                    if (attempt < 5)
+                        await Task.Delay(100, ct).ConfigureAwait(false);
+                }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                throw lastMoveError ?? ex;
-            }
+
+            if (lastMoveError is not null)
+                throw lastMoveError;
         }
 
-        File.SetLastWriteTimeUtc(dl.TargetPath, DateTime.UtcNow);
+        try { File.SetLastWriteTimeUtc(dl.TargetPath, DateTime.UtcNow); } catch { }
         if (!string.IsNullOrWhiteSpace(etag))
-            await File.WriteAllTextAsync(etagPath, etag, ct).ConfigureAwait(false);
+            await WriteSmallTextFileAsync(etagPath, etag, ct).ConfigureAwait(false);
         else
             TryDeleteFile(etagPath);
 
         if (!string.IsNullOrWhiteSpace(computedSha))
-            await File.WriteAllTextAsync(shaPath, computedSha, ct).ConfigureAwait(false);
+            await WriteSmallTextFileAsync(shaPath, computedSha, ct).ConfigureAwait(false);
 
         if (isImmutable)
             PruneOldNupkgCaches();
 
         if (moved)
             dl.MarkCommitted();
+    }
+
+    private static async Task WriteSmallTextFileAsync(string path, string content, CancellationToken ct)
+    {
+        var tmpPath = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(tmpPath, content, ct).ConfigureAwait(false);
+            for (var attempt = 0; attempt < 8; attempt++)
+            {
+                try
+                {
+                    File.Move(tmpPath, path, overwrite: true);
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt < 7)
+                        await Task.Delay(25, ct).ConfigureAwait(false);
+                    else
+                        throw;
+                }
+            }
+        }
+        finally
+        {
+            TryDeleteFile(tmpPath);
+        }
     }
 
     /// <summary>
@@ -635,7 +676,7 @@ public sealed partial class UpdateProxyService : IDisposable
     {
         try
         {
-            using var fs = File.OpenRead(path);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
         }
         catch
@@ -679,13 +720,15 @@ public sealed partial class UpdateProxyService : IDisposable
         {
             if (File.Exists(shaPath))
             {
-                var recorded = File.ReadAllText(shaPath).Trim().ToLowerInvariant();
+                using var shaFs = new FileStream(shaPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(shaFs);
+                var recorded = reader.ReadToEnd().Trim().ToLowerInvariant();
                 if (string.Equals(recorded, expectedShaLower, StringComparison.Ordinal))
                     return true;
                 return false;
             }
             if (!File.Exists(filePath)) return false;
-            using var fs = File.OpenRead(filePath);
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var actual = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
             try { File.WriteAllText(shaPath, actual); } catch { }
             return string.Equals(actual, expectedShaLower, StringComparison.Ordinal);
