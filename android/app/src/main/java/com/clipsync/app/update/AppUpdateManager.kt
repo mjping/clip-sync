@@ -163,6 +163,7 @@ class AppUpdateManager(
             val req = Request.Builder()
                 .url(manifestUrl)
                 .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache")
                 .header("User-Agent", "ClipSync-Android/$currentVersion")
                 .applyRelayUpdateAuth(candidate.viaRelay, effectiveRelayToken, "latest.json")
                 .get()

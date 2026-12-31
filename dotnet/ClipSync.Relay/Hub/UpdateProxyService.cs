@@ -36,6 +36,7 @@ public sealed partial class UpdateProxyService : IDisposable
 
     private const int MaxCachedNupkgFiles = 12;
     private const int StreamBufferSize = 64 * 1024;
+    private const int MinManifestTtlSeconds = 5;
     private static readonly TimeSpan UpstreamBinaryDownloadTimeout = TimeSpan.FromMinutes(5);
 
     private readonly RelayOptions _options;
@@ -47,6 +48,7 @@ public sealed partial class UpdateProxyService : IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _fileLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, InFlightDownload> _inFlightDownloads = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _expectedSha256 = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _metadataRefreshEpochs = new(StringComparer.Ordinal);
 
     public UpdateProxyService(RelayOptions options, ILogger<UpdateProxyService> logger, HttpClient? httpClient = null)
     {
@@ -104,14 +106,17 @@ public sealed partial class UpdateProxyService : IDisposable
         Directory.CreateDirectory(_cacheDir);
         var targetPath = Path.Combine(_cacheDir, fileName);
         var isImmutable = NupkgFileRegex().IsMatch(fileName);
-        var ttlSeconds = Math.Max(30, _options.UpdateManifestTtlSeconds);
+        var ttlSeconds = Math.Max(MinManifestTtlSeconds, _options.UpdateManifestTtlSeconds);
 
         // Metadata files (latest.json, releases.win.json, etc.) are tiny and trigger prewarm
         if (MetadataFiles.Contains(fileName))
         {
-            var (filePath, statusCode) = await GetOrFetchAsync(fileName, ct).ConfigureAwait(false);
+            var bypassCache = ShouldBypassMetadataCache(http.Request);
+            var (filePath, statusCode) = await GetOrFetchAsync(fileName, ct, bypassCache).ConfigureAwait(false);
             if (filePath is null)
                 return Results.StatusCode(statusCode);
+            http.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+            http.Response.Headers.Pragma = "no-cache";
             return Results.File(filePath, GetContentType(fileName), enableRangeProcessing: true);
         }
 
@@ -123,7 +128,10 @@ public sealed partial class UpdateProxyService : IDisposable
         return await StreamBinaryThroughOrServeCacheAsync(http, fileName, targetPath, isImmutable, isHead, ct).ConfigureAwait(false);
     }
 
-    public async Task<(string? FilePath, int StatusCode)> GetOrFetchAsync(string fileName, CancellationToken ct)
+    public async Task<(string? FilePath, int StatusCode)> GetOrFetchAsync(
+        string fileName,
+        CancellationToken ct,
+        bool bypassCache = false)
     {
         if (!_options.EnableUpdateProxy || !IsAllowedFileName(fileName))
             return (null, StatusCodes.Status404NotFound);
@@ -131,18 +139,24 @@ public sealed partial class UpdateProxyService : IDisposable
         Directory.CreateDirectory(_cacheDir);
         var targetPath = Path.Combine(_cacheDir, fileName);
         var etagPath = targetPath + ".etag";
+        var isMetadata = MetadataFiles.Contains(fileName);
         var isImmutable = NupkgFileRegex().IsMatch(fileName);
-        var ttlSeconds = Math.Max(30, _options.UpdateManifestTtlSeconds);
+        var ttlSeconds = Math.Max(MinManifestTtlSeconds, _options.UpdateManifestTtlSeconds);
+        var forceRevalidate = bypassCache && isMetadata;
 
         // Fast path: immutable nupkg or fresh metadata/binary cache
-        if (IsCacheFresh(fileName, targetPath, isImmutable, ttlSeconds))
+        if (!forceRevalidate && IsCacheFresh(fileName, targetPath, isImmutable, ttlSeconds))
             return (targetPath, StatusCodes.Status200OK);
 
+        var epochBeforeWait = forceRevalidate ? _metadataRefreshEpochs.GetValueOrDefault(fileName) : 0L;
         var gate = _fileLocks.GetOrAdd(fileName, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (IsCacheFresh(fileName, targetPath, isImmutable, ttlSeconds))
+            if (!forceRevalidate && IsCacheFresh(fileName, targetPath, isImmutable, ttlSeconds))
+                return (targetPath, StatusCodes.Status200OK);
+            // Coalesce concurrent no-cache requests when another caller already revalidated while we waited
+            if (forceRevalidate && File.Exists(targetPath) && _metadataRefreshEpochs.GetValueOrDefault(fileName) != epochBeforeWait)
                 return (targetPath, StatusCodes.Status200OK);
 
             var upstreamUrl = BuildUpstreamUrl(fileName);
@@ -162,6 +176,8 @@ public sealed partial class UpdateProxyService : IDisposable
                 if (resp.StatusCode == HttpStatusCode.NotModified && File.Exists(targetPath))
                 {
                     File.SetLastWriteTimeUtc(targetPath, DateTime.UtcNow);
+                    if (isMetadata)
+                        _metadataRefreshEpochs.AddOrUpdate(fileName, 1, (_, v) => v + 1);
                     if (string.Equals(fileName, "latest.json", StringComparison.Ordinal))
                         TryPrewarmFromLatestManifest(targetPath);
                     return (targetPath, StatusCodes.Status200OK);
@@ -178,6 +194,10 @@ public sealed partial class UpdateProxyService : IDisposable
                         : (null, StatusCodes.Status502BadGateway);
                 }
 
+                var previousMetadataSha = isMetadata && File.Exists(targetPath)
+                    ? TryComputeFileSha256(targetPath)
+                    : null;
+
                 var tmpPath = targetPath + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
                 try
                 {
@@ -187,6 +207,8 @@ public sealed partial class UpdateProxyService : IDisposable
                         await src.CopyToAsync(dst, timeoutCts.Token).ConfigureAwait(false);
                     }
 
+                    var updatedMetadataSha = isMetadata ? TryComputeFileSha256(tmpPath) : null;
+
                     File.Move(tmpPath, targetPath, overwrite: true);
                     File.SetLastWriteTimeUtc(targetPath, DateTime.UtcNow);
 
@@ -195,6 +217,16 @@ public sealed partial class UpdateProxyService : IDisposable
                         await File.WriteAllTextAsync(etagPath, etag, ct).ConfigureAwait(false);
                     else if (File.Exists(etagPath))
                         File.Delete(etagPath);
+
+                    if (isMetadata)
+                        _metadataRefreshEpochs.AddOrUpdate(fileName, 1, (_, v) => v + 1);
+
+                    if (isMetadata &&
+                        !string.IsNullOrWhiteSpace(previousMetadataSha) &&
+                        !string.Equals(previousMetadataSha, updatedMetadataSha, StringComparison.Ordinal))
+                    {
+                        InvalidateSiblingMetadataCaches(fileName);
+                    }
 
                     if (isImmutable)
                         PruneOldNupkgCaches();
@@ -545,7 +577,7 @@ public sealed partial class UpdateProxyService : IDisposable
 
             var apkPath = Path.Combine(_cacheDir, apkFileName);
             var isImmutable = NupkgFileRegex().IsMatch(apkFileName);
-            var ttlSeconds = Math.Max(30, _options.UpdateManifestTtlSeconds);
+            var ttlSeconds = Math.Max(MinManifestTtlSeconds, _options.UpdateManifestTtlSeconds);
             if (IsCacheFresh(apkFileName, apkPath, isImmutable, ttlSeconds))
                 return;
 
@@ -555,6 +587,60 @@ public sealed partial class UpdateProxyService : IDisposable
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Skipping background prewarm after parsing latest.json");
+        }
+    }
+
+    private static bool ShouldBypassMetadataCache(HttpRequest request)
+    {
+        var cacheControl = request.Headers.CacheControl.ToString();
+        if (!string.IsNullOrWhiteSpace(cacheControl) &&
+            (cacheControl.Contains("no-cache", StringComparison.OrdinalIgnoreCase) ||
+             cacheControl.Contains("no-store", StringComparison.OrdinalIgnoreCase) ||
+             cacheControl.Contains("max-age=0", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        var pragma = request.Headers.Pragma.ToString();
+        if (!string.IsNullOrWhiteSpace(pragma) &&
+            pragma.Contains("no-cache", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var refresh = request.Query["refresh"].ToString();
+        return string.Equals(refresh, "1", StringComparison.Ordinal) ||
+               string.Equals(refresh, "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void InvalidateSiblingMetadataCaches(string updatedFileName)
+    {
+        var expiredUtc = DateTime.UtcNow.AddDays(-1);
+        foreach (var sibling in MetadataFiles)
+        {
+            if (string.Equals(sibling, updatedFileName, StringComparison.Ordinal))
+                continue;
+            var siblingPath = Path.Combine(_cacheDir, sibling);
+            if (!File.Exists(siblingPath))
+                continue;
+            try
+            {
+                File.SetLastWriteTimeUtc(siblingPath, expiredUtc);
+            }
+            catch { }
+        }
+    }
+
+    private static string? TryComputeFileSha256(string path)
+    {
+        try
+        {
+            using var fs = File.OpenRead(path);
+            return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        catch
+        {
+            return null;
         }
     }
 

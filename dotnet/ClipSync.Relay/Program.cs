@@ -40,7 +40,7 @@ if (Environment.GetEnvironmentVariable("CLIPSYNC_UPDATE_REPO") is { } envUpdateR
 if (Environment.GetEnvironmentVariable("CLIPSYNC_UPDATE_CACHE_DIR") is { } envUpdateCacheDir &&
     !string.IsNullOrWhiteSpace(envUpdateCacheDir))
     relayOptions.UpdateCacheDir = envUpdateCacheDir.Trim();
-if (int.TryParse(Environment.GetEnvironmentVariable("CLIPSYNC_UPDATE_MANIFEST_TTL_SECONDS"), out var envManifestTtl) && envManifestTtl >= 30)
+if (int.TryParse(Environment.GetEnvironmentVariable("CLIPSYNC_UPDATE_MANIFEST_TTL_SECONDS"), out var envManifestTtl) && envManifestTtl >= 5)
     relayOptions.UpdateManifestTtlSeconds = envManifestTtl;
 
 builder.Services.AddSingleton(relayOptions);

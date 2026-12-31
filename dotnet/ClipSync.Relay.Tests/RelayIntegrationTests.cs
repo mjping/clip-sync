@@ -1286,6 +1286,123 @@ public class RelayIntegrationTests
     }
 
     [Fact]
+    public async Task UpdateProxy_NoCacheRevalidatesUpstream_Handles304_AndInvalidatesSiblingMetadata()
+    {
+        var tempCacheDir = Path.Combine(Path.GetTempPath(), $"clipsync-update-nocache-test-{Guid.NewGuid():N}");
+        var releaseVersion = "2.2.14";
+        var releasesWinHits = 0;
+        var latestJsonHits = 0;
+
+        var fakeHandler = new FakeUpstreamHandler(req =>
+        {
+            var fileName = Path.GetFileName(req.RequestUri!.AbsolutePath);
+            var expectedEtag = new EntityTagHeaderValue($"\"{fileName}-{releaseVersion}\"");
+            if (fileName == "releases.win.json")
+                Interlocked.Increment(ref releasesWinHits);
+            else if (fileName == "latest.json")
+                Interlocked.Increment(ref latestJsonHits);
+            else
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+
+            if (req.Headers.IfNoneMatch.Any(e => string.Equals(e.Tag, expectedEtag.Tag, StringComparison.Ordinal)))
+            {
+                var notModified = new HttpResponseMessage(HttpStatusCode.NotModified);
+                notModified.Headers.ETag = expectedEtag;
+                return notModified;
+            }
+
+            var body = fileName == "latest.json"
+                ? $$"""{"version":"{{releaseVersion}}"}"""
+                : $$"""{"Assets":[{"Version":"{{releaseVersion}}","Type":"Full"}]}""";
+            var ok = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body)
+            };
+            ok.Headers.ETag = expectedEtag;
+            return ok;
+        });
+
+        try
+        {
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.ConfigureServices(services =>
+                {
+                    var opts = new RelayOptions
+                    {
+                        EnableUpdateProxy = true,
+                        UpdateCacheDir = tempCacheDir,
+                        UpdateUpstreamBaseUrl = "https://updates.example.test/releases/",
+                        UpdateManifestTtlSeconds = 300
+                    };
+                    services.RemoveAll<RelayOptions>();
+                    services.AddSingleton(opts);
+                    services.RemoveAll<UpdateProxyService>();
+                    services.AddSingleton(sp => new UpdateProxyService(
+                        opts,
+                        sp.GetRequiredService<ILogger<UpdateProxyService>>(),
+                        new HttpClient(fakeHandler)));
+                });
+            });
+
+            using var client = factory.CreateClient();
+
+            // 1. Prime both metadata caches at v2.2.14 (TTL=300s)
+            using (var r1 = await client.GetAsync("/updates/releases.win.json"))
+            {
+                Assert.Equal(HttpStatusCode.OK, r1.StatusCode);
+                Assert.Contains("2.2.14", await r1.Content.ReadAsStringAsync());
+                Assert.True(r1.Headers.CacheControl?.NoStore == true);
+                Assert.True(r1.Headers.CacheControl?.NoCache == true);
+            }
+            using (var l1 = await client.GetAsync("/updates/latest.json"))
+            {
+                Assert.Equal(HttpStatusCode.OK, l1.StatusCode);
+                Assert.Contains("2.2.14", await l1.Content.ReadAsStringAsync());
+            }
+            Assert.Equal(1, releasesWinHits);
+            Assert.Equal(1, latestJsonHits);
+
+            // 2. no-cache while upstream is still 2.2.14 triggers conditional ETag 304 and keeps sibling latest.json cached
+            using (var noCacheSame = new HttpRequestMessage(HttpMethod.Get, "/updates/releases.win.json"))
+            {
+                noCacheSame.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
+                using var r2 = await client.SendAsync(noCacheSame);
+                Assert.Equal(HttpStatusCode.OK, r2.StatusCode);
+                Assert.Contains("2.2.14", await r2.Content.ReadAsStringAsync());
+            }
+            Assert.Equal(2, releasesWinHits);
+            Assert.Contains("2.2.14", await client.GetStringAsync("/updates/latest.json"));
+            Assert.Equal(1, latestJsonHits);
+
+            // 3. Publish v2.2.15 upstream: plain request still sees cached v2.2.14 within 300s TTL
+            releaseVersion = "2.2.15";
+            Assert.Contains("2.2.14", await client.GetStringAsync("/updates/releases.win.json"));
+            Assert.Equal(2, releasesWinHits);
+
+            // 4. Client with Cache-Control: no-cache immediately gets v2.2.15 despite 300s TTL
+            using (var noCacheNew = new HttpRequestMessage(HttpMethod.Get, "/updates/releases.win.json"))
+            {
+                noCacheNew.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
+                using var r3 = await client.SendAsync(noCacheNew);
+                Assert.Equal(HttpStatusCode.OK, r3.StatusCode);
+                Assert.Contains("2.2.15", await r3.Content.ReadAsStringAsync());
+            }
+            Assert.Equal(3, releasesWinHits);
+
+            // 5. Sibling latest.json was invalidated automatically when releases.win.json changed,
+            //    so even an older client without no-cache immediately receives v2.2.15
+            Assert.Contains("2.2.15", await client.GetStringAsync("/updates/latest.json"));
+            Assert.Equal(2, latestJsonHits);
+        }
+        finally
+        {
+            if (Directory.Exists(tempCacheDir))
+                Directory.Delete(tempCacheDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task Relay_RejectsMissingPlatform_MalformedJson_AndBlankRoomNameCheck()
     {
         await using var factory = new WebApplicationFactory<Program>();

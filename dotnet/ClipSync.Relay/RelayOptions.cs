@@ -15,7 +15,7 @@ public sealed class RelayOptions
     public string UpdateRepo { get; set; } = "mjping/clip-sync";
     public string? UpdateCacheDir { get; set; }
     public string? UpdateUpstreamBaseUrl { get; set; }
-    public int UpdateManifestTtlSeconds { get; set; } = 300;
+    public int UpdateManifestTtlSeconds { get; set; } = 30;
 
     public HashSet<string> GetAllowedGroupSet()
     {

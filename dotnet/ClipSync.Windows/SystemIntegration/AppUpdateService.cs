@@ -57,8 +57,9 @@ public sealed class AppUpdateService
         return client;
     }
 
-    private sealed class DirectRelayFileDownloader(string? relayAccessToken) : HttpClientFileDownloader
+    private sealed class ClipSyncFileDownloader(bool bypassSystemProxy, string? relayAccessToken = null) : HttpClientFileDownloader
     {
+        private readonly bool _bypassSystemProxy = bypassSystemProxy;
         private readonly string? _relayAccessToken = string.IsNullOrWhiteSpace(relayAccessToken)
             ? null
             : relayAccessToken.Trim();
@@ -66,21 +67,34 @@ public sealed class AppUpdateService
         protected override HttpClientHandler CreateHttpClientHandler() => new()
         {
             AllowAutoRedirect = true,
-            UseProxy = false
+            UseProxy = !_bypassSystemProxy
         };
 
-        private IDictionary<string, string>? WithSignedHeaders(string url, IDictionary<string, string>? headers)
+        private IDictionary<string, string>? WithRequestHeaders(string url, IDictionary<string, string>? headers)
         {
-            if (string.IsNullOrWhiteSpace(_relayAccessToken)) return headers;
             var fileName = ExtractFileNameFromUrl(url);
-            if (string.IsNullOrWhiteSpace(fileName)) return headers;
+            var isMetadata = IsMetadataFile(fileName);
+            var needsAuth = !string.IsNullOrWhiteSpace(_relayAccessToken) && !string.IsNullOrWhiteSpace(fileName);
+            if (!isMetadata && !needsAuth)
+                return headers;
 
             var merged = headers is null
                 ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
-            var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            merged[SyncCrypto.UpdateTsHeader] = ts.ToString();
-            merged[SyncCrypto.UpdateAuthHeader] = SyncCrypto.ComputeUpdateProxySignature(_relayAccessToken, ts, fileName);
+
+            if (isMetadata)
+            {
+                merged["Cache-Control"] = "no-cache";
+                merged["Pragma"] = "no-cache";
+            }
+
+            if (needsAuth)
+            {
+                var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                merged[SyncCrypto.UpdateTsHeader] = ts.ToString();
+                merged[SyncCrypto.UpdateAuthHeader] = SyncCrypto.ComputeUpdateProxySignature(_relayAccessToken!, ts, fileName);
+            }
+
             return merged;
         }
 
@@ -91,20 +105,26 @@ public sealed class AppUpdateService
             IDictionary<string, string>? headers = null,
             double timeout = 30,
             CancellationToken cancelToken = default) =>
-            base.DownloadFile(url, targetFile, progress, WithSignedHeaders(url, headers), timeout, cancelToken);
+            base.DownloadFile(url, targetFile, progress, WithRequestHeaders(url, headers), timeout, cancelToken);
 
         public override Task<byte[]> DownloadBytes(
             string url,
             IDictionary<string, string>? headers = null,
             double timeout = 30) =>
-            base.DownloadBytes(url, WithSignedHeaders(url, headers), timeout);
+            base.DownloadBytes(url, WithRequestHeaders(url, headers), timeout);
 
         public override Task<string> DownloadString(
             string url,
             IDictionary<string, string>? headers = null,
             double timeout = 30) =>
-            base.DownloadString(url, WithSignedHeaders(url, headers), timeout);
+            base.DownloadString(url, WithRequestHeaders(url, headers), timeout);
     }
+
+    private static bool IsMetadataFile(string fileName) =>
+        fileName.Equals("latest.json", StringComparison.OrdinalIgnoreCase) ||
+        fileName.Equals("releases.win.json", StringComparison.OrdinalIgnoreCase) ||
+        fileName.Equals("RELEASES", StringComparison.OrdinalIgnoreCase) ||
+        fileName.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase);
 
     private static string ExtractFileNameFromUrl(string url)
     {
@@ -221,8 +241,8 @@ public sealed class AppUpdateService
             try
             {
                 var webSource = viaRelay
-                    ? new SimpleWebSource(baseUrl, new DirectRelayFileDownloader(relayToken))
-                    : new SimpleWebSource(baseUrl);
+                    ? new SimpleWebSource(baseUrl, new ClipSyncFileDownloader(bypassSystemProxy: true, relayAccessToken: relayToken))
+                    : new SimpleWebSource(baseUrl, new ClipSyncFileDownloader(bypassSystemProxy: false));
                 var mgr = new UpdateManager(webSource);
                 var update = await mgr.CheckForUpdatesAsync().ConfigureAwait(false);
                 if (update is null)
@@ -397,7 +417,7 @@ public sealed class AppUpdateService
 
         // 中转站代理下载安装包失败时自动回退至 GitHub Releases
         onSourceFallback?.Invoke("GitHub");
-        var githubMgr = new UpdateManager(new SimpleWebSource(DefaultGitHubDownloadBase));
+        var githubMgr = new UpdateManager(new SimpleWebSource(DefaultGitHubDownloadBase, new ClipSyncFileDownloader(bypassSystemProxy: false)));
         var githubUpdate = await githubMgr.CheckForUpdatesAsync().ConfigureAwait(false)
             ?? throw new InvalidOperationException("GitHub 未检测到对应新版本，请稍后再试");
 
@@ -429,6 +449,8 @@ public sealed class AppUpdateService
         var url = baseUrl.TrimEnd('/') + "/latest.json";
         var http = viaRelay ? DirectRelayHttp : SharedHttp;
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
+        req.Headers.TryAddWithoutValidation("Pragma", "no-cache");
         if (viaRelay && !string.IsNullOrWhiteSpace(relayToken))
         {
             var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
