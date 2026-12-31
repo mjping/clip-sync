@@ -1140,19 +1140,28 @@
 
                                         <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
                                             <DockPanel>
-                                                <Border x:Name="RoomVisibilityBadge"
-                                                        DockPanel.Dock="Right"
-                                                        Background="#E6F8F3"
-                                                        CornerRadius="8"
-                                                        Padding="8,2.5"
-                                                        VerticalAlignment="Center"
-                                                        Margin="8,0,0,0">
-                                                    <TextBlock x:Name="RoomVisibilityText"
-                                                               Text="大厅公开"
-                                                               FontSize="11"
-                                                               FontWeight="SemiBold"
-                                                               Foreground="#047857"/>
-                                                </Border>
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                                                    <Button x:Name="RenameRoomButton"
+                                                            Content="改名"
+                                                            Style="{StaticResource SubtleActionButton}"
+                                                            Height="24"
+                                                            FontSize="11"
+                                                            Padding="9,0"
+                                                            Margin="0,0,6,0"
+                                                            ToolTip="修改当前房间名称（将同步更新房间内所有在线设备）"
+                                                            Click="OnRenameRoomClick"/>
+                                                    <Border x:Name="RoomVisibilityBadge"
+                                                            Background="#E6F8F3"
+                                                            CornerRadius="8"
+                                                            Padding="8,2.5"
+                                                            VerticalAlignment="Center">
+                                                        <TextBlock x:Name="RoomVisibilityText"
+                                                                   Text="大厅公开"
+                                                                   FontSize="11"
+                                                                   FontWeight="SemiBold"
+                                                                   Foreground="#047857"/>
+                                                    </Border>
+                                                </StackPanel>
                                                 <TextBlock x:Name="RoomNameText"
                                                            Text="-"
                                                            FontSize="15"
@@ -1162,7 +1171,7 @@
                                                            TextTrimming="CharacterEllipsis"/>
                                             </DockPanel>
                                             <TextBlock x:Name="RoomMetaHintText"
-                                                       Text="其他设备可在大厅看到房间名（仍需密码进入）· 房间属性创建后不可修改"
+                                                       Text="其他设备可在大厅看到房间名（仍需密码进入）· 房间名可随时修改并同步全员"
                                                        FontSize="11"
                                                        Foreground="#8A94A6"
                                                        TextWrapping="Wrap"
@@ -2195,6 +2204,38 @@
                                                                FontWeight="SemiBold"
                                                                Foreground="#475569"/>
                                                 </Border>
+                                                <Button x:Name="ProjectRepoIconButton"
+                                                        Margin="6,0,0,0"
+                                                        VerticalAlignment="Center"
+                                                        Cursor="Hand"
+                                                        FocusVisualStyle="{x:Null}"
+                                                        ToolTip="打开 GitHub 开源项目（https://github.com/mjping/clip-sync）"
+                                                        Click="OnOpenProjectRepoClick">
+                                                    <Button.Template>
+                                                        <ControlTemplate TargetType="Button">
+                                                            <Border x:Name="IconBg"
+                                                                    Background="#F1F5F9"
+                                                                    CornerRadius="6"
+                                                                    Padding="6,3.5">
+                                                                <Viewbox Width="13" Height="13">
+                                                                    <Path x:Name="GitHubGlyph"
+                                                                          Fill="#475569"
+                                                                          Data="M 8,0 C 3.58,0 0,3.58 0,8 C 0,11.54 2.29,14.53 5.47,15.59 C 5.87,15.66 6.02,15.42 6.02,15.21 C 6.02,15.02 6.01,14.39 6.01,13.72 C 4.00,14.09 3.48,13.23 3.32,12.78 C 3.23,12.55 2.84,11.84 2.50,11.65 C 2.22,11.50 1.82,11.13 2.49,11.12 C 3.12,11.11 3.57,11.70 3.72,11.94 C 4.44,13.15 5.59,12.81 6.05,12.60 C 6.12,12.08 6.33,11.73 6.56,11.53 C 4.78,11.33 2.92,10.64 2.92,7.58 C 2.92,6.71 3.23,5.99 3.74,5.43 C 3.66,5.23 3.38,4.41 3.82,3.31 C 3.82,3.31 4.49,3.10 6.02,4.13 C 6.66,3.95 7.34,3.86 8.02,3.86 C 8.70,3.86 9.38,3.95 10.02,4.13 C 11.55,3.09 12.22,3.31 12.22,3.31 C 12.66,4.41 12.38,5.23 12.30,5.43 C 12.81,5.99 13.12,6.70 13.12,7.58 C 13.12,10.65 11.25,11.33 9.47,11.53 C 9.76,11.78 10.01,12.26 10.01,13.01 C 10.01,14.08 10.00,14.94 10.00,15.21 C 10.00,15.42 10.15,15.67 10.55,15.59 C 13.71,14.53 16,11.54 16,8 C 16,3.58 12.42,0 8,0 Z"/>
+                                                                </Viewbox>
+                                                            </Border>
+                                                            <ControlTemplate.Triggers>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="IconBg" Property="Background" Value="#E2E8F0"/>
+                                                                    <Setter TargetName="GitHubGlyph" Property="Fill" Value="#0F172A"/>
+                                                                </Trigger>
+                                                                <Trigger Property="IsPressed" Value="True">
+                                                                    <Setter TargetName="IconBg" Property="Background" Value="#CBD5E1"/>
+                                                                    <Setter TargetName="GitHubGlyph" Property="Fill" Value="#0F172A"/>
+                                                                </Trigger>
+                                                            </ControlTemplate.Triggers>
+                                                        </ControlTemplate>
+                                                    </Button.Template>
+                                                </Button>
                                             </StackPanel>
                                             <TextBlock x:Name="UpdateStatusText"
                                                        Text="支持自动检查新版本（优先经中转站加速）"

@@ -66,7 +66,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
                     android:lineSpacingExtra="2dp"
-                    android:text="房间名、密码及大厅可见性创建后不可修改"
+                    android:text="密码及大厅可见性创建后不可修改，房间名可随时修改"
                     android:textColor="@color/text_muted"
                     android:textSize="12sp" />
             </LinearLayout>

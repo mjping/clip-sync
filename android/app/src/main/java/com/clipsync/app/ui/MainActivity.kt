@@ -62,6 +62,7 @@ import com.clipsync.app.databinding.BottomSheetHistoryActionsBinding
 import com.clipsync.app.databinding.BottomSheetJoinLobbyRoomBinding
 import com.clipsync.app.databinding.BottomSheetLanPairingBinding
 import com.clipsync.app.databinding.BottomSheetPcUsbGuideBinding
+import com.clipsync.app.databinding.BottomSheetRenameRoomBinding
 import com.clipsync.app.databinding.BottomSheetShizukuGuideBinding
 import com.clipsync.app.databinding.BottomSheetUpdateAvailableBinding
 import com.clipsync.app.databinding.BottomSheetWirelessAdbBinding
@@ -924,6 +925,12 @@ class MainActivity : AppCompatActivity() {
             showCreateRoomDialog()
         }
 
+        binding.btnRenameRoom.setOnClickListener {
+            if (!guardNotSwitchingRoom()) return@setOnClickListener
+            if (app.configStore.current.syncKey.isBlank()) return@setOnClickListener
+            showRenameRoomDialog()
+        }
+
         binding.btnDirectJoinRoom.setOnClickListener {
             if (!guardNotSwitchingRoom()) return@setOnClickListener
             showDirectJoinRoomDialog()
@@ -1014,6 +1021,9 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnAppUpdateAction.setOnClickListener {
             handleAppUpdateActionClick()
+        }
+        binding.btnOpenProjectRepo.setOnClickListener {
+            openProjectRepository()
         }
         binding.switchAutoCheckUpdates.setOnCheckedChangeListener { _, isChecked ->
             if (loadingSettingsUi) return@setOnCheckedChangeListener
@@ -1809,6 +1819,79 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    private fun showRenameRoomDialog() {
+        val currentName = app.configStore.current.roomName.trim()
+        val sheetBinding = BottomSheetRenameRoomBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+        sheetBinding.etRenameRoomName.filters = arrayOf(
+            android.text.InputFilter.LengthFilter(RoomNameGenerator.MAX_LENGTH)
+        )
+        sheetBinding.etRenameRoomName.setText(currentName)
+        sheetBinding.etRenameRoomName.setSelection(sheetBinding.etRenameRoomName.text?.length ?: 0)
+
+        sheetBinding.btnRenameRoomRandom.setOnClickListener {
+            val nextName = app.syncEngine.pickUniqueRandomRoomName()
+            sheetBinding.etRenameRoomName.setText(nextName)
+            sheetBinding.etRenameRoomName.setSelection(nextName.length)
+            sheetBinding.tvRenameRoomError.visibility = View.GONE
+        }
+
+        sheetBinding.etRenameRoomName.doAfterTextChanged {
+            sheetBinding.tvRenameRoomError.visibility = View.GONE
+        }
+        sheetBinding.etRenameRoomName.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                sheetBinding.btnRenameRoomConfirm.performClick()
+                true
+            } else {
+                false
+            }
+        }
+
+        fun setSubmittingState(submitting: Boolean) {
+            sheetBinding.btnRenameRoomConfirm.isEnabled = !submitting
+            sheetBinding.btnRenameRoomConfirm.text = if (submitting) "同步中..." else "保存并同步"
+            sheetBinding.tilRenameRoomName.isEnabled = !submitting
+            sheetBinding.etRenameRoomName.isEnabled = !submitting
+            sheetBinding.btnRenameRoomRandom.isEnabled = !submitting
+            sheetBinding.btnRenameRoomRandom.alpha = if (submitting) 0.5f else 1f
+        }
+
+        sheetBinding.btnRenameRoomCancel.setOnClickListener { dialog.dismiss() }
+        sheetBinding.btnRenameRoomConfirm.setOnClickListener {
+            val raw = sheetBinding.etRenameRoomName.text?.toString()?.trim().orEmpty()
+            if (raw.isBlank()) {
+                sheetBinding.tvRenameRoomError.text = "请输入房间名"
+                sheetBinding.tvRenameRoomError.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+            val normalized = RoomNameGenerator.normalize(raw)
+            if (normalized == currentName) {
+                dialog.dismiss()
+                return@setOnClickListener
+            }
+
+            setSubmittingState(true)
+            sheetBinding.tvRenameRoomError.visibility = View.GONE
+
+            lifecycleScope.launch {
+                val (ok, errMsg) = app.syncEngine.renameCurrentRoom(normalized)
+                if (!dialog.isShowing) return@launch
+                if (!ok) {
+                    setSubmittingState(false)
+                    sheetBinding.tvRenameRoomError.text = errMsg ?: "修改房间名失败，请稍后重试"
+                    sheetBinding.tvRenameRoomError.visibility = View.VISIBLE
+                    return@launch
+                }
+                dialog.dismiss()
+                Toast.makeText(this@MainActivity, "房间名已修改为「$normalized」", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        dialog.show()
+    }
+
     private fun showDirectJoinRoomDialog() {
         val sheetBinding = BottomSheetDirectJoinRoomBinding.inflate(layoutInflater)
         val dialog = createCeramicBottomSheet(sheetBinding.root)
@@ -2178,16 +2261,17 @@ class MainActivity : AppCompatActivity() {
                     ContextCompat.getColor(this, R.color.accent_emerald_soft)
                 )
                 binding.tvRoomVisibilityBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald_text))
-                binding.tvRoomMetaHint.text = "其他设备可在大厅看到房间名（仍需密码进入）· 创建后不可修改"
+                binding.tvRoomMetaHint.text = "其他设备可在大厅看到房间名（仍需密码进入）· 房间名可随时修改并同步全员"
             } else {
                 binding.tvRoomVisibilityBadge.text = "隐藏房间"
                 binding.tvRoomVisibilityBadge.backgroundTintList = ColorStateList.valueOf(
                     ContextCompat.getColor(this, R.color.slate_soft)
                 )
                 binding.tvRoomVisibilityBadge.setTextColor(ContextCompat.getColor(this, R.color.slate_text))
-                binding.tvRoomMetaHint.text = "仅可扫码或密码进房 · 创建后不可修改"
+                binding.tvRoomMetaHint.text = "仅可扫码或密码进房 · 房间名可随时修改并同步全员"
             }
             binding.tvSyncKeyValue.text = config.syncKey.ifBlank { "尚未进入房间" }
+            binding.btnRenameRoom.visibility = if (config.syncKey.isNotBlank()) View.VISIBLE else View.GONE
             binding.btnCopySyncKey.visibility = if (config.syncKey.isNotBlank()) View.VISIBLE else View.GONE
             binding.switchRoomClipboardSync.isChecked = config.syncEnabled
             binding.switchSyncEnabled.isChecked = config.syncEnabled
@@ -2223,6 +2307,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnDirectJoinRoom.alpha = interactiveAlpha
         binding.btnCreateNewRoom.isEnabled = !switching
         binding.btnCreateNewRoom.alpha = interactiveAlpha
+        binding.btnRenameRoom.isEnabled = !switching
+        binding.btnRenameRoom.alpha = interactiveAlpha
         binding.btnCopySyncKey.isEnabled = !switching
         binding.btnCopySyncKey.alpha = interactiveAlpha
         binding.switchRoomClipboardSync.isEnabled = !switching
@@ -2554,6 +2640,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
         checkAppUpdate(manual = true)
+    }
+
+    private fun openProjectRepository() {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(AppUpdateManager.REPOSITORY_URL)))
+        }.onFailure {
+            Toast.makeText(this, "无法打开浏览器，请手动访问 ${AppUpdateManager.REPOSITORY_URL}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun showUpdateAvailableBottomSheet(check: UpdateCheckResult) {

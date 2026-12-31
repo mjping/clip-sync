@@ -97,6 +97,7 @@ public sealed class LanWsServer : IAsyncDisposable
     public event Action<EncryptedBlobEnvelope, string, Func<AckMessage, CancellationToken, Task>>? EnvelopeReceived;
     public event Action<AckMessage>? AckReceived;
     public event Action<DeleteItemMessage, string>? DeleteItemReceived;
+    public event Action<RoomMetaMessage, string>? RoomMetaReceived;
     public event Action<FileOfferMessage, string, WebSocketConnection>? FileOfferReceived;
     public event Action<DecodedFileChunkFrame, string>? FileChunkReceived;
     public event Action<FileDoneMessage, string>? FileDoneReceived;
@@ -365,6 +366,15 @@ public sealed class LanWsServer : IAsyncDisposable
                                     !string.IsNullOrWhiteSpace(del.EventId))
                                 {
                                     DeleteItemReceived?.Invoke(del, peer.DeviceId);
+                                }
+                                break;
+                            }
+                            case "room_meta":
+                            {
+                                var meta = ControlMessageParser.Deserialize<RoomMetaMessage>(json);
+                                if (!string.IsNullOrWhiteSpace(meta.RoomName))
+                                {
+                                    RoomMetaReceived?.Invoke(meta, peer.DeviceId);
                                 }
                                 break;
                             }

@@ -424,6 +424,7 @@ class AppUpdateManager(
     }
 
     companion object {
+        const val REPOSITORY_URL = "https://github.com/mjping/clip-sync"
         const val DEFAULT_APK_FILE_NAME = "ClipSync-Android.apk"
         const val DEFAULT_GITHUB_DOWNLOAD_BASE = "https://github.com/mjping/clip-sync/releases/latest/download/"
         const val DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 15L

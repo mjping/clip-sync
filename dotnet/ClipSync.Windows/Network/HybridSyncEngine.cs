@@ -168,6 +168,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private readonly ConcurrentDictionary<string, byte> _sameGroupLanDeviceIds = new(StringComparer.Ordinal);
     private readonly Lock _latestGate = new();
     private readonly Lock _lobbyGate = new();
+    private readonly Lock _roomMetaGate = new();
     private readonly Func<PairApprovalRequest, CancellationToken, Task<bool>>? _pairApprovalHandler;
     private readonly Func<IReadOnlyList<SavedRoom>>? _getSavedRooms;
     private readonly TaskCompletionSource<bool> _initialConnectSettledTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -253,6 +254,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         };
         _lanServer.AckReceived += ack => HandleAck(ack, "局域网");
         _lanServer.DeleteItemReceived += (del, peerId) => _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: peerId);
+        _lanServer.RoomMetaReceived += (meta, peerId) => _ = HandleRemoteLanRoomMetaAsync(meta.RoomName, excludeLanPeerId: peerId);
         _lanServer.EnvelopeReceived += (env, peerId, replyAck) =>
             _ = HandleIncomingEnvelopeAsync(env, "局域网", replyAck);
         _lanServer.FileOfferReceived += (offer, peerId, conn) =>
@@ -347,17 +349,29 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             {
                 if (!string.IsNullOrWhiteSpace(authOk.PublicRoomId))
                     RelayPublicRoomIdAssigned?.Invoke(authOk.PublicRoomId);
-                var targetName = !string.IsNullOrWhiteSpace(authOk.RoomName)
-                    ? RoomNameGenerator.Normalize(authOk.RoomName, _roomName)
-                    : _roomName;
-                var targetVisible = authOk.RoomVisible ?? _roomVisibleInLobby;
-                if (!string.Equals(targetName, _roomName, StringComparison.Ordinal) ||
-                    targetVisible != _roomVisibleInLobby)
+                string appliedName;
+                bool appliedVisible;
+                bool changed;
+                lock (_roomMetaGate)
                 {
-                    _roomName = targetName;
-                    _roomVisibleInLobby = targetVisible;
-                    RoomMetaSynced?.Invoke(_roomName, _roomVisibleInLobby);
-                    if (_udpDiscovery is not null && _roomVisibleInLobby)
+                    var targetName = !string.IsNullOrWhiteSpace(authOk.RoomName)
+                        ? RoomNameGenerator.Normalize(authOk.RoomName, _roomName)
+                        : _roomName;
+                    var targetVisible = authOk.RoomVisible ?? _roomVisibleInLobby;
+                    changed = !string.Equals(targetName, _roomName, StringComparison.Ordinal) ||
+                              targetVisible != _roomVisibleInLobby;
+                    if (changed)
+                    {
+                        _roomName = targetName;
+                        _roomVisibleInLobby = targetVisible;
+                    }
+                    appliedName = _roomName;
+                    appliedVisible = _roomVisibleInLobby;
+                }
+                if (changed)
+                {
+                    RoomMetaSynced?.Invoke(appliedName, appliedVisible);
+                    if (_udpDiscovery is not null && appliedVisible)
                         _ = _udpDiscovery.BroadcastAnnounceNowAsync();
                     EmitLobbyRooms();
                 }
@@ -375,9 +389,32 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             };
             _relayClient.RoomMetaSynced += (syncedName, syncedVisible) =>
             {
-                _roomName = RoomNameGenerator.Normalize(syncedName, _roomName);
-                _roomVisibleInLobby = syncedVisible;
-                RoomMetaSynced?.Invoke(_roomName, _roomVisibleInLobby);
+                string appliedName;
+                bool appliedVisible;
+                bool nameChanged;
+                bool visChanged;
+                lock (_roomMetaGate)
+                {
+                    var targetName = RoomNameGenerator.Normalize(syncedName, _roomName);
+                    nameChanged = !string.Equals(targetName, _roomName, StringComparison.Ordinal);
+                    visChanged = syncedVisible != _roomVisibleInLobby;
+                    if (!nameChanged && !visChanged) return;
+                    _roomName = targetName;
+                    _roomVisibleInLobby = syncedVisible;
+                    appliedName = _roomName;
+                    appliedVisible = _roomVisibleInLobby;
+                }
+                RoomMetaSynced?.Invoke(appliedName, appliedVisible);
+                if (_udpDiscovery is not null && appliedVisible)
+                    _ = _udpDiscovery.BroadcastAnnounceNowAsync();
+                if (nameChanged)
+                {
+                    StartupNotice?.Invoke($"房间名已同步更新为「{appliedName}」");
+                    _ = BroadcastRoomMetaToLanAsync(
+                        RoomMetaMessage.Create(appliedName, appliedVisible),
+                        excludeLanPeerId: null,
+                        CancellationToken.None);
+                }
                 EmitLobbyRooms();
                 _ = RefreshLobbyRoomsAsync();
             };
@@ -539,6 +576,151 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         {
             HistoryDeleted?.Invoke(del.EventId, true);
         }
+    }
+
+    private async Task BroadcastRoomMetaToLanAsync(
+        RoomMetaMessage msg,
+        string? excludeLanPeerId,
+        CancellationToken ct)
+    {
+        var sentLanPeers = new HashSet<string>(StringComparer.Ordinal);
+
+        if (_lanServer is not null)
+        {
+            foreach (var peer in _lanServer.GetConnectedPeers())
+            {
+                if (excludeLanPeerId is not null && string.Equals(peer.DeviceId, excludeLanPeerId, StringComparison.Ordinal))
+                    continue;
+                if (!sentLanPeers.Add(peer.DeviceId))
+                    continue;
+                try
+                {
+                    await peer.Connection.SendControlAsync(msg, ct).ConfigureAwait(false);
+                }
+                catch { }
+            }
+        }
+
+        foreach (var (peerId, client) in _outboundLanPeers)
+        {
+            if (!client.IsReady) continue;
+            if (excludeLanPeerId is not null && string.Equals(peerId, excludeLanPeerId, StringComparison.Ordinal))
+                continue;
+            if (!sentLanPeers.Add(peerId))
+                continue;
+            try
+            {
+                await client.SendControlAsync(msg, ct).ConfigureAwait(false);
+            }
+            catch { }
+        }
+    }
+
+    private async Task HandleRemoteLanRoomMetaAsync(string? rawName, string? excludeLanPeerId)
+    {
+        if (string.IsNullOrWhiteSpace(rawName)) return;
+
+        string appliedName;
+        bool appliedVisible;
+        lock (_roomMetaGate)
+        {
+            var targetName = RoomNameGenerator.Normalize(rawName, _roomName);
+            if (string.Equals(targetName, _roomName, StringComparison.Ordinal))
+                return;
+            _roomName = targetName;
+            appliedName = _roomName;
+            appliedVisible = _roomVisibleInLobby;
+        }
+
+        RoomMetaSynced?.Invoke(appliedName, appliedVisible);
+        StartupNotice?.Invoke($"房间名已同步更新为「{appliedName}」");
+        if (_udpDiscovery is not null && appliedVisible)
+            _ = _udpDiscovery.BroadcastAnnounceNowAsync();
+        EmitLobbyRooms();
+
+        if (excludeLanPeerId is not null)
+        {
+            await BroadcastRoomMetaToLanAsync(
+                RoomMetaMessage.Create(appliedName, appliedVisible),
+                excludeLanPeerId,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 修改当前房间名称并同步至房间内所有在线设备（中转优先仲裁重名并广播，局域网同步兜底）。
+    /// </summary>
+    public async Task<(bool Ok, string? AppliedName, string? ErrorMessage)> RenameCurrentRoomAsync(
+        string rawName,
+        IReadOnlyList<SavedRoom>? savedRooms,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+            return (false, null, "请输入房间名");
+
+        var normalized = RoomNameGenerator.Normalize(rawName);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return (false, null, "请输入房间名");
+
+        string currentName;
+        bool currentVisible;
+        lock (_roomMetaGate)
+        {
+            currentName = _roomName;
+            currentVisible = _roomVisibleInLobby;
+        }
+
+        if (string.Equals(normalized, currentName, StringComparison.Ordinal))
+            return (true, currentName, null);
+
+        if (savedRooms is not null &&
+            savedRooms.Any(r =>
+                !string.Equals(r.GroupId, _keys.GroupId, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(r.RoomName?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)))
+        {
+            return (false, null, $"「我的房间」中已存在同名房间「{normalized}」，请换一个名称");
+        }
+
+        if (IsRoomNameTakenInKnownOtherRooms(normalized))
+            return (false, null, $"房间名「{normalized}」已被其他房间占用，请换一个名称");
+
+        var appliedName = normalized;
+        var relayReady = false;
+        if (_relayClient is { IsReady: true } relay)
+        {
+            relayReady = true;
+            var res = await relay.SendRoomMetaAsync(normalized, currentVisible, ct).ConfigureAwait(false);
+            if (res is null)
+                return (false, null, "中转站响应超时，请稍后重试");
+
+            if (!res.Ok)
+            {
+                if (string.Equals(res.Code, "ROOM_META_IMMUTABLE", StringComparison.OrdinalIgnoreCase))
+                    return (false, null, "当前中转站版本不支持修改房间名，请升级中转站");
+                return (false, null, string.IsNullOrWhiteSpace(res.Message) ? "修改房间名失败" : res.Message);
+            }
+
+            appliedName = RoomNameGenerator.Normalize(res.RoomName, normalized);
+        }
+
+        lock (_roomMetaGate)
+        {
+            _roomName = appliedName;
+            currentVisible = _roomVisibleInLobby;
+        }
+
+        RoomMetaSynced?.Invoke(appliedName, currentVisible);
+        if (_udpDiscovery is not null && currentVisible)
+            _ = _udpDiscovery.BroadcastAnnounceNowAsync();
+        await BroadcastRoomMetaToLanAsync(
+            RoomMetaMessage.Create(appliedName, currentVisible),
+            excludeLanPeerId: null,
+            ct).ConfigureAwait(false);
+        EmitLobbyRooms();
+        if (relayReady)
+            _ = RefreshLobbyRoomsAsync(CancellationToken.None);
+
+        return (true, appliedName, null);
     }
 
     public async Task<(bool Available, string? ErrorMessage)> CheckNewRoomNameAvailableAsync(
@@ -1612,6 +1794,11 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         {
             if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
             _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: deviceId);
+        };
+        client.RoomMetaSynced += (syncedName, _visible) =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
+            _ = HandleRemoteLanRoomMetaAsync(syncedName, excludeLanPeerId: deviceId);
         };
         client.Authenticated += authOk =>
         {

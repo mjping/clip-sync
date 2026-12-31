@@ -38,6 +38,7 @@ public sealed class AppUpdateCheckResult
 /// </summary>
 public sealed class AppUpdateService
 {
+    public const string RepositoryUrl = "https://github.com/mjping/clip-sync";
     public const string DefaultGitHubDownloadBase = "https://github.com/mjping/clip-sync/releases/latest/download/";
     public const string ReleasesPageUrl = "https://github.com/mjping/clip-sync/releases/latest";
 

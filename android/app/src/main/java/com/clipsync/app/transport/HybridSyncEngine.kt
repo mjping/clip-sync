@@ -32,6 +32,7 @@ import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
 import com.clipsync.app.protocol.PullLatestMessage
 import com.clipsync.app.protocol.RelayUrlNormalizer
+import com.clipsync.app.protocol.RoomMetaMessage
 import com.clipsync.app.protocol.RoomNameGenerator
 import com.clipsync.app.service.FileTransferNotifier
 import kotlinx.coroutines.CompletableDeferred
@@ -215,6 +216,7 @@ class HybridSyncEngine(
 
     private val rawScannedDevices = ConcurrentHashMap<String, ScannedLanDevice>()
     private val lobbyGate = Any()
+    private val roomMetaGate = Any()
     private var relayLobbyRooms: List<LobbyRoomInfo> = emptyList()
 
     private val networkTracker = NetworkChangeTracker()
@@ -647,14 +649,115 @@ class HybridSyncEngine(
         return collectUsedRoomNames(includeCurrent = false).any { it.equals(normalized, ignoreCase = true) }
     }
 
-    private fun syncAuthoritativeRoomMeta(syncedName: String, syncedVisible: Boolean?) {
-        val cur = configStore.current
-        val targetName = RoomNameGenerator.normalize(syncedName, cur.roomName)
-        val targetVisible = syncedVisible ?: cur.roomVisibleInLobby
-        if (cur.roomName == targetName && cur.roomVisibleInLobby == targetVisible) return
-        configStore.save(cur.withRoomMeta(targetName, targetVisible))
+    private fun syncAuthoritativeRoomMeta(
+        syncedName: String,
+        syncedVisible: Boolean?,
+        notifyIfNameChanged: Boolean = false,
+        forwardToLan: Boolean = false
+    ) {
+        var appliedName: String
+        var appliedVisible: Boolean
+        var nameChanged: Boolean
+        synchronized(roomMetaGate) {
+            val cur = configStore.current
+            val targetName = RoomNameGenerator.normalize(syncedName, cur.roomName)
+            val targetVisible = syncedVisible ?: cur.roomVisibleInLobby
+            nameChanged = cur.roomName != targetName
+            val visChanged = cur.roomVisibleInLobby != targetVisible
+            if (!nameChanged && !visChanged) return
+            configStore.save(cur.withRoomMeta(targetName, targetVisible))
+            appliedName = targetName
+            appliedVisible = targetVisible
+        }
+        if (notifyIfNameChanged && nameChanged) {
+            _userNotices.tryEmit("房间名已同步更新为「$appliedName」")
+        }
+        if (forwardToLan && nameChanged) {
+            broadcastRoomMetaToLan(appliedName, appliedVisible)
+        }
         emitLobbyRooms()
         refreshLobbyRooms()
+    }
+
+    private fun syncRemoteLanRoomName(rawName: String) {
+        if (rawName.isBlank()) return
+        var appliedName: String
+        synchronized(roomMetaGate) {
+            val cur = configStore.current
+            val targetName = RoomNameGenerator.normalize(rawName, cur.roomName)
+            if (cur.roomName == targetName) return
+            configStore.save(cur.withRoomMeta(targetName, cur.roomVisibleInLobby))
+            appliedName = targetName
+        }
+        _userNotices.tryEmit("房间名已同步更新为「$appliedName」")
+        emitLobbyRooms()
+    }
+
+    private fun broadcastRoomMetaToLan(roomName: String, visibleInLobby: Boolean) {
+        val json = ProtocolJson.encode(RoomMetaMessage(roomName = roomName, roomVisible = visibleInLobby))
+        for (client in lanClients.values) {
+            if (client.isReady) {
+                client.sendControlJson(json)
+            }
+        }
+    }
+
+    /**
+     * 修改当前房间名称并同步至房间内所有在线设备（中转优先仲裁重名并广播，局域网同步兜底）。
+     */
+    suspend fun renameCurrentRoom(rawName: String): Pair<Boolean, String?> {
+        if (isSwitchingRoom) return Pair(false, "正在切换房间，请稍后再试")
+        if (rawName.isBlank()) return Pair(false, "请输入房间名")
+        val normalized = RoomNameGenerator.normalize(rawName)
+        if (normalized.isBlank()) return Pair(false, "请输入房间名")
+
+        val cur = configStore.current
+        if (cur.syncKey.isBlank()) return Pair(false, "尚未进入房间")
+        if (cur.roomName == normalized) return Pair(true, null)
+
+        val currentGroupId = keys?.groupId
+            ?: runCatching { SyncCrypto.deriveKeys(cur.syncKey).groupId }.getOrDefault("")
+        if (cur.savedRooms.any {
+                !it.groupId.equals(currentGroupId, ignoreCase = true) &&
+                    it.roomName.trim().equals(normalized, ignoreCase = true)
+            }
+        ) {
+            return Pair(false, "「我的房间」中已存在同名房间「$normalized」，请换一个名称")
+        }
+
+        if (isRoomNameTakenInKnownOtherRooms(normalized)) {
+            return Pair(false, "房间名「$normalized」已被其他房间占用，请换一个名称")
+        }
+
+        var appliedName = normalized
+        val activeRelay = relayClient
+        val relayReady = activeRelay != null && activeRelay.isReady
+        if (relayReady && activeRelay != null) {
+            val res = activeRelay.sendRoomMetaAndAwait(normalized, cur.roomVisibleInLobby)
+                ?: return Pair(false, "中转站响应超时，请稍后重试")
+            if (!res.ok) {
+                val msg = if (res.code.equals("ROOM_META_IMMUTABLE", ignoreCase = true)) {
+                    "当前中转站版本不支持修改房间名，请升级中转站"
+                } else {
+                    res.message?.takeIf { it.isNotBlank() } ?: "修改房间名失败"
+                }
+                return Pair(false, msg)
+            }
+            appliedName = RoomNameGenerator.normalize(res.roomName, normalized)
+        }
+
+        var currentVisible: Boolean
+        synchronized(roomMetaGate) {
+            val latest = configStore.current
+            currentVisible = latest.roomVisibleInLobby
+            configStore.save(latest.withRoomMeta(appliedName, currentVisible))
+        }
+        broadcastRoomMetaToLan(appliedName, currentVisible)
+        emitLobbyRooms()
+        if (relayReady) {
+            refreshLobbyRooms()
+        }
+        return Pair(true, null)
     }
 
     fun setSyncEnabled(enabled: Boolean) {
@@ -1411,8 +1514,15 @@ class HybridSyncEngine(
                     Pair(cur.roomName, cur.roomVisibleInLobby)
                 }
             },
-            onRoomMetaSynced = if (isLanDirect) { _, _ -> } else { syncedName, syncedVisible ->
-                syncAuthoritativeRoomMeta(syncedName, syncedVisible)
+            onRoomMetaSynced = if (isLanDirect) { syncedName, _ ->
+                syncRemoteLanRoomName(syncedName)
+            } else { syncedName, syncedVisible ->
+                syncAuthoritativeRoomMeta(
+                    syncedName,
+                    syncedVisible,
+                    notifyIfNameChanged = true,
+                    forwardToLan = true
+                )
             },
             onDeleteItemReceived = { del -> handleRemoteDeleteItem(del) }
         )

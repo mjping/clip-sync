@@ -116,6 +116,10 @@ public partial class App : System.Windows.Application
             _syncEngine is not null
                 ? _syncEngine.CheckNewRoomNameAvailableAsync(name, _settings.SavedRooms, ct)
                 : Task.FromResult((true, (string?)null));
+        _mainWindow.RenameCurrentRoomHandler = (name, ct) =>
+            _syncEngine is not null
+                ? _syncEngine.RenameCurrentRoomAsync(name, _settings.SavedRooms, ct)
+                : Task.FromResult((false, (string?)null, (string?)"同步引擎未就绪"));
         _mainWindow.PickRandomRoomNameHandler = () =>
             _syncEngine?.PickUniqueRandomRoomName(_settings.SavedRooms) ?? RoomNameGenerator.Generate();
         _mainWindow.RequestLanPairForRoomRequested += room =>

@@ -306,29 +306,104 @@ public sealed class GroupRoomManager
         return (true, null);
     }
 
-    public Task<RoomMetaResultMessage> TryUpdateRoomMetaAsync(
+    public async Task<RoomMetaResultMessage> TryUpdateRoomMetaAsync(
         GroupRoom room,
         RelayPeerSession session,
         string? roomName,
         bool visibleInLobby,
         CancellationToken ct)
     {
-        string currentName;
-        bool currentVisible;
-        lock (room.Gate)
+        if (string.IsNullOrWhiteSpace(roomName))
         {
-            currentName = room.RoomName;
-            currentVisible = room.VisibleInLobby;
+            string currentName;
+            bool currentVisible;
+            lock (room.Gate)
+            {
+                currentName = room.RoomName;
+                currentVisible = room.VisibleInLobby;
+            }
+            return RoomMetaResultMessage.Create(
+                ok: false,
+                roomName: currentName,
+                roomVisible: currentVisible,
+                code: "INVALID_ROOM_NAME",
+                message: "房间名不能为空");
         }
 
-        // Room attributes are fixed upon creation; reject live mutation from legacy clients
-        // and return the room's authoritative metadata so they can restore UI state cleanly.
-        return Task.FromResult(RoomMetaResultMessage.Create(
-            ok: false,
-            roomName: currentName,
-            roomVisible: currentVisible,
-            code: "ROOM_META_IMMUTABLE",
-            message: "房间属性创建后不可修改，如需调整请新建房间"));
+        var normalized = RoomNameGenerator.Normalize(roomName);
+        string previousName;
+        bool authoritativeVisible;
+        List<RelayPeerSession> targets;
+
+        lock (_globalGate)
+        {
+            lock (room.Gate)
+            {
+                previousName = room.RoomName;
+                authoritativeVisible = room.VisibleInLobby;
+
+                // Lobby visibility remains fixed upon creation to prevent flipping private rooms public.
+                if (visibleInLobby != authoritativeVisible)
+                {
+                    return RoomMetaResultMessage.Create(
+                        ok: false,
+                        roomName: previousName,
+                        roomVisible: authoritativeVisible,
+                        code: "ROOM_VISIBILITY_IMMUTABLE",
+                        message: "房间大厅可见性创建后不可修改");
+                }
+
+                if (string.Equals(normalized, previousName, StringComparison.Ordinal))
+                {
+                    return RoomMetaResultMessage.Create(
+                        ok: true,
+                        roomName: previousName,
+                        roomVisible: authoritativeVisible);
+                }
+
+                if (IsRoomNameTakenLocked(normalized, excludeGroupId: room.GroupId))
+                {
+                    return RoomMetaResultMessage.Create(
+                        ok: false,
+                        roomName: previousName,
+                        roomVisible: authoritativeVisible,
+                        code: "ROOM_NAME_TAKEN",
+                        message: $"房间名「{normalized}」已被其他房间占用，请换一个名称");
+                }
+
+                room.RoomName = normalized;
+                room.LastActivityUtc = DateTimeOffset.UtcNow;
+                foreach (var peer in room.Peers.Values)
+                    peer.RoomName = normalized;
+
+                targets = room.Peers.Values
+                    .Where(p => !string.Equals(p.DeviceId, session.DeviceId, StringComparison.Ordinal))
+                    .ToList();
+            }
+        }
+
+        var broadcast = RoomMetaMessage.Create(normalized, authoritativeVisible);
+        foreach (var target in targets)
+        {
+            try
+            {
+                if (target.Connection.IsOpen)
+                    await target.Connection.SendControlAsync(broadcast, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Target disconnect will be handled by its own receive loop.
+            }
+        }
+
+        _logger.LogInformation(
+            "Room renamed: group={Group} by={Device} from={OldName} to={NewName} broadcastPeers={Count}",
+            room.GroupId[..8], session.DeviceId, previousName, normalized, targets.Count);
+
+        return RoomMetaResultMessage.Create(
+            ok: true,
+            roomName: normalized,
+            roomVisible: authoritativeVisible);
     }
 
     private bool IsRoomNameTakenLocked(string normalizedName, string? excludeGroupId)
