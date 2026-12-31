@@ -66,17 +66,31 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
                     android:lineSpacingExtra="2dp"
-                    android:text="密码及大厅可见性创建后不可修改，房间名可随时修改"
+                    android:text="创建后将自动切换至新房间，原房间保留在「我的房间」"
                     android:textColor="@color/text_muted"
                     android:textSize="12sp" />
             </LinearLayout>
         </LinearLayout>
 
+        <!-- Immutable Room Properties Notice -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_soft_container"
+            android:backgroundTint="@color/amber_soft"
+            android:lineSpacingExtra="2dp"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="8dp"
+            android:text="提示：房间名、密码及大厅可见性创建后均不可修改，请确认后再创建"
+            android:textColor="@color/amber_text"
+            android:textSize="12sp" />
+
         <!-- Room Name Label + Random Pill -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="14dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 

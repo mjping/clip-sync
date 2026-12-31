@@ -42,7 +42,7 @@
                                FontSize="15.5"
                                FontWeight="SemiBold"
                                Foreground="#0F172A"/>
-                    <TextBlock Text="密码及大厅可见性创建后不可修改，房间名可随时修改，原房间将保留在「我的房间」"
+                    <TextBlock Text="创建后将自动切换至新房间，原房间保留在「我的房间」"
                                FontSize="11.5"
                                Foreground="#64748B"
                                Margin="0,3,0,0"
@@ -51,9 +51,30 @@
                 </StackPanel>
             </StackPanel>
 
+            <Border Background="#FEF3C7"
+                    BorderBrush="#FDE68A"
+                    BorderThickness="1"
+                    CornerRadius="9"
+                    Padding="10,7"
+                    Margin="0,12,0,0">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="&#xE946;"
+                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                               FontSize="12.5"
+                               Foreground="#B45309"
+                               VerticalAlignment="Center"
+                               Margin="0,0,7,0"/>
+                    <TextBlock Text="房间名、密码及大厅可见性创建后均不可修改，请确认后再创建"
+                               FontSize="11.5"
+                               Foreground="#92400E"
+                               TextWrapping="Wrap"
+                               MaxWidth="334"/>
+                </StackPanel>
+            </Border>
+
             <TextBlock Text="房间名"
                        Style="{StaticResource FieldLabel}"
-                       Margin="0,15,0,6"/>
+                       Margin="0,13,0,6"/>
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>

@@ -101,7 +101,6 @@ public partial class MainWindow : Window
     public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
     public Func<LobbyRoomDisplayItem, SavedRoom?>? FindMatchingSavedRoomHandler { get; set; }
     public Func<string, CancellationToken, Task<(bool Available, string? ErrorMessage)>>? CheckNewRoomNameAvailableHandler { get; set; }
-    public Func<string, CancellationToken, Task<(bool Ok, string? AppliedName, string? ErrorMessage)>>? RenameCurrentRoomHandler { get; set; }
     public Func<string>? PickRandomRoomNameHandler { get; set; }
 
     public MainWindow(AppSettings initialSettings, HistoryDatabase historyDb)
@@ -786,7 +785,6 @@ public partial class MainWindow : Window
 
         DirectJoinRoomButton.IsEnabled = !busy;
         CreateNewRoomButton.IsEnabled = !busy;
-        RenameRoomButton.IsEnabled = !busy && !string.IsNullOrWhiteSpace(_settings.SyncKey);
         CopySyncKeyButton.IsEnabled = !busy && !string.IsNullOrWhiteSpace(_settings.SyncKey);
         RoomClipboardSyncCheck.IsEnabled = !busy;
         SavedRoomsPanel.IsEnabled = !busy;
@@ -842,18 +840,17 @@ public partial class MainWindow : Window
                 RoomVisibilityBadge.Background = new SolidColorBrush(MediaColor.FromRgb(0xE6, 0xF8, 0xF3));
                 RoomVisibilityText.Foreground = new SolidColorBrush(MediaColor.FromRgb(0x04, 0x78, 0x57));
                 RoomVisibilityText.Text = "大厅公开";
-                RoomMetaHintText.Text = "其他设备可在大厅看到房间名（仍需密码进入）· 房间名可随时修改并同步全员";
+                RoomMetaHintText.Text = "其他设备可在大厅看到房间名（仍需密码进入）· 房间属性创建后不可修改";
             }
             else
             {
                 RoomVisibilityBadge.Background = new SolidColorBrush(MediaColor.FromRgb(0xE8, 0xED, 0xF5));
                 RoomVisibilityText.Foreground = new SolidColorBrush(MediaColor.FromRgb(0x47, 0x55, 0x69));
                 RoomVisibilityText.Text = "隐藏房间";
-                RoomMetaHintText.Text = "仅可扫码或密码进房 · 房间名可随时修改并同步全员";
+                RoomMetaHintText.Text = "仅可扫码或密码进房 · 房间属性创建后不可修改";
             }
             RoomClipboardSyncCheck.IsChecked = settings.SyncEnabled;
             ClipboardPausedBanner.Visibility = settings.SyncEnabled ? Visibility.Collapsed : Visibility.Visible;
-            RenameRoomButton.IsEnabled = !IsRoomBusy && !string.IsNullOrWhiteSpace(settings.SyncKey);
             CopySyncKeyButton.IsEnabled = !IsRoomBusy && !string.IsNullOrWhiteSpace(settings.SyncKey);
         }
         finally
@@ -1921,17 +1918,6 @@ public partial class MainWindow : Window
         var dialog = new CreateRoomWindow(pickName, checkName) { Owner = this };
         if (dialog.ShowDialog() == true)
             CreateRoomCompleted?.Invoke(dialog.CreatedRoomName, dialog.CreatedPassword, dialog.CreatedVisibleInLobby);
-    }
-
-    private void OnRenameRoomClick(object sender, RoutedEventArgs e)
-    {
-        if (!GuardNotRoomBusy()) return;
-        if (string.IsNullOrWhiteSpace(_settings.SyncKey)) return;
-        var pickName = PickRandomRoomNameHandler ?? RoomNameGenerator.Generate;
-        var rename = RenameCurrentRoomHandler ?? ((_, _) => Task.FromResult((false, (string?)null, (string?)"当前暂不支持修改房间名")));
-        var dialog = new RenameRoomWindow(_settings.RoomName, pickName, rename) { Owner = this };
-        if (dialog.ShowDialog() == true)
-            ShowNotice($"房间名已修改为「{dialog.RenamedRoomName}」");
     }
 
     private void OnDirectJoinRoomClick(object sender, RoutedEventArgs e)

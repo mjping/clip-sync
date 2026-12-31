@@ -1035,22 +1035,6 @@
                                     android:textStyle="bold" />
 
                                 <TextView
-                                    android:id="@+id/btnRenameRoom"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginEnd="6dp"
-                                    android:background="@drawable/bg_pill_badge"
-                                    android:backgroundTint="@color/surface_card"
-                                    android:clickable="true"
-                                    android:focusable="true"
-                                    android:paddingHorizontal="9dp"
-                                    android:paddingVertical="3dp"
-                                    android:text="改名"
-                                    android:textColor="@color/accent_emerald_text"
-                                    android:textSize="11sp"
-                                    android:textStyle="bold" />
-
-                                <TextView
                                     android:id="@+id/tvRoomVisibilityBadge"
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
@@ -1069,7 +1053,7 @@
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="4dp"
-                                android:text="其他设备可在大厅看到房间名（仍需密码进入）· 房间名可随时修改并同步全员"
+                                android:text="其他设备可在大厅看到房间名（仍需密码进入）· 创建后不可修改"
                                 android:textColor="@color/text_muted"
                                 android:textSize="11sp" />
 
