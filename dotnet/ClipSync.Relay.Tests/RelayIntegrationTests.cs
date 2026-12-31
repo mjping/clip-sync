@@ -674,6 +674,56 @@ public class RelayIntegrationTests
         Assert.Null(peerC.AuthOk.LatestMeta);
     }
 
+    [Fact]
+    public async Task DeleteItems_ForwardsToRoomPeers_AndClearsOnlyMatchingCachedLatest()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        var keys = SyncCrypto.DeriveKeys("delete-items-batch-secret-key");
+
+        await using var peerA = await ConnectAndAuthAsync(factory, keys, "win-a", "PC-A", ProtocolConstants.PlatformWindows);
+        await using var peerB = await ConnectAndAuthAsync(factory, keys, "and-b", "Phone-B", ProtocolConstants.PlatformAndroid);
+        _ = await ExpectControlAsync<PeersMessage>(peerA.Conn, "peers");
+
+        var payload = ClipboardPayload.CreateText(
+            "evt-batch-latest-2",
+            "win-a",
+            "PC-A",
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            "batch-clear-target");
+        var envelope = SyncCrypto.EncryptPayload(keys, payload);
+        foreach (var frame in BinaryChunkCodec.SplitIntoFrames(envelope))
+            await peerA.Conn.SendBinaryAsync(frame, CancellationToken.None);
+
+        var binMsg = await peerB.Conn.ReceiveMessageAsync(5_000, CancellationToken.None);
+        Assert.NotNull(binMsg);
+        Assert.Equal(System.Net.WebSockets.WebSocketMessageType.Binary, binMsg!.Value.MessageType);
+
+        // Spoofed senderId must be ignored
+        await peerA.Conn.SendControlAsync(
+            DeleteItemsMessage.Create(["evt-batch-latest-2"], "spoofed-id", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+            CancellationToken.None);
+
+        // Batch not containing room.Latest -> forwarded to Peer B, but preserves room.Latest
+        await peerA.Conn.SendControlAsync(
+            DeleteItemsMessage.Create(["evt-older-1", "evt-older-2"], "win-a", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+            CancellationToken.None);
+        var forwardedUnmatched = await ExpectControlAsync<DeleteItemsMessage>(peerB.Conn, "delete_items");
+        Assert.Equal(["evt-older-1", "evt-older-2"], forwardedUnmatched.EventIds);
+
+        await using var peerMid = await ConnectAndAuthAsync(factory, keys, "win-mid", "PC-Mid", ProtocolConstants.PlatformWindows);
+        Assert.Equal("evt-batch-latest-2", peerMid.AuthOk.LatestMeta?.EventId);
+
+        // Batch containing room.Latest -> forwarded to peers and clears room.Latest
+        await peerA.Conn.SendControlAsync(
+            DeleteItemsMessage.Create(["evt-older-3", "evt-batch-latest-2"], "win-a", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+            CancellationToken.None);
+        var forwardedMatched = await ExpectControlAsync<DeleteItemsMessage>(peerB.Conn, "delete_items");
+        Assert.Contains("evt-batch-latest-2", forwardedMatched.EventIds);
+
+        await using var peerLate = await ConnectAndAuthAsync(factory, keys, "win-late", "PC-Late", ProtocolConstants.PlatformWindows);
+        Assert.Null(peerLate.AuthOk.LatestMeta);
+    }
+
     private sealed record ConnectedPeer(WebSocketConnection Conn, AuthOkMessage AuthOk) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Conn.DisposeAsync();

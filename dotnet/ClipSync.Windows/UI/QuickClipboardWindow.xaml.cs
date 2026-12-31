@@ -936,6 +936,18 @@ public partial class QuickClipboardWindow : Window
         });
     }
 
+    /// <summary>
+    /// 批量清空或同步移除剪贴板历史后，若快捷浮窗当前可见则立即刷新列表。
+    /// </summary>
+    public void ReloadIfVisible()
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (IsVisible)
+                _ = QueryResultsAsync(_currentQuery, _kindFilter, preserveEventId: null);
+        });
+    }
+
     private void OnQuickListItemClick(object sender, MouseButtonEventArgs e)
     {
         if (_handlingPinClick)

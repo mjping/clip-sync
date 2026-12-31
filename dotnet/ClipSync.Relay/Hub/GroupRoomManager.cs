@@ -796,6 +796,43 @@ public sealed class GroupRoomManager
         }
     }
 
+    public async Task HandleDeleteItemsAsync(GroupRoom room, RelayPeerSession from, DeleteItemsMessage msg, CancellationToken ct)
+    {
+        if (msg.EventIds is not { Count: > 0 }) return;
+        var idSet = new HashSet<string>(msg.EventIds, StringComparer.Ordinal);
+
+        List<RelayPeerSession> targets;
+        lock (_globalGate)
+        {
+            lock (room.Gate)
+            {
+                room.LastActivityUtc = DateTimeOffset.UtcNow;
+                if (room.Latest is not null && idSet.Contains(room.Latest.Envelope.EventId))
+                {
+                    _totalCachedBytes = Math.Max(0, _totalCachedBytes - room.Latest.SizeBytes);
+                    room.Latest = null;
+                }
+
+                targets = room.Peers.Values
+                    .Where(p => !string.Equals(p.DeviceId, from.DeviceId, StringComparison.Ordinal))
+                    .ToList();
+            }
+        }
+
+        foreach (var target in targets)
+        {
+            try
+            {
+                if (target.Connection.IsOpen)
+                    await target.Connection.SendControlAsync(msg, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Target disconnect will be handled by its own receive loop.
+            }
+        }
+    }
+
     public async Task HandlePullLatestAsync(GroupRoom room, RelayPeerSession requester, string requestedEventId, CancellationToken ct)
     {
         EncryptedBlobEnvelope? envelope = null;

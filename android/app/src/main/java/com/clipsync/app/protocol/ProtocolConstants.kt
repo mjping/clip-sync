@@ -23,6 +23,7 @@ object ProtocolConstants {
     const val FILE_STREAM_ACK_STRIDE = 4
     const val MAX_TOTAL_CHUNKS = 256
     const val MAX_WS_FRAME_BYTES = 512 * 1024
+    const val MAX_DELETE_ITEMS_BATCH_SIZE = 500
 
     const val HEARTBEAT_INTERVAL_MS = 25_000L
     const val LAN_HEARTBEAT_INTERVAL_MS = 15_000L

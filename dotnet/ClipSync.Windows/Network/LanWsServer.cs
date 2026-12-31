@@ -97,6 +97,7 @@ public sealed class LanWsServer : IAsyncDisposable
     public event Action<EncryptedBlobEnvelope, string, Func<AckMessage, CancellationToken, Task>>? EnvelopeReceived;
     public event Action<AckMessage>? AckReceived;
     public event Action<DeleteItemMessage, string>? DeleteItemReceived;
+    public event Action<DeleteItemsMessage, string>? DeleteItemsReceived;
     public event Action<FileOfferMessage, string, WebSocketConnection>? FileOfferReceived;
     public event Action<DecodedFileChunkFrame, string>? FileChunkReceived;
     public event Action<FileDoneMessage, string>? FileDoneReceived;
@@ -365,6 +366,27 @@ public sealed class LanWsServer : IAsyncDisposable
                                     !string.IsNullOrWhiteSpace(del.EventId))
                                 {
                                     DeleteItemReceived?.Invoke(del, peer.DeviceId);
+                                }
+                                break;
+                            }
+                            case "delete_items":
+                            {
+                                var batch = ControlMessageParser.Deserialize<DeleteItemsMessage>(json);
+                                if (string.Equals(batch.SenderId, peer.DeviceId, StringComparison.Ordinal) &&
+                                    batch.EventIds is { Count: > 0 })
+                                {
+                                    var sanitizedIds = batch.EventIds
+                                        .Where(id => !string.IsNullOrWhiteSpace(id))
+                                        .Select(id => id.Trim())
+                                        .Distinct(StringComparer.Ordinal)
+                                        .Take(ProtocolConstants.MaxDeleteItemsBatchSize)
+                                        .ToList();
+                                    if (sanitizedIds.Count > 0)
+                                    {
+                                        DeleteItemsReceived?.Invoke(
+                                            DeleteItemsMessage.Create(sanitizedIds, peer.DeviceId, batch.Ts),
+                                            peer.DeviceId);
+                                    }
                                 }
                                 break;
                             }

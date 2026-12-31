@@ -211,6 +211,17 @@ data class DeleteItemMessage(
     val ts: Long
 )
 
+/**
+ * 批量同步删除指定 eventId 列表的未置顶剪贴板历史记录（仅定向移除同房间在线设备共有的未置顶记录并清理匹配的中转最新缓存）。
+ */
+@Serializable
+data class DeleteItemsMessage(
+    val t: String = "delete_items",
+    val eventIds: List<String>,
+    val senderId: String,
+    val ts: Long
+)
+
 @Serializable
 data class PairRequestMessage(
     val t: String = "pair_req",

@@ -101,6 +101,7 @@ public partial class MainWindow : Window
     public Func<LobbyRoomDisplayItem, string, CancellationToken, Task<RoomLobbyClient.PasswordVerifyResult>>? VerifyLobbyRoomPasswordHandler { get; set; }
     public Func<LobbyRoomDisplayItem, SavedRoom?>? FindMatchingSavedRoomHandler { get; set; }
     public Func<string, CancellationToken, Task<(bool Available, string? ErrorMessage)>>? CheckNewRoomNameAvailableHandler { get; set; }
+    public Func<bool, CancellationToken, Task<(int DeletedCount, int KeptPinnedCount, bool Broadcasted)>>? ClearHistoryHandler { get; set; }
     public Func<string>? PickRandomRoomNameHandler { get; set; }
 
     public MainWindow(AppSettings initialSettings, HistoryDatabase historyDb)
@@ -489,6 +490,11 @@ public partial class MainWindow : Window
                 _ = ReloadHistoryFromDbAsync();
             }
         });
+    }
+
+    public void ReloadHistoryFromOutside()
+    {
+        Dispatcher.Invoke(() => _ = ReloadHistoryFromDbAsync());
     }
 
     private async Task ReloadHistoryFromDbAsync()
@@ -2156,25 +2162,59 @@ public partial class MainWindow : Window
 
     private async void OnClearHistoryClick(object sender, RoutedEventArgs e)
     {
-        var keptPinned = await Task.Run(() =>
+        var (unpinnedCount, totalCount) = await Task.Run(() =>
+            (_historyDb.GetUnpinnedCount(), _historyDb.GetTotalCount())).ConfigureAwait(true);
+        if (unpinnedCount <= 0)
         {
-            var kept = _historyDb.ClearUnpinned();
-            if (kept == 0)
+            ShowNotice(totalCount > 0
+                ? $"当前没有可清空的未置顶记录（共有 {totalCount} 条置顶）"
+                : "剪贴板历史已经是空的");
+            return;
+        }
+
+        var pinnedCount = Math.Max(0, totalCount - unpinnedCount);
+        var dialog = new ClearHistoryWindow(unpinnedCount, pinnedCount) { Owner = this };
+        if (dialog.ShowDialog() != true)
+            return;
+
+        var syncToPeers = dialog.SyncToPeers;
+        int keptPinned;
+        bool broadcasted = false;
+        if (ClearHistoryHandler is not null)
+        {
+            (_, keptPinned, broadcasted) = await ClearHistoryHandler(syncToPeers, CancellationToken.None).ConfigureAwait(true);
+        }
+        else
+        {
+            keptPinned = await Task.Run(() =>
             {
-                ImageCacheHelper.ClearAll();
-            }
-            else
-            {
-                var activeImages = _historyDb.GetAllActiveImagePaths();
-                ImageCacheHelper.DeleteUnused(activeImages);
-            }
-            return kept;
-        }).ConfigureAwait(true);
+                var kept = _historyDb.ClearUnpinned();
+                if (kept == 0)
+                {
+                    ImageCacheHelper.ClearAll();
+                }
+                else
+                {
+                    var activeImages = _historyDb.GetAllActiveImagePaths();
+                    ImageCacheHelper.DeleteUnused(activeImages);
+                }
+                return kept;
+            }).ConfigureAwait(true);
+        }
 
         await ReloadHistoryFromDbAsync().ConfigureAwait(true);
-        ShowNotice(keptPinned == 0
-            ? "已清空剪贴板历史与缓存图片"
-            : $"已清空未置顶记录（保留 {keptPinned} 条置顶）");
+        if (broadcasted)
+        {
+            ShowNotice(keptPinned == 0
+                ? "已清空剪贴板历史并同步移除同房在线设备对应记录"
+                : $"已清空未置顶记录并同步至同房在线设备（保留 {keptPinned} 条置顶）");
+        }
+        else
+        {
+            ShowNotice(keptPinned == 0
+                ? "已清空剪贴板历史与缓存图片"
+                : $"已清空未置顶记录（保留 {keptPinned} 条置顶）");
+        }
     }
 
     private void OnPinHistoryItemClick(object sender, RoutedEventArgs e)

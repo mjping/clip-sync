@@ -725,13 +725,70 @@ class HistoryStore internal constructor(
     }
 
     /**
+     * 查询当前剪贴板历史总条数。
+     */
+    fun getTotalCount(): Int {
+        synchronized(gate) {
+            if (sqliteDb != null) return sqliteDb.getTotalCount()
+            return _items.value.size
+        }
+    }
+
+    /**
+     * 查询当前未置顶剪贴板历史条数。
+     */
+    fun getUnpinnedCount(): Int {
+        synchronized(gate) {
+            if (sqliteDb != null) return sqliteDb.getUnpinnedCount()
+            return _items.value.count { !it.isPinned }
+        }
+    }
+
+    /**
+     * 按 eventId 集合批量删除命中的未置顶历史记录（严格保留本机置顶项），并清理不再被引用的本地缓存图片。
+     */
+    fun deleteUnpinnedByEventIds(eventIds: Collection<String>): List<String> {
+        if (eventIds.isEmpty()) return emptyList()
+        synchronized(gate) {
+            if (sqliteDb != null) {
+                val res = sqliteDb.deleteUnpinnedByEventIds(eventIds)
+                if (res.deletedEventIds.isEmpty()) return emptyList()
+                deleteImageFiles(res.orphanedImagePaths)
+                bumpVersion()
+                return res.deletedEventIds
+            }
+            val targetSet = eventIds.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.toHashSet()
+            if (targetSet.isEmpty()) return emptyList()
+            val current = _items.value
+            val removed = current.filter { !it.isPinned && it.eventId in targetSet }
+            if (removed.isEmpty()) return emptyList()
+            val remaining = current.filterNot { !it.isPinned && it.eventId in targetSet }
+            _items.value = remaining
+            persistSnapshot(remaining)
+            val activeImages = remaining.mapNotNullTo(HashSet()) { it.imageFilePath }
+            for (item in removed) {
+                val img = item.imageFilePath
+                if (!img.isNullOrBlank() && img !in activeImages) {
+                    runCatching { File(img).delete() }
+                }
+            }
+            return removed.map { it.eventId }
+        }
+    }
+
+    /**
      * Clears non-pinned records; pinned texts survive clearing.
      * Returns the count of retained pinned items.
      */
-    fun clear(): Int {
+    fun clear(): Int = clearWithDeletedIds().keptPinnedCount
+
+    /**
+     * 清空未置顶剪贴板历史，清理孤立缓存图片，并返回被清空的 eventId 列表与保留置顶条数。
+     */
+    fun clearWithDeletedIds(): HistoryClearResult {
         synchronized(gate) {
             if (sqliteDb != null) {
-                val keptPinned = sqliteDb.clearUnpinned()
+                val res = sqliteDb.clearUnpinnedWithIds()
                 val keptImages = sqliteDb.getAllActiveImagePaths()
                 runCatching {
                     imageDir.listFiles()?.forEach { file ->
@@ -739,9 +796,11 @@ class HistoryStore internal constructor(
                     }
                 }
                 bumpVersion()
-                return keptPinned
+                return res
             }
-            val keptPinned = _items.value.filter { it.isPinned }
+            val current = _items.value
+            val removedIds = current.filterNot { it.isPinned }.map { it.eventId }
+            val keptPinned = current.filter { it.isPinned }
             _items.value = keptPinned
             persistSnapshot(keptPinned)
             val keptImages = keptPinned.mapNotNullTo(HashSet()) { it.imageFilePath }
@@ -750,7 +809,7 @@ class HistoryStore internal constructor(
                     if (file.absolutePath !in keptImages) file.delete()
                 }
             }
-            return keptPinned.size
+            return HistoryClearResult(removedIds, keptPinned.size)
         }
     }
 

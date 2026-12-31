@@ -1,0 +1,121 @@
+<Window x:Class="ClipSync.Windows.UI.ClearHistoryWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="清空剪贴板历史"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        SizeToContent="WidthAndHeight"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True"
+        FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"
+        TextOptions.TextFormattingMode="Ideal"
+        TextOptions.TextRenderingMode="ClearType"
+        PreviewKeyDown="OnWindowPreviewKeyDown">
+
+    <Border Margin="18"
+            Width="416"
+            Background="#FFFFFF"
+            BorderBrush="#DCE4F0"
+            BorderThickness="1"
+            CornerRadius="16"
+            Padding="20,18">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="26" ShadowDepth="6" Direction="270" Opacity="0.18" Color="#0F172A"/>
+        </Border.Effect>
+
+        <StackPanel>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Border Width="38" Height="38" CornerRadius="11" Background="#FEF2F2" Margin="0,0,12,0">
+                    <TextBlock Text="&#xE74D;"
+                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                               FontSize="16"
+                               Foreground="#DC2626"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"/>
+                </Border>
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="清空剪贴板历史"
+                               FontSize="15.5"
+                               FontWeight="SemiBold"
+                               Foreground="#0F172A"/>
+                    <TextBlock x:Name="SubtitleText"
+                               Text="将清空本机全部未置顶记录（已置顶项不受影响）"
+                               FontSize="11.5"
+                               Foreground="#64748B"
+                               Margin="0,2,0,0"
+                               TextWrapping="Wrap"
+                               MaxWidth="316"/>
+                </StackPanel>
+            </StackPanel>
+
+            <!-- Optional Checkbox: Sync Clear To Online Room Peers -->
+            <Border Background="#F8FAFC"
+                    BorderBrush="#E8EDF5"
+                    BorderThickness="1"
+                    CornerRadius="10"
+                    Padding="12,10"
+                    Margin="0,14,0,0">
+                <StackPanel>
+                    <CheckBox x:Name="SyncPeersCheck"
+                              IsChecked="True"
+                              Cursor="Hand"
+                              Foreground="#1E293B"
+                              FontSize="12.5"
+                              FontWeight="Medium"
+                              Content="同时删除当前房间其他在线设备的对应记录"/>
+                    <TextBlock Text="仅定向移除双方共有的未置顶记录，不影响对端已置顶项及其他房间历史"
+                               FontSize="11"
+                               Foreground="#8A94A6"
+                               Margin="22,4,0,0"
+                               TextWrapping="Wrap"/>
+                </StackPanel>
+            </Border>
+
+            <DockPanel Margin="0,16,0,0" LastChildFill="False">
+                <Button x:Name="ClearButton"
+                        DockPanel.Dock="Right"
+                        Content="确认清空"
+                        Height="34"
+                        FontSize="12.5"
+                        FontWeight="SemiBold"
+                        Foreground="#FFFFFF"
+                        Background="#DC2626"
+                        BorderThickness="0"
+                        Padding="18,0"
+                        Cursor="Hand"
+                        Click="OnClearClick">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Bg" CornerRadius="9" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="1.5" Padding="{TemplateBinding Padding}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Bg" Property="Background" Value="#B91C1C"/>
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="Bg" Property="Background" Value="#991B1B"/>
+                                </Trigger>
+                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                    <Setter TargetName="Bg" Property="BorderBrush" Value="#7F1D1D"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+                <Button x:Name="CancelButton"
+                        DockPanel.Dock="Right"
+                        Content="取消"
+                        Style="{StaticResource PillButton}"
+                        Height="34"
+                        Padding="15,0"
+                        Margin="0,0,8,0"
+                        Click="OnCancelClick"/>
+            </DockPanel>
+        </StackPanel>
+    </Border>
+</Window>

@@ -23,6 +23,7 @@ import com.clipsync.app.protocol.AckMessage
 import com.clipsync.app.protocol.AuthOkMessage
 import com.clipsync.app.protocol.DeduplicationCache
 import com.clipsync.app.protocol.DeleteItemMessage
+import com.clipsync.app.protocol.DeleteItemsMessage
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
 import com.clipsync.app.protocol.EventIdGenerator
 import com.clipsync.app.protocol.LobbyRoomInfo
@@ -830,12 +831,79 @@ class HybridSyncEngine(
         emitStatus()
     }
 
-    fun publishLocalCapture(captured: LocalCapturedClip): Boolean {
+    fun publishLocalCapture(captured: LocalCapturedClip, allowLocalOnlyWhenPaused: Boolean = true): Boolean {
         val config = configStore.current
-        if (isSwitchingRoom || !config.syncEnabled || keys == null) return false
+        if (isSwitchingRoom) return false
+        if (!config.syncEnabled) {
+            if (!allowLocalOnlyWhenPaused) return false
+            clipboardController.recordHandledClipSha(captured.sha256Hex)
+            scope.launch { recordLocalOnlyCaptureSuspend(captured, config) }
+            return true
+        }
+        if (keys == null) return false
         clipboardController.recordHandledClipSha(captured.sha256Hex)
         scope.launch { publishLocalCaptureSuspend(captured) }
         return true
+    }
+
+    /**
+     * 清空本机未置顶剪贴板历史并清理本地最新补发缓存；按需分批向当前房间在线设备及中转站定向同步移除对应未置顶记录。
+     */
+    suspend fun clearUnpinnedHistorySuspend(syncToPeers: Boolean): Triple<Int, Int, Boolean> {
+        val clearRes = historyStore.clearWithDeletedIds()
+        val deletedIds = clearRes.deletedEventIds
+        if (deletedIds.isNotEmpty()) {
+            val deletedSet = deletedIds.toHashSet()
+            synchronized(latestGate) {
+                val curLatest = latestEnvelope
+                if (curLatest != null && curLatest.eventId in deletedSet) {
+                    latestEnvelope = null
+                }
+            }
+        }
+
+        var broadcasted = false
+        if (syncToPeers && deletedIds.isNotEmpty()) {
+            val deviceId = configStore.current.deviceId
+            val nowMs = System.currentTimeMillis()
+            for (chunk in deletedIds.chunked(ProtocolConstants.MAX_DELETE_ITEMS_BATCH_SIZE)) {
+                val json = ProtocolJson.encode(
+                    DeleteItemsMessage(
+                        eventIds = chunk,
+                        senderId = deviceId,
+                        ts = nowMs
+                    )
+                )
+                for (client in lanClients.values) {
+                    if (client.isReady && client.sendControlJson(json)) {
+                        broadcasted = true
+                    }
+                }
+                val relay = relayClient
+                if (relay != null && relay.isReady && relay.sendControlJson(json)) {
+                    broadcasted = true
+                }
+            }
+        }
+
+        return Triple(deletedIds.size, clearRes.keptPinnedCount, broadcasted)
+    }
+
+    private fun handleRemoteDeleteItems(batch: DeleteItemsMessage) {
+        if (batch.eventIds.isEmpty() || batch.senderId == configStore.current.deviceId) return
+        scope.launch {
+            val deletedIds = historyStore.deleteUnpinnedByEventIds(batch.eventIds)
+            if (deletedIds.isNotEmpty()) {
+                val deletedSet = deletedIds.toHashSet()
+                synchronized(latestGate) {
+                    val curLatest = latestEnvelope
+                    if (curLatest != null && curLatest.eventId in deletedSet) {
+                        latestEnvelope = null
+                    }
+                }
+                _userNotices.tryEmit("已同步移除 ${deletedIds.size} 条被其他设备清空的记录")
+            }
+        }
     }
 
     /**
@@ -1078,10 +1146,71 @@ class HybridSyncEngine(
         return DeliveryResult(readyLan.size, ackedLanPeers.size, sentToRelay, relayPeerIds.size)
     }
 
+    /**
+     * 暂停剪贴板同步时仅将本机复制内容记录到本地历史，不加密发网也不更新 latestEnvelope，避免恢复后补发外泄。
+     */
+    private fun recordLocalOnlyCaptureSuspend(captured: LocalCapturedClip, config: AppConfig) {
+        val nowMs = System.currentTimeMillis()
+        val eventId = EventIdGenerator.next(nowMs)
+        val payload = if (captured.kind == ProtocolConstants.KIND_IMAGE) {
+            ClipboardPayload.createImage(eventId, config.deviceId, config.deviceName, nowMs, captured.mime, captured.data)
+        } else {
+            ClipboardPayload.createRichText(
+                eventId = eventId,
+                senderId = config.deviceId,
+                senderName = config.deviceName,
+                ts = nowMs,
+                plainText = captured.text ?: "",
+                html = captured.html,
+                rtf = captured.rtf
+            )
+        }
+
+        dedup.tryMarkSeen(eventId)
+        val savedFile = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
+            historyStore.saveImageFile(eventId, payload.mime, payload.data)
+        } else null
+
+        val rich = if (payload.kind == ProtocolConstants.KIND_TEXT) payload.getRichText() else null
+        val preview = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
+            "[图片 ${payload.data.size / 1024} KB]"
+        } else {
+            collapsePreview(rich?.text.orEmpty())
+        }
+        val contentSha = if (payload.kind == ProtocolConstants.KIND_IMAGE) {
+            payload.sha256Hex
+        } else {
+            SyncCrypto.sha256Hex(rich?.text.orEmpty())
+        }
+
+        historyStore.add(
+            SyncHistoryItem(
+                eventId = eventId,
+                timeMillis = nowMs,
+                isIncoming = false,
+                kind = payload.kind,
+                mime = payload.mime,
+                senderName = config.deviceName,
+                previewText = preview,
+                fullText = rich?.text,
+                imageFilePath = savedFile?.absolutePath,
+                byteSize = payload.data.size,
+                transportLabel = "本地",
+                statusLabel = "仅本机",
+                htmlContent = rich?.html,
+                rtfContent = rich?.rtf,
+                contentSha = contentSha
+            )
+        )
+    }
+
     private suspend fun publishLocalCaptureSuspend(captured: LocalCapturedClip) {
         val config = configStore.current
+        if (!config.syncEnabled) {
+            recordLocalOnlyCaptureSuspend(captured, config)
+            return
+        }
         val derived = keys ?: return
-        if (!config.syncEnabled) return
 
         val nowMs = System.currentTimeMillis()
         val eventId = EventIdGenerator.next(nowMs)
@@ -1417,7 +1546,8 @@ class HybridSyncEngine(
             onRoomMetaSynced = if (isLanDirect) { _, _ -> } else { syncedName, syncedVisible ->
                 syncAuthoritativeRoomMeta(syncedName, syncedVisible)
             },
-            onDeleteItemReceived = { del -> handleRemoteDeleteItem(del) }
+            onDeleteItemReceived = { del -> handleRemoteDeleteItem(del) },
+            onDeleteItemsReceived = { batch -> handleRemoteDeleteItems(batch) }
         )
         return client
     }
@@ -1464,6 +1594,8 @@ class HybridSyncEngine(
         isLanDirect: Boolean,
         transportLabel: String
     ) {
+        if (!configStore.current.syncEnabled) return
+
         val remoteLatest = authOk.latestMeta
         val localLatest = synchronized(latestGate) { latestEnvelope }
 

@@ -116,6 +116,28 @@ public partial class App : System.Windows.Application
             _syncEngine is not null
                 ? _syncEngine.CheckNewRoomNameAvailableAsync(name, _settings.SavedRooms, ct)
                 : Task.FromResult((true, (string?)null));
+        _mainWindow.ClearHistoryHandler = async (syncToPeers, ct) =>
+        {
+            (int DeletedCount, int KeptPinnedCount, bool Broadcasted) res;
+            if (_syncEngine is not null)
+            {
+                res = await _syncEngine.ClearUnpinnedHistoryAsync(syncToPeers, ct).ConfigureAwait(true);
+            }
+            else
+            {
+                res = await Task.Run(() =>
+                {
+                    var cleared = _historyDb.ClearUnpinnedWithIds();
+                    if (cleared.KeptPinnedCount == 0)
+                        ImageCacheHelper.ClearAll();
+                    else
+                        ImageCacheHelper.DeleteUnused(_historyDb.GetAllActiveImagePaths());
+                    return (cleared.DeletedEventIds.Count, cleared.KeptPinnedCount, false);
+                }, ct).ConfigureAwait(true);
+            }
+            _quickPopup?.ReloadIfVisible();
+            return res;
+        };
         _mainWindow.PickRandomRoomNameHandler = () =>
             _syncEngine?.PickUniqueRandomRoomName(_settings.SavedRooms) ?? RoomNameGenerator.Generate();
         _mainWindow.RequestLanPairForRoomRequested += room =>
@@ -260,6 +282,13 @@ public partial class App : System.Windows.Application
             _quickPopup?.RemoveItemByEventId(eventId);
             if (isRemote)
                 _mainWindow?.ShowNotice("已同步移除 1 条被其他设备删除的记录");
+        };
+        engine.HistoryBatchDeleted += (deletedCount, isRemote) =>
+        {
+            _mainWindow?.ReloadHistoryFromOutside();
+            _quickPopup?.ReloadIfVisible();
+            if (isRemote && deletedCount > 0)
+                _mainWindow?.ShowNotice($"已同步移除 {deletedCount} 条被其他设备清空的记录");
         };
         engine.FileTransferAdded += item => _mainWindow?.AddFileTransferItem(item);
         engine.RemoteFileReceived += item =>

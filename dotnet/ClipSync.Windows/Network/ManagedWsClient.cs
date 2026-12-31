@@ -62,6 +62,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
     public event Action<EncryptedBlobEnvelope>? EnvelopeReceived;
     public event Action<AckMessage>? AckReceived;
     public event Action<DeleteItemMessage>? DeleteItemReceived;
+    public event Action<DeleteItemsMessage>? DeleteItemsReceived;
     public event Action? SessionDisconnected;
     public event Action<FileOfferMessage>? FileOfferReceived;
     public event Action<DecodedFileChunkFrame>? FileChunkReceived;
@@ -497,6 +498,13 @@ public sealed class ManagedWsClient : IAsyncDisposable
                         var del = ControlMessageParser.Deserialize<DeleteItemMessage>(json);
                         if (!string.IsNullOrWhiteSpace(del.EventId))
                             DeleteItemReceived?.Invoke(del);
+                        break;
+                    }
+                    case "delete_items":
+                    {
+                        var batch = ControlMessageParser.Deserialize<DeleteItemsMessage>(json);
+                        if (batch.EventIds is { Count: > 0 })
+                            DeleteItemsReceived?.Invoke(batch);
                         break;
                     }
                     case "file_offer":

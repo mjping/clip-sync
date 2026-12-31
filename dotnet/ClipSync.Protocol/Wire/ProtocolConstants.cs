@@ -24,6 +24,7 @@ public static class ProtocolConstants
     public const int FileStreamAckStride = 4;                 // ACK every 4 chunks (1 MiB) + final
     public const int MaxTotalChunks = 256;
     public const int MaxWsFrameBytes = 512 * 1024;            // 512 KiB
+    public const int MaxDeleteItemsBatchSize = 500;           // Max eventIds per delete_items control frame
 
     public const int HeartbeatIntervalMs = 20_000;
     public const int PongTimeoutMs = 10_000;

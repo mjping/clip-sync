@@ -242,6 +242,19 @@ public sealed record DeleteItemMessage(
         new("delete_item", eventId, senderId, ts);
 }
 
+/// <summary>
+/// 批量同步删除指定 eventId 列表的未置顶剪贴板历史记录（仅定向移除同房间在线设备共有的未置顶记录并清理匹配的中转最新缓存）。
+/// </summary>
+public sealed record DeleteItemsMessage(
+    string T,
+    List<string> EventIds,
+    string SenderId,
+    long Ts)
+{
+    public static DeleteItemsMessage Create(List<string> eventIds, string senderId, long ts) =>
+        new("delete_items", eventIds, senderId, ts);
+}
+
 public sealed record PairRequestMessage(
     string T,
     int V,

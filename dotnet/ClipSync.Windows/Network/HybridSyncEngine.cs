@@ -185,7 +185,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private string? _relayLobbyNotice;
     private string _roomName;
     private bool _roomVisibleInLobby;
-    private bool _syncEnabled;
+    private volatile bool _syncEnabled;
     private bool _disposed;
 
     public DerivedKeys Keys => _keys;
@@ -197,6 +197,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     public event Action<SyncHistoryItem, IReadOnlyList<string>>? HistoryAdded;
     public event Action<string, string, string, bool, bool>? HistoryStatusUpdated;
     public event Action<string, bool>? HistoryDeleted;
+    public event Action<int, bool>? HistoryBatchDeleted;
     public event Action<FileTransferItem>? FileTransferAdded;
     public event Action<FileTransferItem>? RemoteFileReceived;
     public event Action<IReadOnlyList<DiscoveredLanDevice>>? DiscoveredDevicesChanged;
@@ -254,6 +255,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         };
         _lanServer.AckReceived += ack => HandleAck(ack, "局域网");
         _lanServer.DeleteItemReceived += (del, peerId) => _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: peerId);
+        _lanServer.DeleteItemsReceived += (batch, peerId) => _ = HandleRemoteDeleteItemsAsync(batch, excludeLanPeerId: peerId);
         _lanServer.EnvelopeReceived += (env, peerId, replyAck) =>
             _ = HandleIncomingEnvelopeAsync(env, "局域网", replyAck);
         _lanServer.FileOfferReceived += (offer, peerId, conn) =>
@@ -344,6 +346,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _relayClient.SessionDisconnected += () => _fileTransferManager?.OnChannelDisconnected("relay");
             _relayClient.AckReceived += ack => HandleAck(ack, "中转");
             _relayClient.DeleteItemReceived += del => _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: null);
+            _relayClient.DeleteItemsReceived += batch => _ = HandleRemoteDeleteItemsAsync(batch, excludeLanPeerId: null);
             _relayClient.Authenticated += authOk =>
             {
                 if (!string.IsNullOrWhiteSpace(authOk.PublicRoomId))
@@ -565,6 +568,150 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         {
             HistoryDeleted?.Invoke(del.EventId, true);
         }
+    }
+
+    /// <summary>
+    /// 清空本机未置顶剪贴板历史，清理未引用图片与最新补发缓存；按需分批向当前房间在线设备及中转站定向同步移除对应未置顶记录。
+    /// </summary>
+    public async Task<(int DeletedCount, int KeptPinnedCount, bool Broadcasted)> ClearUnpinnedHistoryAsync(
+        bool syncToPeers,
+        CancellationToken ct = default)
+    {
+        var clearRes = await Task.Run(() =>
+        {
+            var res = _historyDb.ClearUnpinnedWithIds();
+            if (res.KeptPinnedCount == 0)
+            {
+                ImageCacheHelper.ClearAll();
+            }
+            else
+            {
+                var activeImages = _historyDb.GetAllActiveImagePaths();
+                ImageCacheHelper.DeleteUnused(activeImages);
+            }
+            return res;
+        }, ct).ConfigureAwait(false);
+
+        if (clearRes.DeletedEventIds.Count > 0)
+        {
+            var deletedSet = new HashSet<string>(clearRes.DeletedEventIds, StringComparer.Ordinal);
+            ClearLatestCacheIfMatched(deletedSet);
+        }
+
+        var broadcasted = false;
+        if (syncToPeers && clearRes.DeletedEventIds.Count > 0)
+        {
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var batchSize = ProtocolConstants.MaxDeleteItemsBatchSize;
+            for (var offset = 0; offset < clearRes.DeletedEventIds.Count; offset += batchSize)
+            {
+                var chunkCount = Math.Min(batchSize, clearRes.DeletedEventIds.Count - offset);
+                var chunk = clearRes.DeletedEventIds.GetRange(offset, chunkCount);
+                var msg = DeleteItemsMessage.Create(chunk, _settings.DeviceId, nowMs);
+                broadcasted |= await BroadcastDeleteItemsAsync(msg, excludeLanPeerId: null, includeRelay: true, ct).ConfigureAwait(false);
+            }
+        }
+
+        return (clearRes.DeletedEventIds.Count, clearRes.KeptPinnedCount, broadcasted);
+    }
+
+    private void ClearLatestCacheIfMatched(HashSet<string> eventIdSet)
+    {
+        lock (_latestGate)
+        {
+            if (_latestEnvelope is not null && eventIdSet.Contains(_latestEnvelope.EventId))
+                _latestEnvelope = null;
+            if (_pendingBackfillItem is not null && eventIdSet.Contains(_pendingBackfillItem.EventId))
+                _pendingBackfillItem = null;
+        }
+    }
+
+    private async Task<bool> BroadcastDeleteItemsAsync(
+        DeleteItemsMessage msg,
+        string? excludeLanPeerId,
+        bool includeRelay,
+        CancellationToken ct)
+    {
+        var sentAny = false;
+        var sentLanPeers = new HashSet<string>(StringComparer.Ordinal);
+
+        if (_lanServer is not null)
+        {
+            foreach (var peer in _lanServer.GetConnectedPeers())
+            {
+                if (excludeLanPeerId is not null && string.Equals(peer.DeviceId, excludeLanPeerId, StringComparison.Ordinal))
+                    continue;
+                if (!sentLanPeers.Add(peer.DeviceId))
+                    continue;
+                try
+                {
+                    await peer.Connection.SendControlAsync(msg, ct).ConfigureAwait(false);
+                    sentAny = true;
+                }
+                catch { }
+            }
+        }
+
+        foreach (var (peerId, client) in _outboundLanPeers)
+        {
+            if (!client.IsReady) continue;
+            if (excludeLanPeerId is not null && string.Equals(peerId, excludeLanPeerId, StringComparison.Ordinal))
+                continue;
+            if (!sentLanPeers.Add(peerId))
+                continue;
+            try
+            {
+                await client.SendControlAsync(msg, ct).ConfigureAwait(false);
+                sentAny = true;
+            }
+            catch { }
+        }
+
+        if (includeRelay && _relayClient is { IsReady: true } relay)
+        {
+            try
+            {
+                await relay.SendControlAsync(msg, ct).ConfigureAwait(false);
+                sentAny = true;
+            }
+            catch { }
+        }
+
+        return sentAny;
+    }
+
+    private async Task HandleRemoteDeleteItemsAsync(DeleteItemsMessage batch, string? excludeLanPeerId)
+    {
+        if (batch.EventIds is not { Count: > 0 } ||
+            string.Equals(batch.SenderId, _settings.DeviceId, StringComparison.Ordinal))
+            return;
+
+        if (excludeLanPeerId is not null)
+        {
+            await BroadcastDeleteItemsAsync(batch, excludeLanPeerId, includeRelay: false, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        var res = await Task.Run(() => _historyDb.DeleteUnpinnedByEventIds(batch.EventIds)).ConfigureAwait(false);
+        if (res.DeletedEventIds.Count == 0)
+            return;
+
+        var deletedSet = new HashSet<string>(res.DeletedEventIds, StringComparer.Ordinal);
+        ClearLatestCacheIfMatched(deletedSet);
+
+        foreach (var imgPath in res.OrphanedImagePaths)
+        {
+            try
+            {
+                if (File.Exists(imgPath))
+                    File.Delete(imgPath);
+            }
+            catch
+            {
+                // Ignore transient file lock while thumbnail is releasing.
+            }
+        }
+
+        HistoryBatchDeleted?.Invoke(res.DeletedEventIds.Count, true);
     }
 
     public async Task<(bool Available, string? ErrorMessage)> CheckNewRoomNameAvailableAsync(
@@ -1075,8 +1222,9 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     public async Task PublishLocalCaptureAsync(LocalClipboardCaptured captured)
     {
-        if (!_syncEnabled || _disposed) return;
+        if (_disposed) return;
 
+        var syncEnabled = _syncEnabled;
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var eventId = EventIdGenerator.Next();
         var payload = captured.Kind == ProtocolConstants.KindImage
@@ -1084,8 +1232,6 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             : ClipboardPayload.CreateRichText(eventId, _settings.DeviceId, _settings.DeviceName, nowMs, captured.TextPreview ?? string.Empty, captured.HtmlContent, captured.RtfContent);
 
         _dedup.TryMarkSeen(eventId);
-        var envelope = SyncCrypto.EncryptPayload(_keys, payload);
-        UpdateLatestEnvelope(envelope);
 
         string? cachedImgPath = null;
         if (payload.Kind == ProtocolConstants.KindImage)
@@ -1098,6 +1244,49 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         var contentSha = payload.Kind == ProtocolConstants.KindImage
             ? payload.Sha256Hex
             : SyncCrypto.Sha256Hex(rich?.Text ?? string.Empty);
+
+        // 暂停剪贴板同步时仅记录到本地历史（供主窗口与 Win+V 浮窗使用），不加密发网也不写入 _latestEnvelope 避免恢复后补发外泄
+        if (!syncEnabled)
+        {
+            var localInsert = _historyDb.InsertOrPromote(
+                eventId: eventId,
+                timeMs: nowMs,
+                isIncoming: false,
+                kind: payload.Kind,
+                mime: payload.Mime,
+                senderName: _settings.DeviceName,
+                previewText: preview,
+                fullText: rich?.Text,
+                htmlContent: rich?.Html,
+                rtfContent: rich?.Rtf,
+                imageFilePath: cachedImgPath,
+                byteSize: payload.Data.Length,
+                transportLabel: "本地",
+                statusLabel: "仅本机",
+                contentSha: contentSha);
+
+            var localItem = new SyncHistoryItem(
+                eventId,
+                DateTimeOffset.FromUnixTimeMilliseconds(nowMs).LocalDateTime,
+                isIncoming: false,
+                payload.Kind,
+                payload.Mime,
+                _settings.DeviceName,
+                preview,
+                cachedImgPath,
+                payload.Data.Length,
+                "本地",
+                "仅本机",
+                isError: false,
+                isPendingBackfill: false,
+                hasHtml: !string.IsNullOrWhiteSpace(rich?.Html),
+                hasRtf: !string.IsNullOrWhiteSpace(rich?.Rtf));
+            HistoryAdded?.Invoke(localItem, localInsert.ReplacedEventIds);
+            return;
+        }
+
+        var envelope = SyncCrypto.EncryptPayload(_keys, payload);
+        UpdateLatestEnvelope(envelope);
 
         var insertRes = _historyDb.InsertOrPromote(
             eventId: eventId,
@@ -1483,6 +1672,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     private async Task HandleAuthenticatedAsync(ManagedWsClient client, AuthOkMessage authOk, bool isLanDirect, string transportLabel)
     {
+        if (!_syncEnabled) return;
+
         var remoteLatest = authOk.LatestMeta;
         var localLatest = GetLatestEnvelope();
 
@@ -1638,6 +1829,11 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         {
             if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
             _ = HandleRemoteDeleteItemAsync(del, excludeLanPeerId: deviceId);
+        };
+        client.DeleteItemsReceived += batch =>
+        {
+            if (_outboundLanPeers.TryGetValue(deviceId, out var cur) && !ReferenceEquals(cur, client)) return;
+            _ = HandleRemoteDeleteItemsAsync(batch, excludeLanPeerId: deviceId);
         };
         client.Authenticated += authOk =>
         {

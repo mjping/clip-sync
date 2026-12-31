@@ -14,6 +14,7 @@ import com.clipsync.app.protocol.CheckRoomNameResultMessage
 import com.clipsync.app.protocol.ChunkReassembler
 import com.clipsync.app.protocol.DecodedFileChunkFrame
 import com.clipsync.app.protocol.DeleteItemMessage
+import com.clipsync.app.protocol.DeleteItemsMessage
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
 import com.clipsync.app.protocol.FileAckMessage
 import com.clipsync.app.protocol.FileCancelMessage
@@ -120,7 +121,8 @@ class ManagedWsClient(
     private val onFileCancelReceived: (FileCancelMessage) -> Unit = {},
     private val getRoomMeta: (() -> Pair<String, Boolean>)? = null,
     private val onRoomMetaSynced: (String, Boolean) -> Unit = { _, _ -> },
-    private val onDeleteItemReceived: (DeleteItemMessage) -> Unit = {}
+    private val onDeleteItemReceived: (DeleteItemMessage) -> Unit = {},
+    private val onDeleteItemsReceived: (DeleteItemsMessage) -> Unit = {}
 ) {
     private val backoffSec = intArrayOf(1, 2, 4, 8, 15, 30)
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -549,6 +551,15 @@ class ManagedWsClient(
                                 val del = ProtocolJson.decode<DeleteItemMessage>(text)
                                 if (del.eventId.isNotBlank()) {
                                     onDeleteItemReceived(del)
+                                }
+                            }
+                        }
+
+                        "delete_items" -> {
+                            runCatching {
+                                val batch = ProtocolJson.decode<DeleteItemsMessage>(text)
+                                if (batch.eventIds.isNotEmpty()) {
+                                    onDeleteItemsReceived(batch)
                                 }
                             }
                         }

@@ -24,6 +24,22 @@ data class HistoryDeleteResult(
 )
 
 /**
+ * 清空未置顶剪贴板历史的返回结果（附带被移除的 eventId 列表与保留的置顶条数）。
+ */
+data class HistoryClearResult(
+    val deletedEventIds: List<String>,
+    val keptPinnedCount: Int
+)
+
+/**
+ * 按 eventId 批量删除未置顶历史的返回结果（附带实际删除的 eventId 列表与不再被引用的本地缓存图片路径）。
+ */
+data class HistoryBatchDeleteResult(
+    val deletedEventIds: List<String>,
+    val orphanedImagePaths: List<String>
+)
+
+/**
  * 过期清理剪贴板历史的返回结果（附带已删除条数与不再被引用的孤立图片路径）。
  */
 data class HistoryPruneResult(
@@ -714,6 +730,16 @@ class HistoryDatabaseHelper(
         }
     }
 
+    /**
+     * 查询当前未置顶剪贴板历史条数。
+     */
+    fun getUnpinnedCount(): Int {
+        val db = readableDatabase
+        db.rawQuery("SELECT COUNT(*) FROM clipboard_history WHERE is_pinned = 0", null).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
     fun getAllActiveImagePaths(): Set<String> {
         val out = HashSet<String>()
         val db = readableDatabase
@@ -759,22 +785,101 @@ class HistoryDatabaseHelper(
         }
     }
 
-    fun clearUnpinned(): Int {
+    fun clearUnpinned(): Int = clearUnpinnedWithIds().keptPinnedCount
+
+    /**
+     * 原子清空全部未置顶剪贴板历史并返回被移除的 eventId 列表与保留置顶条数。
+     */
+    fun clearUnpinnedWithIds(): HistoryClearResult {
         synchronized(writeGate) {
             val db = writableDatabase
             db.beginTransactionNonExclusive()
             try {
-                if (ftsMode != HistoryFtsMode.NONE) {
-                    db.execSQL(
-                        "DELETE FROM clipboard_history_fts WHERE rowid IN (SELECT id FROM clipboard_history WHERE is_pinned = 0)"
-                    )
+                val deletedIds = ArrayList<String>()
+                db.rawQuery(
+                    "SELECT event_id FROM clipboard_history WHERE is_pinned = 0 ORDER BY time_ms DESC, id DESC",
+                    null
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val eid = if (c.isNull(0)) null else c.getString(0)
+                        if (!eid.isNullOrBlank()) deletedIds.add(eid)
+                    }
                 }
-                db.delete("clipboard_history", "is_pinned = 0", null)
+                if (deletedIds.isNotEmpty()) {
+                    if (ftsMode != HistoryFtsMode.NONE) {
+                        db.execSQL(
+                            "DELETE FROM clipboard_history_fts WHERE rowid IN (SELECT id FROM clipboard_history WHERE is_pinned = 0)"
+                        )
+                    }
+                    db.execSQL(
+                        "DELETE FROM clipboard_history_body WHERE history_id IN (SELECT id FROM clipboard_history WHERE is_pinned = 0)"
+                    )
+                    db.delete("clipboard_history", "is_pinned = 0", null)
+                }
                 val kept = db.rawQuery("SELECT COUNT(*) FROM clipboard_history", null).use { c ->
                     if (c.moveToFirst()) c.getInt(0) else 0
                 }
                 db.setTransactionSuccessful()
-                return kept
+                return HistoryClearResult(deletedIds, kept)
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
+    /**
+     * 按 eventId 集合批量原子删除命中的未置顶剪贴板历史（严格保留本机已置顶项与无关记录），返回实际删除项与孤立图片路径。
+     */
+    fun deleteUnpinnedByEventIds(eventIds: Collection<String>): HistoryBatchDeleteResult {
+        if (eventIds.isEmpty()) return HistoryBatchDeleteResult(emptyList(), emptyList())
+        val normalized = eventIds.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+        if (normalized.isEmpty()) return HistoryBatchDeleteResult(emptyList(), emptyList())
+
+        synchronized(writeGate) {
+            val db = writableDatabase
+            db.beginTransactionNonExclusive()
+            try {
+                val matchedRowIds = ArrayList<Long>()
+                val matchedEventIds = ArrayList<String>()
+                val candidateImages = LinkedHashSet<String>()
+
+                val sqlChunkSize = 400
+                for (chunk in normalized.chunked(sqlChunkSize)) {
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    db.rawQuery(
+                        "SELECT id, event_id, image_file_path FROM clipboard_history WHERE is_pinned = 0 AND event_id IN ($placeholders)",
+                        chunk.toTypedArray()
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            matchedRowIds.add(c.getLong(0))
+                            matchedEventIds.add(c.getString(1))
+                            val img = if (c.isNull(2)) null else c.getString(2)
+                            if (!img.isNullOrBlank()) candidateImages.add(img)
+                        }
+                    }
+                }
+
+                if (matchedRowIds.isEmpty()) {
+                    return HistoryBatchDeleteResult(emptyList(), emptyList())
+                }
+
+                for (rowChunk in matchedRowIds.chunked(sqlChunkSize)) {
+                    val placeholders = rowChunk.joinToString(",") { "?" }
+                    val args = rowChunk.map { it.toString() }.toTypedArray()
+                    if (ftsMode != HistoryFtsMode.NONE) {
+                        db.execSQL("DELETE FROM clipboard_history_fts WHERE rowid IN ($placeholders)", args)
+                    }
+                    db.execSQL("DELETE FROM clipboard_history_body WHERE history_id IN ($placeholders)", args)
+                    db.execSQL("DELETE FROM clipboard_history WHERE id IN ($placeholders)", args)
+                }
+
+                val orphaned = collectUnreferencedImagePathsInsideTx(db, candidateImages)
+                db.setTransactionSuccessful()
+                return HistoryBatchDeleteResult(matchedEventIds, orphaned)
             } finally {
                 db.endTransaction()
             }

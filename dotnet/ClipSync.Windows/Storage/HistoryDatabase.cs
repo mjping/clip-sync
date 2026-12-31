@@ -16,6 +16,16 @@ public sealed record HistoryInsertResult(long RowId, List<string> ReplacedEventI
 /// </summary>
 public sealed record HistoryDeleteResult(bool Deleted, string? ImageFilePath, bool ImageStillReferenced);
 
+/// <summary>
+/// 清空未置顶剪贴板历史的返回结果（附带被移除的 eventId 列表与保留的置顶条数）。
+/// </summary>
+public sealed record HistoryClearResult(List<string> DeletedEventIds, int KeptPinnedCount);
+
+/// <summary>
+/// 按 eventId 批量删除未置顶历史的返回结果（附带实际删除的 eventId 列表与不再被引用的本地缓存图片路径）。
+/// </summary>
+public sealed record HistoryBatchDeleteResult(List<string> DeletedEventIds, List<string> OrphanedImagePaths);
+
 public sealed record HistoryRowRecord(
     long Id,
     string EventId,
@@ -703,6 +713,17 @@ public sealed class HistoryDatabase : IDisposable
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
+    /// <summary>
+    /// 查询当前未置顶剪贴板记录条数。
+    /// </summary>
+    public int GetUnpinnedCount()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM clipboard_history WHERE is_pinned = 0;";
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
     public HashSet<string> GetAllActiveImagePaths()
     {
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -752,26 +773,49 @@ public sealed class HistoryDatabase : IDisposable
     /// Clears all non-pinned history rows while preserving pinned texts.
     /// Returns the number of retained pinned rows.
     /// </summary>
-    public int ClearUnpinned()
+    public int ClearUnpinned() => ClearUnpinnedWithIds().KeptPinnedCount;
+
+    /// <summary>
+    /// 原子清空全部未置顶剪贴板历史并返回被清空的 eventId 列表与保留置顶条数。
+    /// </summary>
+    public HistoryClearResult ClearUnpinnedWithIds()
     {
         lock (_writeGate)
         {
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
 
-            if (FtsMode != HistoryFtsMode.None)
+            var deletedIds = new List<string>();
+            using (var sel = conn.CreateCommand())
             {
-                using var ftsDel = conn.CreateCommand();
-                ftsDel.Transaction = tx;
-                ftsDel.CommandText = """
-                    DELETE FROM clipboard_history_fts
-                    WHERE rowid IN (SELECT id FROM clipboard_history WHERE is_pinned = 0);
-                    """;
-                ftsDel.ExecuteNonQuery();
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT event_id FROM clipboard_history WHERE is_pinned = 0 ORDER BY time_ms DESC, id DESC;";
+                using var reader = sel.ExecuteReader();
+                while (reader.Read())
+                {
+                    if (!reader.IsDBNull(0))
+                    {
+                        var eid = reader.GetString(0);
+                        if (!string.IsNullOrWhiteSpace(eid))
+                            deletedIds.Add(eid);
+                    }
+                }
             }
 
-            using (var del = conn.CreateCommand())
+            if (deletedIds.Count > 0)
             {
+                if (FtsMode != HistoryFtsMode.None)
+                {
+                    using var ftsDel = conn.CreateCommand();
+                    ftsDel.Transaction = tx;
+                    ftsDel.CommandText = """
+                        DELETE FROM clipboard_history_fts
+                        WHERE rowid IN (SELECT id FROM clipboard_history WHERE is_pinned = 0);
+                        """;
+                    ftsDel.ExecuteNonQuery();
+                }
+
+                using var del = conn.CreateCommand();
                 del.Transaction = tx;
                 del.CommandText = "DELETE FROM clipboard_history WHERE is_pinned = 0;";
                 del.ExecuteNonQuery();
@@ -786,7 +830,100 @@ public sealed class HistoryDatabase : IDisposable
             }
 
             tx.Commit();
-            return keptPinned;
+            return new HistoryClearResult(deletedIds, keptPinned);
+        }
+    }
+
+    /// <summary>
+    /// 按 eventId 集合批量原子删除命中的未置顶历史记录（严格保留本机已置顶项与无关记录），返回实际删除项与孤立图片路径。
+    /// </summary>
+    public HistoryBatchDeleteResult DeleteUnpinnedByEventIds(IReadOnlyCollection<string> eventIds)
+    {
+        if (eventIds is null || eventIds.Count == 0)
+            return new HistoryBatchDeleteResult([], []);
+
+        var normalized = eventIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (normalized.Count == 0)
+            return new HistoryBatchDeleteResult([], []);
+
+        lock (_writeGate)
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            var matchedRowIds = new List<long>();
+            var matchedEventIds = new List<string>();
+            var candidateImages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            const int sqlChunkSize = 400;
+            for (var offset = 0; offset < normalized.Count; offset += sqlChunkSize)
+            {
+                var count = Math.Min(sqlChunkSize, normalized.Count - offset);
+                var placeholders = string.Join(",", Enumerable.Range(0, count).Select(i => $"@p{i}"));
+
+                using var lookup = conn.CreateCommand();
+                lookup.Transaction = tx;
+                lookup.CommandText = $"SELECT id, event_id, image_file_path FROM clipboard_history WHERE is_pinned = 0 AND event_id IN ({placeholders});";
+                for (var i = 0; i < count; i++)
+                    lookup.Parameters.AddWithValue($"@p{i}", normalized[offset + i]);
+
+                using var reader = lookup.ExecuteReader();
+                while (reader.Read())
+                {
+                    matchedRowIds.Add(reader.GetInt64(0));
+                    matchedEventIds.Add(reader.GetString(1));
+                    if (!reader.IsDBNull(2))
+                    {
+                        var img = reader.GetString(2);
+                        if (!string.IsNullOrWhiteSpace(img))
+                            candidateImages.Add(img);
+                    }
+                }
+            }
+
+            if (matchedRowIds.Count == 0)
+                return new HistoryBatchDeleteResult([], []);
+
+            for (var offset = 0; offset < matchedRowIds.Count; offset += sqlChunkSize)
+            {
+                var count = Math.Min(sqlChunkSize, matchedRowIds.Count - offset);
+                var placeholders = string.Join(",", Enumerable.Range(0, count).Select(i => $"@r{i}"));
+
+                if (FtsMode != HistoryFtsMode.None)
+                {
+                    using var ftsDel = conn.CreateCommand();
+                    ftsDel.Transaction = tx;
+                    ftsDel.CommandText = $"DELETE FROM clipboard_history_fts WHERE rowid IN ({placeholders});";
+                    for (var i = 0; i < count; i++)
+                        ftsDel.Parameters.AddWithValue($"@r{i}", matchedRowIds[offset + i]);
+                    ftsDel.ExecuteNonQuery();
+                }
+
+                using var del = conn.CreateCommand();
+                del.Transaction = tx;
+                del.CommandText = $"DELETE FROM clipboard_history WHERE id IN ({placeholders});";
+                for (var i = 0; i < count; i++)
+                    del.Parameters.AddWithValue($"@r{i}", matchedRowIds[offset + i]);
+                del.ExecuteNonQuery();
+            }
+
+            var orphanedImages = new List<string>();
+            foreach (var img in candidateImages)
+            {
+                using var refCmd = conn.CreateCommand();
+                refCmd.Transaction = tx;
+                refCmd.CommandText = "SELECT 1 FROM clipboard_history WHERE image_file_path = @path LIMIT 1;";
+                refCmd.Parameters.AddWithValue("@path", img);
+                if (refCmd.ExecuteScalar() is null)
+                    orphanedImages.Add(img);
+            }
+
+            tx.Commit();
+            return new HistoryBatchDeleteResult(matchedEventIds, orphanedImages);
         }
     }
 

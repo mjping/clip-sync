@@ -800,6 +800,57 @@ public class ProtocolTests
         }
     }
 
+    [Fact]
+    public void DeleteItemsMessage_AndHistoryBatchDelete_PreservesPinnedAndUnmatchedItems()
+    {
+        var wire = DeleteItemsMessage.Create(["evt-1", "evt-2"], "win-sender", 1_800_000_000_123L);
+        var json = ControlMessageParser.Serialize(wire);
+        Assert.Equal("delete_items", ControlMessageParser.PeekType(json));
+        var roundTrip = ControlMessageParser.Deserialize<DeleteItemsMessage>(json);
+        Assert.Equal(["evt-1", "evt-2"], roundTrip.EventIds);
+        Assert.Equal("win-sender", roundTrip.SenderId);
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"clipsync-batch-del-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var dbPath = Path.Combine(tempDir, "history.db");
+
+        try
+        {
+            using var db = new HistoryDatabase(dbPath);
+            var nowMs = 1_800_000_000_000L;
+            db.Insert("evt-shared-1", nowMs, true, "text", "text/plain", "Phone", "共享记录1", "共享记录1", null, null, null, 12, "局域网", "已同步");
+            db.Insert("evt-shared-img", nowMs + 1, true, "image", "image/png", "Phone", "[图片]", null, null, null, "/tmp/img-orphan.png", 100, "局域网", "已同步");
+            db.Insert("evt-pinned-here", nowMs + 2, true, "text", "text/plain", "Phone", "本机已置顶", "本机已置顶", null, null, null, 15, "局域网", "已同步", isPinned: true, pinnedAtMs: nowMs + 2);
+            db.Insert("evt-other-room", nowMs + 3, false, "text", "text/plain", "PC", "另一房间的私密记录", "另一房间的私密记录", null, null, null, 24, "本地", "仅本机");
+
+            Assert.Equal(3, db.GetUnpinnedCount());
+
+            // Batch delete targeting shared items + an item that is pinned locally:
+            // Must delete only matching unpinned items, preserve local pinned item & other-room item
+            var batchRes = db.DeleteUnpinnedByEventIds(["evt-shared-1", "evt-shared-img", "evt-pinned-here", "evt-nonexistent"]);
+            Assert.Equal(2, batchRes.DeletedEventIds.Count);
+            Assert.Contains("evt-shared-1", batchRes.DeletedEventIds);
+            Assert.Contains("evt-shared-img", batchRes.DeletedEventIds);
+            Assert.Single(batchRes.OrphanedImagePaths);
+            Assert.Equal("/tmp/img-orphan.png", batchRes.OrphanedImagePaths[0]);
+
+            Assert.Equal(1, db.GetUnpinnedCount());
+            Assert.Equal(2, db.GetTotalCount());
+
+            // ClearUnpinnedWithIds returns remaining unpinned IDs and preserves pinned item
+            var clearRes = db.ClearUnpinnedWithIds();
+            Assert.Equal(["evt-other-room"], clearRes.DeletedEventIds);
+            Assert.Equal(1, clearRes.KeptPinnedCount);
+            Assert.Equal(0, db.GetUnpinnedCount());
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private static string FindRepoFile(string relativePath)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

@@ -14,8 +14,8 @@ android {
         targetSdk = 35
         val envVerCode = System.getenv("CLIPSYNC_VERSION_CODE")?.trim()?.toIntOrNull()
         val envVerName = System.getenv("CLIPSYNC_VERSION_NAME")?.trim()?.trimStart('v', 'V')
-        versionCode = envVerCode ?: 20217
-        versionName = if (!envVerName.isNullOrBlank()) envVerName else "2.2.17"
+        versionCode = envVerCode ?: 20218
+        versionName = if (!envVerName.isNullOrBlank()) envVerName else "2.2.18"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

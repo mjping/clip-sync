@@ -54,6 +54,7 @@ import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.SavedRoom
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.databinding.ActivityMainBinding
+import com.clipsync.app.databinding.BottomSheetClearHistoryBinding
 import com.clipsync.app.databinding.BottomSheetConfirmBinding
 import com.clipsync.app.databinding.BottomSheetCreateRoomBinding
 import com.clipsync.app.databinding.BottomSheetDeleteFileTransferBinding
@@ -279,8 +280,9 @@ class MainActivity : AppCompatActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) return
         // Foreground fallback: if background clipboard monitor is not active, check clipboard once when returning to app
+        // Even when sync is paused, capture locally so local clipboard history continues working.
         val cfg = app.configStore.current
-        if (!app.backgroundMonitor.status.value.active && cfg.syncEnabled && cfg.syncKey.isNotBlank()) {
+        if (!app.backgroundMonitor.status.value.active && cfg.syncKey.isNotBlank()) {
             val snapshot = app.clipboardController.captureForegroundSnapshot() ?: return
             foregroundClipReadJob?.cancel()
             foregroundClipReadJob = lifecycleScope.launch {
@@ -883,10 +885,20 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnClearHistory.setOnClickListener {
             lifecycleScope.launch {
-                val keptPinned = withContext(Dispatchers.IO) { app.historyStore.clear() }
-                if (keptPinned > 0) {
-                    Toast.makeText(this@MainActivity, "已清空未置顶记录（保留 $keptPinned 条置顶）", Toast.LENGTH_SHORT).show()
+                val (unpinnedCount, totalCount) = withContext(Dispatchers.IO) {
+                    Pair(app.historyStore.getUnpinnedCount(), app.historyStore.getTotalCount())
                 }
+                if (isFinishing || isDestroyed) return@launch
+                if (unpinnedCount <= 0) {
+                    val emptyMsg = if (totalCount > 0) {
+                        "当前没有可清空的未置顶记录（共有 $totalCount 条置顶）"
+                    } else {
+                        "剪贴板历史已经是空的"
+                    }
+                    Toast.makeText(this@MainActivity, emptyMsg, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                showClearHistoryBottomSheet(unpinnedCount, (totalCount - unpinnedCount).coerceAtLeast(0))
             }
         }
 
@@ -1714,6 +1726,41 @@ class MainActivity : AppCompatActivity() {
         applyFilterChipStyle(binding.chipRetention7d, selectedRetentionHours == 168)
         applyFilterChipStyle(binding.chipRetention30d, selectedRetentionHours == 720)
         applyFilterChipStyle(binding.chipRetentionForever, selectedRetentionHours == 0)
+    }
+
+    private fun showClearHistoryBottomSheet(unpinnedCount: Int, pinnedCount: Int) {
+        val sheetBinding = BottomSheetClearHistoryBinding.inflate(layoutInflater)
+        val dialog = createCeramicBottomSheet(sheetBinding.root)
+
+        sheetBinding.tvClearHistorySubtitle.text = if (pinnedCount > 0) {
+            "将清空本机 $unpinnedCount 条未置顶记录（保留 $pinnedCount 条已置顶）"
+        } else {
+            "将清空本机 $unpinnedCount 条剪贴板记录及关联缓存图片"
+        }
+        sheetBinding.cbClearHistorySyncPeers.isChecked = true
+        sheetBinding.layoutClearHistorySyncOption.setOnClickListener {
+            sheetBinding.cbClearHistorySyncPeers.isChecked = !sheetBinding.cbClearHistorySyncPeers.isChecked
+        }
+        sheetBinding.btnClearHistoryCancel.setOnClickListener { dialog.dismiss() }
+        sheetBinding.btnClearHistoryConfirm.setOnClickListener {
+            val syncToPeers = sheetBinding.cbClearHistorySyncPeers.isChecked
+            dialog.dismiss()
+            lifecycleScope.launch {
+                val (_, keptPinned, broadcasted) = withContext(Dispatchers.IO) {
+                    app.syncEngine.clearUnpinnedHistorySuspend(syncToPeers)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                val msg = when {
+                    broadcasted && keptPinned > 0 -> "已清空未置顶记录并同步至同房在线设备（保留 $keptPinned 条置顶）"
+                    broadcasted -> "已清空剪贴板历史并同步移除同房在线设备对应记录"
+                    keptPinned > 0 -> "已清空未置顶记录（保留 $keptPinned 条置顶）"
+                    else -> "已清空剪贴板历史与缓存图片"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        dialog.show()
     }
 
     private fun showCreateRoomDialog() {
