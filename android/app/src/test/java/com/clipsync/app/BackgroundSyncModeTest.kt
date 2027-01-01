@@ -1,9 +1,12 @@
 package com.clipsync.app
 
 import com.clipsync.app.clipboard.AdbCommandBuilder
+import com.clipsync.app.clipboard.AdbDaemonStatus
 import com.clipsync.app.clipboard.BackgroundClipboardMonitorManager
 import com.clipsync.app.clipboard.BackgroundSyncMode
 import com.clipsync.app.clipboard.ModeSwitchDecision
+import com.clipsync.app.clipboard.MonitorBadgeLevel
+import com.clipsync.app.clipboard.ShizukuStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -179,5 +182,57 @@ class BackgroundSyncModeTest {
                 shizukuGranted = false
             )
         )
+    }
+
+    @Test
+    fun wirelessOutdatedDaemonSnapshotDisablesButtonWhileUpdating() {
+        val idleShizuku = ShizukuStatus(
+            installed = false,
+            binderAlive = false,
+            permissionGranted = false,
+            monitorActive = false,
+            message = ""
+        )
+        val outdatedDaemon = AdbDaemonStatus(
+            wirelessAdbPaired = true,
+            daemonAlive = true,
+            monitorActive = true,
+            daemonUid = 2000,
+            daemonPid = 1234,
+            daemonVersionCode = BuildConfig.VERSION_CODE - 1,
+            launchSource = "wireless_adb",
+            message = "running"
+        )
+
+        val idleSnap = BackgroundClipboardMonitorManager.buildSingleModeStatus(
+            mode = BackgroundSyncMode.WIRELESS_ADB,
+            sh = idleShizuku,
+            daemon = outdatedDaemon,
+            pairingSearching = false,
+            pairingStatusMsg = "",
+            wirelessActivating = false,
+            wirelessSupported = true
+        )
+        assertTrue(idleSnap.active)
+        assertFalse(idleSnap.connecting)
+        assertTrue(idleSnap.daemonOutdated)
+        assertEquals("已开启", idleSnap.badgeText)
+        assertEquals("更新后台服务", idleSnap.primaryActionText)
+
+        val updatingSnap = BackgroundClipboardMonitorManager.buildSingleModeStatus(
+            mode = BackgroundSyncMode.WIRELESS_ADB,
+            sh = idleShizuku,
+            daemon = outdatedDaemon,
+            pairingSearching = false,
+            pairingStatusMsg = "",
+            wirelessActivating = true,
+            wirelessSupported = true
+        )
+        assertTrue("更新期间应保持后台监听运行状态不中断", updatingSnap.active)
+        assertTrue("更新期间必须置 connecting=true 以禁用主按钮防重复点击", updatingSnap.connecting)
+        assertTrue(updatingSnap.daemonOutdated)
+        assertEquals("更新中", updatingSnap.badgeText)
+        assertEquals(MonitorBadgeLevel.WARNING, updatingSnap.badgeLevel)
+        assertEquals("更新中...", updatingSnap.primaryActionText)
     }
 }

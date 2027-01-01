@@ -45,6 +45,7 @@ import com.clipsync.app.clipboard.BackgroundSyncMode
 import com.clipsync.app.clipboard.LocalCapturedClip
 import com.clipsync.app.clipboard.MonitorBadgeLevel
 import com.clipsync.app.clipboard.ShizukuClipboardBridge
+import com.clipsync.app.clipboard.WirelessAdbActivationInProgressException
 import com.clipsync.app.clipboard.WirelessAdbPairingRequiredException
 import com.clipsync.app.crypto.ClipboardPayload
 import com.clipsync.app.crypto.SyncCrypto
@@ -3017,6 +3018,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleMonitorPrimaryActionClick() {
         val mon = app.backgroundMonitor.status.value
+        if (mon.connecting && !mon.pairingSearching) {
+            return
+        }
         if (mon.selectedModeActive && !mon.daemonOutdated) {
             Toast.makeText(this, "后台无感同步已开启（${mon.mode.displayName}）", Toast.LENGTH_SHORT).show()
             return
@@ -3211,14 +3215,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun activateWirelessAdbWithFeedback(explicitHost: String? = null, explicitPort: Int? = null) {
+        if (app.backgroundMonitor.isWirelessActivating) {
+            return
+        }
+        val wasUpdatingOutdated = app.backgroundMonitor.status.value.daemonOutdated
+        binding.btnMonitorAction.isEnabled = false
+        binding.btnMonitorAction.alpha = 0.55f
         lifecycleScope.launch {
             val res = app.backgroundMonitor.activateWirelessAdb(
                 explicitHost = explicitHost,
                 explicitPort = explicitPort
             )
             res.onSuccess {
-                Toast.makeText(this@MainActivity, "后台无感同步已开启（内置无线调试）", Toast.LENGTH_SHORT).show()
+                val msg = if (wasUpdatingOutdated) {
+                    "后台无感同步服务已更新"
+                } else {
+                    "后台无感同步已开启（内置无线调试）"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
+                if (err is WirelessAdbActivationInProgressException) {
+                    return@onFailure
+                }
                 if (err is WirelessAdbPairingRequiredException) {
                     Toast.makeText(this@MainActivity, err.message ?: "需要重新配对无线调试", Toast.LENGTH_LONG).show()
                     showWirelessAdbGuideBottomSheet()
@@ -3291,14 +3309,32 @@ class MainActivity : AppCompatActivity() {
 
         sheetBinding.tvPcUsbCommand.text = cmd
         sheetBinding.btnPcUsbCopyCmd.setOnClickListener {
-            app.clipboardController.copyFromHistoryLocally(
-                ProtocolConstants.KIND_TEXT,
-                ProtocolConstants.MIME_TEXT_PLAIN,
-                cmd,
-                null,
-                null
-            )
-            Toast.makeText(this, "已复制手动 ADB 激活命令", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch {
+                val copied = app.clipboardController.copyFromHistoryLocallySuspend(
+                    ProtocolConstants.KIND_TEXT,
+                    ProtocolConstants.MIME_TEXT_PLAIN,
+                    cmd,
+                    null,
+                    null
+                )
+                val captured = withContext(Dispatchers.IO) {
+                    val encoded = ClipboardPayload.encodeTextContent(cmd, null, null)
+                    LocalCapturedClip(
+                        kind = ProtocolConstants.KIND_TEXT,
+                        mime = encoded.mime,
+                        data = encoded.data,
+                        sha256Hex = SyncCrypto.sha256Hex(encoded.data),
+                        text = cmd
+                    )
+                }
+                val published = app.syncEngine.publishLocalCapture(captured)
+                val msg = when {
+                    published && app.configStore.current.syncEnabled -> "已复制手动 ADB 激活命令并同步到电脑"
+                    copied -> "已复制手动 ADB 激活命令"
+                    else -> "复制失败，请长按上方命令手动复制"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
         }
         sheetBinding.btnPcUsbOpenDev.setOnClickListener {
             dialog.dismiss()

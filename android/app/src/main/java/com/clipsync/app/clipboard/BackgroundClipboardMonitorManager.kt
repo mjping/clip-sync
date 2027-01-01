@@ -73,6 +73,12 @@ data class BackgroundMonitorStatus(
 )
 
 /**
+ * 无线调试启动或更新流程正在进行中时拒绝并发重入的标记异常。
+ */
+class WirelessAdbActivationInProgressException :
+    IllegalStateException("无线调试后台服务正在启动或更新中，请稍候")
+
+/**
  * Single orchestrator for all Android background clipboard sync backends:
  * - WIRELESS_ADB (default recommended on Android 11+, zero Shizuku dependency)
  * - PC_ADB (compatible with Android 10-15, shares standalone PrivilegedClipboardDaemon)
@@ -87,6 +93,7 @@ class BackgroundClipboardMonitorManager(
     private val tag = "BgMonitorMgr"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val started = AtomicBoolean(false)
+    private val wirelessActionInFlight = AtomicBoolean(false)
     private val activatingWireless = MutableStateFlow(false)
     private val previewMode = MutableStateFlow<BackgroundSyncMode?>(null)
     private val pendingShizukuSwitch = AtomicBoolean(false)
@@ -94,6 +101,10 @@ class BackgroundClipboardMonitorManager(
 
     /** 后台无感同步接入方式实际切换成功事件（不含启动初始化与未就绪页签预览）。 */
     val modeSwitchedEvents: SharedFlow<ModeSwitchEvent> = _modeSwitchedEvents.asSharedFlow()
+
+    /** 当前是否正在执行无线调试配对/启动/更新流程（供 UI 同步防连点）。 */
+    val isWirelessActivating: Boolean
+        get() = wirelessActionInFlight.get() || activatingWireless.value
 
     companion object {
         /**
@@ -126,6 +137,218 @@ class BackgroundClipboardMonitorManager(
                     } else {
                         ModeSwitchDecision.PREVIEW_ONLY
                     }
+                }
+            }
+        }
+
+        internal fun buildSingleModeStatus(
+            mode: BackgroundSyncMode,
+            sh: ShizukuStatus,
+            daemon: AdbDaemonStatus,
+            pairingSearching: Boolean,
+            pairingStatusMsg: String,
+            wirelessActivating: Boolean,
+            wirelessSupported: Boolean = BackgroundSyncMode.isWirelessAdbSupported()
+        ): BackgroundMonitorStatus {
+            val daemonActive = daemon.daemonAlive && daemon.monitorActive
+
+            return when (mode) {
+                BackgroundSyncMode.WIRELESS_ADB -> {
+                    when {
+                        !wirelessSupported -> BackgroundMonitorStatus(
+                            mode = mode,
+                            active = false,
+                            connecting = false,
+                            badgeText = "不支持",
+                            badgeLevel = MonitorBadgeLevel.NEUTRAL,
+                            detailText = "当前系统为 Android 10，不支持系统无线调试；请在上方选择「电脑 USB」或「Shizuku」",
+                            primaryActionText = "切换至电脑 USB",
+                            shizukuInstalled = sh.installed,
+                            shizukuRunning = sh.binderAlive,
+                            shizukuGranted = sh.permissionGranted,
+                            wirelessAdbSupported = false,
+                            wirelessAdbPaired = daemon.wirelessAdbPaired,
+                            daemonAlive = daemon.daemonAlive,
+                            pairingSearching = false
+                        )
+                        daemonActive -> {
+                            val updatingDaemon = daemon.isVersionOutdated && wirelessActivating
+                            BackgroundMonitorStatus(
+                                mode = mode,
+                                active = true,
+                                connecting = updatingDaemon,
+                                badgeText = if (updatingDaemon) "更新中" else "已开启",
+                                badgeLevel = if (updatingDaemon) MonitorBadgeLevel.WARNING else MonitorBadgeLevel.ACTIVE,
+                                detailText = when {
+                                    updatingDaemon -> "正在通过内置无线调试更新后台剪贴板服务..."
+                                    daemon.isVersionOutdated -> "已通过内置无线调试运行中（后台服务版本较旧，点击下方按钮更新以生效最新修复）"
+                                    else -> "已通过内置无线调试开启，手机在任何应用复制都会自动同步到电脑"
+                                },
+                                primaryActionText = when {
+                                    updatingDaemon -> "更新中..."
+                                    daemon.isVersionOutdated -> "更新后台服务"
+                                    else -> null
+                                },
+                                shizukuInstalled = sh.installed,
+                                shizukuRunning = sh.binderAlive,
+                                shizukuGranted = sh.permissionGranted,
+                                wirelessAdbSupported = true,
+                                wirelessAdbPaired = true,
+                                daemonAlive = true,
+                                pairingSearching = false,
+                                activeUid = daemon.daemonUid,
+                                daemonOutdated = daemon.isVersionOutdated
+                            )
+                        }
+                        wirelessActivating -> BackgroundMonitorStatus(
+                            mode = mode,
+                            active = false,
+                            connecting = true,
+                            badgeText = "连接中",
+                            badgeLevel = MonitorBadgeLevel.WARNING,
+                            detailText = "正在通过内置无线调试启动后台剪贴板服务...",
+                            primaryActionText = "启动中...",
+                            shizukuInstalled = sh.installed,
+                            shizukuRunning = sh.binderAlive,
+                            shizukuGranted = sh.permissionGranted,
+                            wirelessAdbSupported = true,
+                            wirelessAdbPaired = daemon.wirelessAdbPaired,
+                            daemonAlive = daemon.daemonAlive,
+                            pairingSearching = pairingSearching
+                        )
+                        pairingSearching -> BackgroundMonitorStatus(
+                            mode = mode,
+                            active = false,
+                            connecting = true,
+                            badgeText = "配对中",
+                            badgeLevel = MonitorBadgeLevel.WARNING,
+                            detailText = pairingStatusMsg.ifBlank { "正在搜索无线调试配对服务，请打开系统「无线调试 → 使用配对码配对设备」" },
+                            primaryActionText = "查看配对步骤",
+                            shizukuInstalled = sh.installed,
+                            shizukuRunning = sh.binderAlive,
+                            shizukuGranted = sh.permissionGranted,
+                            wirelessAdbSupported = true,
+                            wirelessAdbPaired = daemon.wirelessAdbPaired,
+                            daemonAlive = daemon.daemonAlive,
+                            pairingSearching = true
+                        )
+                        daemon.wirelessAdbPaired -> BackgroundMonitorStatus(
+                            mode = mode,
+                            active = false,
+                            connecting = false,
+                            badgeText = "待启动",
+                            badgeLevel = MonitorBadgeLevel.WARNING,
+                            detailText = "已完成配对（免装 Shizuku），开启系统「无线调试」后点下方按钮即可一键恢复后台自动同步",
+                            primaryActionText = "一键启动后台同步",
+                            shizukuInstalled = sh.installed,
+                            shizukuRunning = sh.binderAlive,
+                            shizukuGranted = sh.permissionGranted,
+                            wirelessAdbSupported = true,
+                            wirelessAdbPaired = true,
+                            daemonAlive = false,
+                            pairingSearching = false
+                        )
+                        else -> BackgroundMonitorStatus(
+                            mode = mode,
+                            active = false,
+                            connecting = false,
+                            badgeText = "未开启",
+                            badgeLevel = MonitorBadgeLevel.NEUTRAL,
+                            detailText = "无需安装 Shizuku，使用手机自带「无线调试」配对一次即可实现后台无感自动同步",
+                            primaryActionText = "配对并开启",
+                            shizukuInstalled = sh.installed,
+                            shizukuRunning = sh.binderAlive,
+                            shizukuGranted = sh.permissionGranted,
+                            wirelessAdbSupported = true,
+                            wirelessAdbPaired = false,
+                            daemonAlive = false,
+                            pairingSearching = false
+                        )
+                    }
+                }
+
+                BackgroundSyncMode.PC_ADB -> {
+                    if (daemonActive) {
+                        BackgroundMonitorStatus(
+                            mode = mode,
+                            active = true,
+                            connecting = false,
+                            badgeText = "已开启",
+                            badgeLevel = MonitorBadgeLevel.ACTIVE,
+                            detailText = if (daemon.isVersionOutdated) {
+                                "已通过电脑 USB 运行中（后台服务版本较旧，建议在电脑端重新点击「USB 一键激活」以生效最新修复）"
+                            } else {
+                                "已通过电脑 USB 开启，手机在任何应用复制都会自动同步到电脑（现在可拔掉数据线）"
+                            },
+                            primaryActionText = if (daemon.isVersionOutdated) "查看重新激活步骤" else null,
+                            shizukuInstalled = sh.installed,
+                            shizukuRunning = sh.binderAlive,
+                            shizukuGranted = sh.permissionGranted,
+                            wirelessAdbSupported = wirelessSupported,
+                            wirelessAdbPaired = daemon.wirelessAdbPaired,
+                            daemonAlive = true,
+                            pairingSearching = false,
+                            activeUid = daemon.daemonUid,
+                            daemonOutdated = daemon.isVersionOutdated
+                        )
+                    } else {
+                        BackgroundMonitorStatus(
+                            mode = mode,
+                            active = false,
+                            connecting = false,
+                            badgeText = "待激活",
+                            badgeLevel = MonitorBadgeLevel.NEUTRAL,
+                            detailText = "免装 Shizuku，兼容 Android 10~15；用数据线连电脑，在电脑端 ClipSync 点「USB 一键激活」即可开启",
+                            primaryActionText = "查看电脑 USB 激活步骤",
+                            shizukuInstalled = sh.installed,
+                            shizukuRunning = sh.binderAlive,
+                            shizukuGranted = sh.permissionGranted,
+                            wirelessAdbSupported = wirelessSupported,
+                            wirelessAdbPaired = daemon.wirelessAdbPaired,
+                            daemonAlive = false,
+                            pairingSearching = false
+                        )
+                    }
+                }
+
+                BackgroundSyncMode.SHIZUKU -> {
+                    val (badgeText, badgeLevel) = when {
+                        sh.monitorActive -> "已开启" to MonitorBadgeLevel.ACTIVE
+                        sh.binderAlive && !sh.permissionGranted -> "待授权" to MonitorBadgeLevel.WARNING
+                        sh.binderAlive -> "连接中" to MonitorBadgeLevel.WARNING
+                        sh.installed -> "未启动" to MonitorBadgeLevel.WARNING
+                        else -> "未安装" to MonitorBadgeLevel.NEUTRAL
+                    }
+                    val detail = when {
+                        sh.monitorActive -> "已通过 Shizuku 开启，手机在任何应用复制都会自动同步到电脑"
+                        sh.binderAlive && !sh.permissionGranted -> "Shizuku 已运行，点击下方按钮授权即可开启手机后台自动同步"
+                        sh.binderAlive -> sh.message
+                        sh.installed -> "已安装 Shizuku，启动服务后即可开启手机后台自动同步"
+                        else -> "暂未检测到 Shizuku，可下载安装或点击下方切换为「内置无线调试」免装使用"
+                    }
+                    val actionText = when {
+                        sh.monitorActive -> null
+                        !sh.installed -> "安装或切换方式"
+                        !sh.binderAlive -> "启动 Shizuku 并开启"
+                        !sh.permissionGranted -> "授权开启后台无感同步"
+                        else -> "重新连接"
+                    }
+                    BackgroundMonitorStatus(
+                        mode = mode,
+                        active = sh.monitorActive,
+                        connecting = sh.binderAlive && sh.permissionGranted && !sh.monitorActive,
+                        badgeText = badgeText,
+                        badgeLevel = badgeLevel,
+                        detailText = detail,
+                        primaryActionText = actionText,
+                        shizukuInstalled = sh.installed,
+                        shizukuRunning = sh.binderAlive,
+                        shizukuGranted = sh.permissionGranted,
+                        wirelessAdbSupported = wirelessSupported,
+                        wirelessAdbPaired = daemon.wirelessAdbPaired,
+                        daemonAlive = daemon.daemonAlive,
+                        pairingSearching = false
+                    )
                 }
             }
         }
@@ -395,49 +618,22 @@ class BackgroundClipboardMonitorManager(
         if (!BackgroundSyncMode.isWirelessAdbSupported()) {
             return Result.failure(IllegalStateException("Android 10 不支持内置无线调试，请切换为电脑 ADB 或 Shizuku"))
         }
+        if (!wirelessActionInFlight.compareAndSet(false, true)) {
+            return Result.failure(WirelessAdbActivationInProgressException())
+        }
 
         if (configStore.current.backgroundSyncMode != BackgroundSyncMode.WIRELESS_ADB) {
             selectMode(BackgroundSyncMode.WIRELESS_ADB)
         }
 
         activatingWireless.value = true
+        emitSnapshotNow()
         try {
-            // Fast path: daemon still alive from before an app restart AND matches current app version
-            if (adbDaemonBridge.trySilentReattach(timeoutMs = 1_500L) &&
-                adbDaemonBridge.isDaemonVersionCurrent()
-            ) {
-                return Result.success(Unit)
-            }
-
-            val waiter = adbDaemonBridge.beginAwaitAttach()
-            val launchRes = adbConnectionManager.connectAndLaunchDaemon(
-                explicitHost = explicitHost,
-                explicitPort = explicitPort
-            )
-            if (launchRes.isFailure) {
-                val err = launchRes.exceptionOrNull()
-                if (err is WirelessAdbPairingRequiredException) {
-                    adbDaemonBridge.setWirelessAdbPaired(false)
-                }
-                return Result.failure(err ?: IllegalStateException("无线调试连接失败"))
-            }
-
-            adbDaemonBridge.setWirelessAdbPaired(true)
-            val attached = withTimeoutOrNull(4_000L) { waiter.await() } == true
-            if (attached || adbDaemonBridge.isDaemonBinderAlive()) {
-                return Result.success(Unit)
-            }
-
-            // One extra doorbell recheck in case Binder arrived just after command finished
-            if (adbDaemonBridge.trySilentReattach(timeoutMs = 1_500L)) {
-                return Result.success(Unit)
-            }
-
-            return Result.failure(
-                IllegalStateException("已执行启动命令但未收到后台服务回报，请确认「允许后台运行」后重试")
-            )
+            return activateWirelessAdbInternal(explicitHost, explicitPort)
         } finally {
             activatingWireless.value = false
+            emitSnapshotNow()
+            wirelessActionInFlight.set(false)
         }
     }
 
@@ -449,12 +645,16 @@ class BackgroundClipboardMonitorManager(
         if (!BackgroundSyncMode.isWirelessAdbSupported()) {
             return Result.failure(IllegalStateException("Android 10 不支持内置无线调试"))
         }
+        if (!wirelessActionInFlight.compareAndSet(false, true)) {
+            return Result.failure(WirelessAdbActivationInProgressException())
+        }
 
         if (configStore.current.backgroundSyncMode != BackgroundSyncMode.WIRELESS_ADB) {
             selectMode(BackgroundSyncMode.WIRELESS_ADB)
         }
 
         activatingWireless.value = true
+        emitSnapshotNow()
         try {
             val pairRes = adbConnectionManager.pairDevice(host, port, pairingCode)
             if (pairRes.isFailure) {
@@ -463,11 +663,64 @@ class BackgroundClipboardMonitorManager(
             adbDaemonBridge.setWirelessAdbPaired(true)
             // Brief settle window so system adbd finishes transitioning after pairing
             delay(450L)
+            return activateWirelessAdbInternal()
         } finally {
             activatingWireless.value = false
+            emitSnapshotNow()
+            wirelessActionInFlight.set(false)
+        }
+    }
+
+    private suspend fun activateWirelessAdbInternal(
+        explicitHost: String? = null,
+        explicitPort: Int? = null
+    ): Result<Unit> {
+        val updatingOutdated = adbDaemonBridge.status.value.isVersionOutdated
+
+        // Fast path: daemon still alive from before an app restart AND matches current app version
+        if (!updatingOutdated &&
+            adbDaemonBridge.trySilentReattach(timeoutMs = 1_500L) &&
+            adbDaemonBridge.isDaemonVersionCurrent()
+        ) {
+            return Result.success(Unit)
         }
 
-        return activateWirelessAdb()
+        val waiter = adbDaemonBridge.beginAwaitAttach(requireCurrentVersion = updatingOutdated)
+        val launchRes = adbConnectionManager.connectAndLaunchDaemon(
+            explicitHost = explicitHost,
+            explicitPort = explicitPort
+        )
+        if (launchRes.isFailure) {
+            val err = launchRes.exceptionOrNull()
+            if (err is WirelessAdbPairingRequiredException) {
+                adbDaemonBridge.setWirelessAdbPaired(false)
+            }
+            return Result.failure(err ?: IllegalStateException("无线调试连接失败"))
+        }
+
+        adbDaemonBridge.setWirelessAdbPaired(true)
+        val attached = withTimeoutOrNull(4_000L) { waiter.await() } == true
+        if (updatingOutdated) {
+            if (adbDaemonBridge.isDaemonVersionCurrent()) {
+                return Result.success(Unit)
+            }
+            return Result.failure(
+                IllegalStateException("已执行更新命令但尚未切换到新版后台服务，请确认「允许后台运行」后重试")
+            )
+        }
+
+        if (attached || adbDaemonBridge.isDaemonBinderAlive()) {
+            return Result.success(Unit)
+        }
+
+        // One extra doorbell recheck in case Binder arrived just after command finished
+        if (adbDaemonBridge.trySilentReattach(timeoutMs = 1_500L)) {
+            return Result.success(Unit)
+        }
+
+        return Result.failure(
+            IllegalStateException("已执行启动命令但未收到后台服务回报，请确认「允许后台运行」后重试")
+        )
     }
 
     fun getPcAdbCommand(): String =
@@ -535,13 +788,14 @@ class BackgroundClipboardMonitorManager(
             else -> null
         }
 
-        val base = buildSingleModeSnapshot(
+        val base = buildSingleModeStatus(
             mode = viewedMode,
             sh = sh,
             daemon = daemon,
             pairingSearching = pairingSearching,
             pairingStatusMsg = pairingStatusMsg,
-            wirelessActivating = wirelessActivating
+            wirelessActivating = wirelessActivating,
+            wirelessSupported = BackgroundSyncMode.isWirelessAdbSupported()
         )
 
         if (runningMode != null && !base.active) {
@@ -567,210 +821,5 @@ class BackgroundClipboardMonitorManager(
             selectedModeActive = base.active,
             daemonOutdated = daemonActive && daemon.isVersionOutdated
         )
-    }
-
-    private fun buildSingleModeSnapshot(
-        mode: BackgroundSyncMode,
-        sh: ShizukuStatus,
-        daemon: AdbDaemonStatus,
-        pairingSearching: Boolean,
-        pairingStatusMsg: String,
-        wirelessActivating: Boolean
-    ): BackgroundMonitorStatus {
-        val wirelessSupported = BackgroundSyncMode.isWirelessAdbSupported()
-        val daemonActive = daemon.daemonAlive && daemon.monitorActive
-
-        return when (mode) {
-            BackgroundSyncMode.WIRELESS_ADB -> {
-                when {
-                    !wirelessSupported -> BackgroundMonitorStatus(
-                        mode = mode,
-                        active = false,
-                        connecting = false,
-                        badgeText = "不支持",
-                        badgeLevel = MonitorBadgeLevel.NEUTRAL,
-                        detailText = "当前系统为 Android 10，不支持系统无线调试；请在上方选择「电脑 USB」或「Shizuku」",
-                        primaryActionText = "切换至电脑 USB",
-                        shizukuInstalled = sh.installed,
-                        shizukuRunning = sh.binderAlive,
-                        shizukuGranted = sh.permissionGranted,
-                        wirelessAdbSupported = false,
-                        wirelessAdbPaired = daemon.wirelessAdbPaired,
-                        daemonAlive = daemon.daemonAlive,
-                        pairingSearching = false
-                    )
-                    daemonActive -> BackgroundMonitorStatus(
-                        mode = mode,
-                        active = true,
-                        connecting = false,
-                        badgeText = "已开启",
-                        badgeLevel = MonitorBadgeLevel.ACTIVE,
-                        detailText = if (daemon.isVersionOutdated) {
-                            "已通过内置无线调试运行中（后台服务版本较旧，点击下方按钮更新以生效最新修复）"
-                        } else {
-                            "已通过内置无线调试开启，手机在任何应用复制都会自动同步到电脑"
-                        },
-                        primaryActionText = if (daemon.isVersionOutdated) "更新后台服务" else null,
-                        shizukuInstalled = sh.installed,
-                        shizukuRunning = sh.binderAlive,
-                        shizukuGranted = sh.permissionGranted,
-                        wirelessAdbSupported = true,
-                        wirelessAdbPaired = true,
-                        daemonAlive = true,
-                        pairingSearching = false,
-                        activeUid = daemon.daemonUid,
-                        daemonOutdated = daemon.isVersionOutdated
-                    )
-                    wirelessActivating -> BackgroundMonitorStatus(
-                        mode = mode,
-                        active = false,
-                        connecting = true,
-                        badgeText = "连接中",
-                        badgeLevel = MonitorBadgeLevel.WARNING,
-                        detailText = "正在通过内置无线调试启动后台剪贴板服务...",
-                        primaryActionText = "启动中...",
-                        shizukuInstalled = sh.installed,
-                        shizukuRunning = sh.binderAlive,
-                        shizukuGranted = sh.permissionGranted,
-                        wirelessAdbSupported = true,
-                        wirelessAdbPaired = daemon.wirelessAdbPaired,
-                        daemonAlive = daemon.daemonAlive,
-                        pairingSearching = pairingSearching
-                    )
-                    pairingSearching -> BackgroundMonitorStatus(
-                        mode = mode,
-                        active = false,
-                        connecting = true,
-                        badgeText = "配对中",
-                        badgeLevel = MonitorBadgeLevel.WARNING,
-                        detailText = pairingStatusMsg.ifBlank { "正在搜索无线调试配对服务，请打开系统「无线调试 → 使用配对码配对设备」" },
-                        primaryActionText = "查看配对步骤",
-                        shizukuInstalled = sh.installed,
-                        shizukuRunning = sh.binderAlive,
-                        shizukuGranted = sh.permissionGranted,
-                        wirelessAdbSupported = true,
-                        wirelessAdbPaired = daemon.wirelessAdbPaired,
-                        daemonAlive = daemon.daemonAlive,
-                        pairingSearching = true
-                    )
-                    daemon.wirelessAdbPaired -> BackgroundMonitorStatus(
-                        mode = mode,
-                        active = false,
-                        connecting = false,
-                        badgeText = "待启动",
-                        badgeLevel = MonitorBadgeLevel.WARNING,
-                        detailText = "已完成配对（免装 Shizuku），开启系统「无线调试」后点下方按钮即可一键恢复后台自动同步",
-                        primaryActionText = "一键启动后台同步",
-                        shizukuInstalled = sh.installed,
-                        shizukuRunning = sh.binderAlive,
-                        shizukuGranted = sh.permissionGranted,
-                        wirelessAdbSupported = true,
-                        wirelessAdbPaired = true,
-                        daemonAlive = false,
-                        pairingSearching = false
-                    )
-                    else -> BackgroundMonitorStatus(
-                        mode = mode,
-                        active = false,
-                        connecting = false,
-                        badgeText = "未开启",
-                        badgeLevel = MonitorBadgeLevel.NEUTRAL,
-                        detailText = "无需安装 Shizuku，使用手机自带「无线调试」配对一次即可实现后台无感自动同步",
-                        primaryActionText = "配对并开启",
-                        shizukuInstalled = sh.installed,
-                        shizukuRunning = sh.binderAlive,
-                        shizukuGranted = sh.permissionGranted,
-                        wirelessAdbSupported = true,
-                        wirelessAdbPaired = false,
-                        daemonAlive = false,
-                        pairingSearching = false
-                    )
-                }
-            }
-
-            BackgroundSyncMode.PC_ADB -> {
-                if (daemonActive) {
-                    BackgroundMonitorStatus(
-                        mode = mode,
-                        active = true,
-                        connecting = false,
-                        badgeText = "已开启",
-                        badgeLevel = MonitorBadgeLevel.ACTIVE,
-                        detailText = if (daemon.isVersionOutdated) {
-                            "已通过电脑 USB 运行中（后台服务版本较旧，建议在电脑端重新点击「USB 一键激活」以生效最新修复）"
-                        } else {
-                            "已通过电脑 USB 开启，手机在任何应用复制都会自动同步到电脑（现在可拔掉数据线）"
-                        },
-                        primaryActionText = if (daemon.isVersionOutdated) "查看重新激活步骤" else null,
-                        shizukuInstalled = sh.installed,
-                        shizukuRunning = sh.binderAlive,
-                        shizukuGranted = sh.permissionGranted,
-                        wirelessAdbSupported = wirelessSupported,
-                        wirelessAdbPaired = daemon.wirelessAdbPaired,
-                        daemonAlive = true,
-                        pairingSearching = false,
-                        activeUid = daemon.daemonUid,
-                        daemonOutdated = daemon.isVersionOutdated
-                    )
-                } else {
-                    BackgroundMonitorStatus(
-                        mode = mode,
-                        active = false,
-                        connecting = false,
-                        badgeText = "待激活",
-                        badgeLevel = MonitorBadgeLevel.NEUTRAL,
-                        detailText = "免装 Shizuku，兼容 Android 10~15；用数据线连电脑，在电脑端 ClipSync 点「USB 一键激活」即可开启",
-                        primaryActionText = "查看电脑 USB 激活步骤",
-                        shizukuInstalled = sh.installed,
-                        shizukuRunning = sh.binderAlive,
-                        shizukuGranted = sh.permissionGranted,
-                        wirelessAdbSupported = wirelessSupported,
-                        wirelessAdbPaired = daemon.wirelessAdbPaired,
-                        daemonAlive = false,
-                        pairingSearching = false
-                    )
-                }
-            }
-
-            BackgroundSyncMode.SHIZUKU -> {
-                val (badgeText, badgeLevel) = when {
-                    sh.monitorActive -> "已开启" to MonitorBadgeLevel.ACTIVE
-                    sh.binderAlive && !sh.permissionGranted -> "待授权" to MonitorBadgeLevel.WARNING
-                    sh.binderAlive -> "连接中" to MonitorBadgeLevel.WARNING
-                    sh.installed -> "未启动" to MonitorBadgeLevel.WARNING
-                    else -> "未安装" to MonitorBadgeLevel.NEUTRAL
-                }
-                val detail = when {
-                    sh.monitorActive -> "已通过 Shizuku 开启，手机在任何应用复制都会自动同步到电脑"
-                    sh.binderAlive && !sh.permissionGranted -> "Shizuku 已运行，点击下方按钮授权即可开启手机后台自动同步"
-                    sh.binderAlive -> sh.message
-                    sh.installed -> "已安装 Shizuku，启动服务后即可开启手机后台自动同步"
-                    else -> "暂未检测到 Shizuku，可下载安装或点击下方切换为「内置无线调试」免装使用"
-                }
-                val actionText = when {
-                    sh.monitorActive -> null
-                    !sh.installed -> "安装或切换方式"
-                    !sh.binderAlive -> "启动 Shizuku 并开启"
-                    !sh.permissionGranted -> "授权开启后台无感同步"
-                    else -> "重新连接"
-                }
-                BackgroundMonitorStatus(
-                    mode = mode,
-                    active = sh.monitorActive,
-                    connecting = sh.binderAlive && sh.permissionGranted && !sh.monitorActive,
-                    badgeText = badgeText,
-                    badgeLevel = badgeLevel,
-                    detailText = detail,
-                    primaryActionText = actionText,
-                    shizukuInstalled = sh.installed,
-                    shizukuRunning = sh.binderAlive,
-                    shizukuGranted = sh.permissionGranted,
-                    wirelessAdbSupported = wirelessSupported,
-                    wirelessAdbPaired = daemon.wirelessAdbPaired,
-                    daemonAlive = daemon.daemonAlive,
-                    pairingSearching = false
-                )
-            }
-        }
     }
 }

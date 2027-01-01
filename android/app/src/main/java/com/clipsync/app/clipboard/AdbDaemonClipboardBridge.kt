@@ -79,6 +79,9 @@ class AdbDaemonClipboardBridge(
     @Volatile
     private var pendingAttachDeferred: CompletableDeferred<Boolean>? = null
 
+    @Volatile
+    private var pendingAttachRequiresCurrentVersion: Boolean = false
+
     private val _status = MutableStateFlow(
         AdbDaemonStatus(
             wirelessAdbPaired = prefs.getBoolean(KEY_WIRELESS_PAIRED, false),
@@ -166,7 +169,7 @@ class AdbDaemonClipboardBridge(
                 monitorActive = effectiveActive,
                 message = message ?: cur.message
             )
-            if (effectiveActive) {
+            if (effectiveActive && (!pendingAttachRequiresCurrentVersion || isDaemonVersionCurrent())) {
                 pendingAttachDeferred?.complete(true)
             }
         }
@@ -274,7 +277,9 @@ class AdbDaemonClipboardBridge(
             runCatching { iface.stopMonitoring() }
         }
 
-        pendingAttachDeferred?.complete(true)
+        if (!pendingAttachRequiresCurrentVersion || appVersionCode == BuildConfig.VERSION_CODE) {
+            pendingAttachDeferred?.complete(true)
+        }
         return token
     }
 
@@ -303,9 +308,12 @@ class AdbDaemonClipboardBridge(
 
     /**
      * Prepares a waiter before launching a new daemon via ADB so caller can await actual Binder attachment.
+     *
+     * @param requireCurrentVersion 更新旧版守护进程时传 true，避免仍在线的旧进程回调提前触发完成
      */
-    fun beginAwaitAttach(): CompletableDeferred<Boolean> {
+    fun beginAwaitAttach(requireCurrentVersion: Boolean = false): CompletableDeferred<Boolean> {
         val deferred = CompletableDeferred<Boolean>()
+        pendingAttachRequiresCurrentVersion = requireCurrentVersion
         pendingAttachDeferred = deferred
         return deferred
     }
