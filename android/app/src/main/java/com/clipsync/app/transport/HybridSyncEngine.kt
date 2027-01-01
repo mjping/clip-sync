@@ -393,6 +393,18 @@ class HybridSyncEngine(
         refreshLobbyRooms()
     }
 
+    /** 仅切换 P2P 直连开关并即时刷新中转能力声明与 STUN 缓存，保留局域网连接。 */
+    fun applyP2pSwitch(config: AppConfig) {
+        if (!config.p2pEnabled) {
+            p2pManager.invalidateAll("p2p_disabled")
+        }
+        if (relayClient != null && config.effectiveRelayUrl.isNotBlank()) {
+            applyRelaySwitch(config)
+        } else if (config.p2pEnabled) {
+            p2pManager.prewarmStunServers()
+        }
+    }
+
     suspend fun awaitInitialConnectSettled(timeoutMs: Long = 4_000L) {
         val waiter = initialConnectDeferred ?: return
         withTimeoutOrNull(timeoutMs) { waiter.await() }
@@ -1531,6 +1543,7 @@ class HybridSyncEngine(
                         )
                     }
                     initialConnectDeferred?.complete(Unit)
+                    p2pManager.prewarmStunServers()
                     refreshLobbyRooms()
                 }
                 handleAuthenticated(client, authOk, config, isLanDirect, transportLabel)

@@ -194,6 +194,33 @@ public static class P2pDataChannelCodec
         normalized = $"stun:{host.ToLowerInvariant()}:{port}";
         return true;
     }
+
+    /// <summary>
+    /// 从规范化（或原始）STUN URI 中解析裸主机名（去除 IPv6 方括号）与端口号。
+    /// </summary>
+    public static bool TryParseStunHostPort(string? rawOrNormalized, out string host, out int port)
+    {
+        host = string.Empty;
+        port = 0;
+        if (!TryNormalizeStunUri(rawOrNormalized, out var normalized))
+            return false;
+
+        var body = normalized[5..]; // strip "stun:"
+        if (body.StartsWith('['))
+        {
+            var closeIdx = body.IndexOf(']');
+            if (closeIdx <= 1 || closeIdx + 2 >= body.Length || body[closeIdx + 1] != ':')
+                return false;
+            host = body[1..closeIdx];
+            return int.TryParse(body[(closeIdx + 2)..], out port) && port is > 0 and <= 65535;
+        }
+
+        var colonIdx = body.LastIndexOf(':');
+        if (colonIdx <= 0 || colonIdx + 1 >= body.Length)
+            return false;
+        host = body[..colonIdx];
+        return int.TryParse(body[(colonIdx + 1)..], out port) && port is > 0 and <= 65535;
+    }
 }
 
 /// <summary>

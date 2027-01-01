@@ -107,6 +107,7 @@ public partial class App : System.Windows.Application
             AppSettingsStore.Save(_settings);
         };
         _mainWindow.RelayEnabledChanged += OnRelayEnabledChanged;
+        _mainWindow.P2pEnabledChanged += OnP2pEnabledChanged;
         _mainWindow.CreateRoomCompleted += OnCreateRoomCompleted;
         _mainWindow.DirectJoinRoomRequested += OnDirectJoinRoomRequested;
         _mainWindow.SwitchSavedRoomRequested += OnSwitchSavedRoomRequested;
@@ -586,6 +587,30 @@ public partial class App : System.Windows.Application
         {
             AppLogger.Error("App", "Unhandled error toggling relay", ex);
             _mainWindow?.ShowNotice($"切换中转失败：{ex.Message}");
+        }
+    }
+
+    private async void OnP2pEnabledChanged(bool enabled)
+    {
+        if (_settings.P2pEnabled == enabled) return;
+        try
+        {
+            var ran = await RunExclusiveRoomSwitchAsync("正在应用 P2P 设置...", async () =>
+            {
+                _settings.P2pEnabled = enabled;
+                AppSettingsStore.Save(_settings);
+                if (_syncEngine is not null)
+                    await _syncEngine.ApplyP2pSwitchAsync(enabled);
+            }, waitForInitialConnect: false);
+            if (ran)
+                _mainWindow?.ShowNotice(enabled ? "已开启优先 P2P 文件直连" : "已关闭 P2P 文件直连（将走中转传输）");
+            else
+                _mainWindow?.LoadSettingsIntoForm(_settings);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("App", "Unhandled error toggling P2P", ex);
+            _mainWindow?.ShowNotice($"切换 P2P 设置失败：{ex.Message}");
         }
     }
 

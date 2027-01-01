@@ -195,6 +195,27 @@ object P2pDataChannelCodec {
         if (host.isBlank()) return null
         return "stun:${host.lowercase()}:$port"
     }
+
+    /**
+     * 从规范化（或原始）STUN URI 中解析裸主机名（去除 IPv6 方括号）与端口号。
+     */
+    fun parseStunHostPort(rawOrNormalized: String?): Pair<String, Int>? {
+        val normalized = normalizeStunUri(rawOrNormalized) ?: return null
+        val body = normalized.substring(5) // strip "stun:"
+        return if (body.startsWith('[')) {
+            val closeIdx = body.indexOf(']')
+            if (closeIdx <= 1 || closeIdx + 2 >= body.length || body[closeIdx + 1] != ':') return null
+            val host = body.substring(1, closeIdx)
+            val port = body.substring(closeIdx + 2).toIntOrNull() ?: return null
+            if (port in 1..65535) host to port else null
+        } else {
+            val colonIdx = body.lastIndexOf(':')
+            if (colonIdx <= 0 || colonIdx + 1 >= body.length) return null
+            val host = body.substring(0, colonIdx)
+            val port = body.substring(colonIdx + 1).toIntOrNull() ?: return null
+            if (port in 1..65535) host to port else null
+        }
+    }
 }
 
 /**

@@ -45,7 +45,9 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -107,6 +109,8 @@ class P2pTransportManager(
     }
     private val sessions = ConcurrentHashMap<String, PeerP2pSession>()
     private val earlyCandidates = ConcurrentHashMap<String, ConcurrentLinkedQueue<Pair<String, String>>>()
+    private val closedOfferSessions = ConcurrentHashMap<String, Long>()
+    private val stunSelector = StunServerSelector()
     private val maintenanceJob: Job
 
     val isNativeAvailable: Boolean get() = LibDataChannelRuntime.isAvailable()
@@ -153,7 +157,7 @@ class P2pTransportManager(
         if (fileSizeBytes < ProtocolConstants.P2P_MIN_FILE_SIZE_BYTES) return null
 
         val sessionId = UUID.randomUUID().toString().replace("-", "").take(16)
-        val stunServers = getStunServers()
+        val stunServers = stunSelector.select(getStunServers())
         val session = PeerP2pSession(
             owner = this,
             keys = derived,
@@ -174,7 +178,7 @@ class P2pTransportManager(
         }
 
         return try {
-            AppLogger.info("P2P", "Initiating P2P hole-punch to $peerId (session=$sessionId, stuns=${stunServers.size})")
+            AppLogger.info("P2P", "Initiating P2P hole-punch to $peerId (session=$sessionId, stun=${stunServers.firstOrNull() ?: "none"})")
             session.startAsInitiator()
 
             val ready = session.waitUntilReady(ProtocolConstants.P2P_CONNECT_TIMEOUT_MS)
@@ -232,17 +236,37 @@ class P2pTransportManager(
                 }
             }
             P2pSignalPayload.KIND_REJECT, P2pSignalPayload.KIND_CLOSE -> {
+                val closeKey = earlyKey(peerId, sessionId)
                 val closing = sessions[peerId]
                 if (closing != null && closing.sessionId == sessionId) {
                     AppLogger.info("P2P", "Remote peer $peerId sent p2p ${payload.kind} (session=$sessionId, reason=${payload.reason})")
                     removeAndDisposeSession(peerId, closing, sendCloseSignal = false)
+                } else {
+                    closedOfferSessions[closeKey] = System.currentTimeMillis()
                 }
-                earlyCandidates.remove(earlyKey(peerId, sessionId))
+                earlyCandidates.remove(closeKey)
+            }
+        }
+    }
+
+    /**
+     * 在中转认证完成后异步预热首选 STUN 探测缓存（优先当前中转站 STUN，失败回退存活公共 STUN）。
+     */
+    fun prewarmStunServers() {
+        if (!isP2pEnabled() || !isNativeAvailable) return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val candidates = getStunServers()
+                if (candidates.size <= 1 || stunSelector.getCached(candidates) != null) return@launch
+                val selected = stunSelector.select(candidates)
+                AppLogger.info("P2P", "Prewarmed preferred STUN server: ${selected.firstOrNull() ?: "none"} (from ${candidates.size} candidates)")
             }
         }
     }
 
     fun invalidateAll(reason: String) {
+        stunSelector.invalidate()
+        closedOfferSessions.clear()
         val snapshot = sessions.entries.toList()
         earlyCandidates.clear()
         if (snapshot.isEmpty()) return
@@ -256,6 +280,20 @@ class P2pTransportManager(
         maintenanceJob.cancel()
         invalidateAll("engine_stop")
         runCatching { callbackExecutor.shutdownNow() }
+    }
+
+    internal fun enqueueCallback(task: () -> Unit) {
+        try {
+            callbackExecutor.execute {
+                try {
+                    task()
+                } catch (t: Throwable) {
+                    AppLogger.warn("P2P", "Unhandled P2P callback error: ${t.message}", t)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Manager already shutting down.
+        }
     }
 
     private fun handleIncomingOffer(
@@ -273,6 +311,37 @@ class P2pTransportManager(
             return
         }
 
+        val rawStuns = getStunServers()
+        val cachedStuns = stunSelector.getCached(rawStuns)
+        if (cachedStuns != null || rawStuns.size <= 1) {
+            acceptIncomingOfferWithStuns(derived, localDeviceId, peerId, sessionId, sdp, cachedStuns ?: rawStuns)
+            return
+        }
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val selected = stunSelector.select(rawStuns)
+                if (closedOfferSessions.remove(earlyKey(peerId, sessionId)) != null) return@launch
+                acceptIncomingOfferWithStuns(derived, localDeviceId, peerId, sessionId, sdp, selected)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppLogger.warn("P2P", "Failed resolving STUN for incoming offer from $peerId: ${t.message}")
+            }
+        }
+    }
+
+    private fun acceptIncomingOfferWithStuns(
+        derived: DerivedKeys,
+        localDeviceId: String,
+        peerId: String,
+        sessionId: String,
+        sdp: String,
+        stunServers: List<String>
+    ) {
+        pruneStaleClosedOffers()
+        if (closedOfferSessions.remove(earlyKey(peerId, sessionId)) != null) return
+
         val existing = sessions[peerId]
         if (existing != null && !existing.isClosed) {
             if (!existing.isReady && existing.sessionId != sessionId) {
@@ -288,7 +357,6 @@ class P2pTransportManager(
             }
         }
 
-        val stunServers = getStunServers()
         val session = PeerP2pSession(
             owner = this,
             keys = derived,
@@ -301,12 +369,21 @@ class P2pTransportManager(
         sessions[peerId] = session
 
         try {
-            AppLogger.info("P2P", "Accepted P2P offer from $peerId (session=$sessionId, stuns=${stunServers.size})")
+            AppLogger.info("P2P", "Accepted P2P offer from $peerId (session=$sessionId, stun=${stunServers.firstOrNull() ?: "none"})")
             session.applyRemoteDescription(sdp, SessionDescriptionType.OFFER)
             flushEarlyCandidates(peerId, sessionId, session)
         } catch (t: Throwable) {
             AppLogger.warn("P2P", "Failed handling P2P offer from $peerId: ${t.message}")
             removeAndDisposeSession(peerId, session, sendCloseSignal = false)
+        }
+    }
+
+    private fun pruneStaleClosedOffers() {
+        if (closedOfferSessions.isEmpty()) return
+        val cutoff = System.currentTimeMillis() - 30_000L
+        val iter = closedOfferSessions.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().value < cutoff) iter.remove()
         }
     }
 
@@ -457,6 +534,7 @@ class P2pTransportManager(
         stunServers: List<String>
     ) {
         private val gate = Any()
+        private val sendGate = Any()
         private val pendingRemoteCandidates = ArrayDeque<Pair<String, String>>()
         private val reassembler = P2pFrameReassembler()
         private val sendMutex = Mutex()
@@ -492,34 +570,47 @@ class P2pTransportManager(
                 .withIceServers(uris)
                 .withMaxMessageSize(ProtocolConstants.P2P_SUB_FRAME_PAYLOAD_BYTES + P2pDataChannelCodec.HEADER_BYTES + 1024)
 
-            peerConnection = PeerConnection.createPeer(cfg, owner.callbackExecutor)
+            // 必须使用同步执行器：libdatachannel-java 的 handle_channel_message 用 NewDirectByteBuffer
+            // 零拷贝包装 C++ 原生指针并在回调返回后立即释放内存；传异步 Executor 会引发 Use-After-Free
+            // （表现为 BAD_DECRYPT 或子分包头损坏丢片），且会导致 onDataChannel 晚注册回调。
+            peerConnection = PeerConnection.createPeer(cfg, DIRECT_EXECUTOR)
             peerConnection.onLocalDescription.register { _, sdp, type ->
                 if (isClosed) return@register
-                val kind = if (type == SessionDescriptionType.ANSWER) {
-                    P2pSignalPayload.KIND_ANSWER
-                } else {
-                    P2pSignalPayload.KIND_OFFER
+                owner.enqueueCallback {
+                    if (isClosed) return@enqueueCallback
+                    val kind = if (type == SessionDescriptionType.ANSWER) {
+                        P2pSignalPayload.KIND_ANSWER
+                    } else {
+                        P2pSignalPayload.KIND_OFFER
+                    }
+                    owner.sendEncryptedSignal(keys, localDeviceId, peerId, sessionId, nextSignalSeq(),
+                        P2pSignalPayload(kind = kind, sdp = sdp))
                 }
-                owner.sendEncryptedSignal(keys, localDeviceId, peerId, sessionId, nextSignalSeq(),
-                    P2pSignalPayload(kind = kind, sdp = sdp))
             }
             peerConnection.onLocalCandidate.register { _, candidate, mid ->
                 if (isClosed || shouldFilterCandidate(candidate)) return@register
-                owner.sendEncryptedSignal(keys, localDeviceId, peerId, sessionId, nextSignalSeq(),
-                    P2pSignalPayload(kind = P2pSignalPayload.KIND_CANDIDATE, candidate = candidate, mid = mid))
+                owner.enqueueCallback {
+                    if (isClosed) return@enqueueCallback
+                    owner.sendEncryptedSignal(keys, localDeviceId, peerId, sessionId, nextSignalSeq(),
+                        P2pSignalPayload(kind = P2pSignalPayload.KIND_CANDIDATE, candidate = candidate, mid = mid))
+                }
             }
             peerConnection.onStateChange.register { _, state ->
                 if (state == PeerState.RTC_FAILED || state == PeerState.RTC_CLOSED) {
                     readyDeferred.complete(false)
                     signalBufferWake(false)
-                    owner.notifyChannelDisconnected(peerId, this)
+                    owner.enqueueCallback {
+                        owner.notifyChannelDisconnected(peerId, this)
+                    }
                 }
             }
             peerConnection.onIceStateChange.register { _, iceState ->
                 if (iceState == IceState.RTC_ICE_FAILED) {
                     readyDeferred.complete(false)
                     signalBufferWake(false)
-                    owner.notifyChannelDisconnected(peerId, this)
+                    owner.enqueueCallback {
+                        owner.notifyChannelDisconnected(peerId, this)
+                    }
                 }
             }
             if (!isInitiator) {
@@ -626,9 +717,11 @@ class P2pTransportManager(
                 if (isClosed || !isReady) return@launch
                 if (!sendMutex.tryLock()) return@launch
                 try {
-                    val dc = dataChannel
-                    if (dc != null && dc.isOpen && dc.bufferedAmount() < ProtocolConstants.P2P_BUFFERED_AMOUNT_LOW_WATER_BYTES) {
-                        dc.sendMessage(toDirectBuffer(frame))
+                    synchronized(sendGate) {
+                        val dc = dataChannel
+                        if (!isClosed && dc != null && dc.isOpen && dc.bufferedAmount() < ProtocolConstants.P2P_BUFFERED_AMOUNT_LOW_WATER_BYTES) {
+                            dc.sendMessage(toDirectBuffer(frame))
+                        }
                     }
                 } catch (_: Throwable) {
                 } finally {
@@ -638,11 +731,12 @@ class P2pTransportManager(
         }
 
         private fun sendTextSync(text: String): Boolean {
-            val dc = dataChannel ?: return false
-            if (isClosed || !dc.isOpen) return false
+            if (isClosed) return false
             touchActivity()
             val parts = P2pDataChannelCodec.splitText(nextMessageId.incrementAndGet(), text)
-            return synchronized(gate) {
+            return synchronized(sendGate) {
+                val dc = dataChannel ?: return@synchronized false
+                if (isClosed || !dc.isOpen) return@synchronized false
                 try {
                     for (part in parts) {
                         if (isClosed || !dc.isOpen) return@synchronized false
@@ -670,9 +764,10 @@ class P2pTransportManager(
                 try {
                     for (part in parts) {
                         if (!waitForSendBuffer(dc)) return@withLock false
-                        synchronized(gate) {
-                            if (isClosed || !dc.isOpen) return@withLock false
-                            dc.sendMessage(toDirectBuffer(part))
+                        synchronized(sendGate) {
+                            val activeDc = dataChannel
+                            if (isClosed || activeDc == null || !activeDc.isOpen) return@withLock false
+                            activeDc.sendMessage(toDirectBuffer(part))
                         }
                     }
                     touchActivity()
@@ -702,31 +797,58 @@ class P2pTransportManager(
         }
 
         private fun attachDataChannel(dc: DataChannel) {
-            dataChannel = dc
+            val alreadyClosed = synchronized(sendGate) {
+                if (isClosed) {
+                    true
+                } else {
+                    dataChannel = dc
+                    false
+                }
+            }
+            if (alreadyClosed) {
+                owner.scope.launch(Dispatchers.IO) { runCatching { dc.close() } }
+                return
+            }
+
             runCatching { dc.bufferedAmountLowThreshold(ProtocolConstants.P2P_BUFFERED_AMOUNT_LOW_WATER_BYTES) }
             dc.onOpen.register { _ -> markOpened() }
             dc.onClosed.register { _ ->
                 readyDeferred.complete(false)
                 signalBufferWake(false)
-                owner.notifyChannelDisconnected(peerId, this)
+                owner.enqueueCallback {
+                    owner.notifyChannelDisconnected(peerId, this)
+                }
             }
             dc.onError.register { _, err ->
-                AppLogger.warn("P2P", "P2P DataChannel error to $peerId: $err")
+                owner.enqueueCallback {
+                    AppLogger.warn("P2P", "P2P DataChannel error to $peerId: $err")
+                }
             }
             dc.onBufferedAmountLow.register { _ -> signalBufferWake(true) }
             dc.onMessage.register(DataChannelCallback.Message.handleBinary { _, buf ->
                 if (isClosed) return@handleBinary
-                try {
-                    val copy = ByteArray(buf.remaining())
-                    buf.get(copy)
-                    val completed = synchronized(reassembler) {
-                        reassembler.addSubFrame(copy)
-                    }
-                    if (completed != null) {
-                        owner.dispatchDecodedMessage(this, completed)
-                    }
+                // 在 JNI 回调返回前必须同步拷贝原生 DirectByteBuffer，避免底层立即释放/复用内存。
+                val copy = try {
+                    copyBinaryPayload(buf)
                 } catch (t: Throwable) {
-                    AppLogger.warn("P2P", "Failed decoding P2P sub-frame from $peerId: ${t.message}")
+                    owner.enqueueCallback {
+                        AppLogger.warn("P2P", "Failed copying P2P binary payload from $peerId: ${t.message}")
+                    }
+                    null
+                } ?: return@handleBinary
+
+                owner.enqueueCallback {
+                    if (isClosed) return@enqueueCallback
+                    try {
+                        val completed = synchronized(reassembler) {
+                            reassembler.addSubFrame(copy)
+                        }
+                        if (completed != null) {
+                            owner.dispatchDecodedMessage(this, completed)
+                        }
+                    } catch (t: Throwable) {
+                        AppLogger.warn("P2P", "Failed decoding P2P sub-frame from $peerId: ${t.message}")
+                    }
                 }
             })
             if (runCatching { dc.isOpen }.getOrDefault(false)) {
@@ -737,9 +859,12 @@ class P2pTransportManager(
         private fun markOpened() {
             if (!openFired.compareAndSet(false, true)) return
             touchActivity()
-            val pair = runCatching { peerConnection.selectedCandidatePair() }.getOrNull()
-            AppLogger.info("P2P", "P2P DataChannel opened to $peerId (session=$sessionId, pair=${pair?.local()} <-> ${pair?.remote()})")
             readyDeferred.complete(true)
+            owner.enqueueCallback {
+                if (isClosed) return@enqueueCallback
+                val pair = runCatching { peerConnection.selectedCandidatePair() }.getOrNull()
+                AppLogger.info("P2P", "P2P DataChannel opened to $peerId (session=$sessionId, pair=${pair?.local()} <-> ${pair?.remote()})")
+            }
         }
 
         private fun signalBufferWake(canContinue: Boolean) {
@@ -755,8 +880,10 @@ class P2pTransportManager(
             if (!closedFlag.compareAndSet(false, true)) return
             readyDeferred.complete(false)
             signalBufferWake(false)
-            runCatching { dataChannel?.close() }
-            dataChannel = null
+            val dc = synchronized(sendGate) {
+                dataChannel.also { dataChannel = null }
+            }
+            runCatching { dc?.close() }
             runCatching { peerConnection.close() }
         }
 
@@ -768,6 +895,16 @@ class P2pTransportManager(
     }
 
     companion object {
+        private val DIRECT_EXECUTOR = Executor { command -> command.run() }
+
+        internal fun copyBinaryPayload(buf: ByteBuffer): ByteArray? {
+            val remaining = buf.remaining()
+            if (remaining <= 0) return null
+            val copy = ByteArray(remaining)
+            buf.get(copy)
+            return copy
+        }
+
         internal fun shouldFilterCandidate(candidate: String): Boolean {
             if (candidate.isBlank()) return true
             val parts = candidate.trim().split(Regex("\\s+"))

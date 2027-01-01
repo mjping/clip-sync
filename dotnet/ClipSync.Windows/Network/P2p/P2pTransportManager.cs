@@ -25,6 +25,8 @@ public sealed class P2pTransportManager : IAsyncDisposable
 
     private readonly ConcurrentDictionary<string, PeerP2pSession> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentQueue<(string Candidate, string Mid)>> _earlyCandidates = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _closedOfferSessions = new(StringComparer.Ordinal);
+    private readonly StunServerSelector _stunSelector = new();
     private readonly CancellationTokenSource _rootCts = new();
     private readonly Task _maintenanceTask;
     private int _disposed;
@@ -104,7 +106,7 @@ public sealed class P2pTransportManager : IAsyncDisposable
             return null;
 
         var sessionId = Guid.NewGuid().ToString("N")[..16];
-        var stunServers = _getStunServers();
+        var stunServers = await _stunSelector.SelectAsync(_getStunServers(), ct).ConfigureAwait(false);
         var session = CreateSession(peerId, sessionId, isInitiator: true, stunServers);
 
         if (!_sessions.TryAdd(peerId, session))
@@ -120,7 +122,7 @@ public sealed class P2pTransportManager : IAsyncDisposable
 
         try
         {
-            AppLogger.Info("P2P", $"Initiating P2P hole-punch to {peerId} (session={sessionId}, stuns={stunServers.Count})");
+            AppLogger.Info("P2P", $"Initiating P2P hole-punch to {peerId} (session={sessionId}, stun={stunServers.FirstOrDefault() ?? "none"})");
             session.StartAsInitiator();
 
             var ready = await session.WaitUntilReadyAsync(ProtocolConstants.P2pConnectTimeoutMs, ct).ConfigureAwait(false);
@@ -203,19 +205,45 @@ public sealed class P2pTransportManager : IAsyncDisposable
 
             case P2pSignalPayload.KindReject:
             case P2pSignalPayload.KindClose:
+                var closeKey = EarlyKey(peerId, sessionId);
                 if (_sessions.TryGetValue(peerId, out var closing) &&
                     string.Equals(closing.SessionId, sessionId, StringComparison.Ordinal))
                 {
                     AppLogger.Info("P2P", $"Remote peer {peerId} sent p2p {payload.Kind} (session={sessionId}, reason={payload.Reason})");
                     RemoveAndDisposeSession(peerId, closing, sendCloseSignal: false);
                 }
-                _earlyCandidates.TryRemove(EarlyKey(peerId, sessionId), out _);
+                else
+                {
+                    _closedOfferSessions[closeKey] = Environment.TickCount64;
+                }
+                _earlyCandidates.TryRemove(closeKey, out _);
                 break;
         }
     }
 
+    /// <summary>
+    /// 在中转认证完成后异步预热首选 STUN 探测缓存（优先当前中转站 STUN，失败回退存活公共 STUN）。
+    /// </summary>
+    public void PrewarmStunServers()
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !_isP2pEnabled() || !IsNativeAvailable) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var candidates = _getStunServers();
+                if (candidates.Count <= 1 || _stunSelector.GetCached(candidates) is not null) return;
+                var selected = await _stunSelector.SelectAsync(candidates, _rootCts.Token).ConfigureAwait(false);
+                AppLogger.Info("P2P", $"Prewarmed preferred STUN server: {selected.FirstOrDefault() ?? "none"} (from {candidates.Count} candidates)");
+            }
+            catch { }
+        });
+    }
+
     public void InvalidateAll(string reason)
     {
+        _stunSelector.Invalidate();
+        _closedOfferSessions.Clear();
         var snapshot = _sessions.ToArray();
         _earlyCandidates.Clear();
         if (snapshot.Length == 0) return;
@@ -228,6 +256,7 @@ public sealed class P2pTransportManager : IAsyncDisposable
 
     public void InvalidateIdleSessions(string reason)
     {
+        _stunSelector.Invalidate();
         foreach (var (peerId, session) in _sessions.ToArray())
         {
             if (session.IsIdleSince(TimeSpan.FromSeconds(5)))
@@ -248,6 +277,37 @@ public sealed class P2pTransportManager : IAsyncDisposable
                 new P2pSignalPayload(P2pSignalPayload.KindReject, Reason: "p2p_disabled"));
             return;
         }
+
+        var rawStuns = _getStunServers();
+        var cachedStuns = _stunSelector.GetCached(rawStuns);
+        if (cachedStuns is not null || rawStuns.Count <= 1)
+        {
+            AcceptIncomingOfferWithStuns(peerId, sessionId, sdp, cachedStuns ?? rawStuns);
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var selected = await _stunSelector.SelectAsync(rawStuns, _rootCts.Token).ConfigureAwait(false);
+                if (Volatile.Read(ref _disposed) != 0) return;
+                if (_closedOfferSessions.TryRemove(EarlyKey(peerId, sessionId), out _)) return;
+                AcceptIncomingOfferWithStuns(peerId, sessionId, sdp, selected);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("P2P", $"Failed resolving STUN for incoming offer from {peerId}: {ex.Message}");
+            }
+        });
+    }
+
+    private void AcceptIncomingOfferWithStuns(string peerId, string sessionId, string sdp, IReadOnlyList<string> stunServers)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        PruneStaleClosedOffers();
+        if (_closedOfferSessions.TryRemove(EarlyKey(peerId, sessionId), out _)) return;
 
         if (_sessions.TryGetValue(peerId, out var existing) && !existing.IsClosed)
         {
@@ -270,13 +330,12 @@ public sealed class P2pTransportManager : IAsyncDisposable
             }
         }
 
-        var stunServers = _getStunServers();
         var session = CreateSession(peerId, sessionId, isInitiator: false, stunServers);
         _sessions[peerId] = session;
 
         try
         {
-            AppLogger.Info("P2P", $"Accepted P2P offer from {peerId} (session={sessionId}, stuns={stunServers.Count})");
+            AppLogger.Info("P2P", $"Accepted P2P offer from {peerId} (session={sessionId}, stun={stunServers.FirstOrDefault() ?? "none"})");
             session.ApplyRemoteDescription(sdp, "offer");
             FlushEarlyCandidates(peerId, sessionId, session);
         }
@@ -284,6 +343,17 @@ public sealed class P2pTransportManager : IAsyncDisposable
         {
             AppLogger.Warn("P2P", $"Failed handling P2P offer from {peerId}: {ex.Message}");
             RemoveAndDisposeSession(peerId, session, sendCloseSignal: false);
+        }
+    }
+
+    private void PruneStaleClosedOffers()
+    {
+        if (_closedOfferSessions.IsEmpty) return;
+        var cutoff = Environment.TickCount64 - 30_000;
+        foreach (var kv in _closedOfferSessions)
+        {
+            if (kv.Value < cutoff)
+                _closedOfferSessions.TryRemove(kv.Key, out _);
         }
     }
 

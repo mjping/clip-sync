@@ -878,7 +878,12 @@ class ProtocolVectorsTest {
         // STUN server resolution
         val defaults = P2pDataChannelCodec.resolveStunServers(null, "wss://clip.example.com/ws", 3478)
         assertEquals("stun:clip.example.com:3478", defaults[0])
-        assertTrue("stun:stun.miwifi.com:3478" in defaults)
+        assertTrue("stun:stun.hitv.com:3478" in defaults)
+        assertTrue("stun:stun.chat.bilibili.com:3478" in defaults)
+        assertTrue("stun:stun.cloudflare.com:3478" in defaults)
+
+        assertEquals("clip.example.com" to 3478, P2pDataChannelCodec.parseStunHostPort("stun:clip.example.com:3478"))
+        assertEquals("2001:db8::1" to 3479, P2pDataChannelCodec.parseStunHostPort("stun:[2001:db8::1]:3479"))
 
         val custom = P2pDataChannelCodec.resolveStunServers("my.stun.local, stun:[2001:db8::1]:3479, bad://ignore", "wss://clip.example.com/ws", 3478)
         assertEquals(listOf("stun:my.stun.local:3478", "stun:[2001:db8::1]:3479", "stun:clip.example.com:3478"), custom)

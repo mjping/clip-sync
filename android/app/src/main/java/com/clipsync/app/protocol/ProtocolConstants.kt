@@ -56,8 +56,8 @@ object ProtocolConstants {
     const val DEFAULT_STUN_PORT = 3478
 
     val DEFAULT_STUN_SERVERS: List<String> = listOf(
-        "stun:stun.miwifi.com:3478",
-        "stun:stun.qq.com:3478",
+        "stun:stun.hitv.com:3478",
+        "stun:stun.chat.bilibili.com:3478",
         "stun:stun.cloudflare.com:3478"
     )
 

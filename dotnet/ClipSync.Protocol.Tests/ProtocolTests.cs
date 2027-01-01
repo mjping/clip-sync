@@ -921,7 +921,16 @@ public class ProtocolTests
         // 3. STUN normalization & priority resolution
         var defaults = P2pDataChannelCodec.ResolveStunServers(null, new Uri("wss://clip.example.com/ws"), 3478);
         Assert.Equal("stun:clip.example.com:3478", defaults[0]);
-        Assert.Contains("stun:stun.miwifi.com:3478", defaults);
+        Assert.Contains("stun:stun.hitv.com:3478", defaults);
+        Assert.Contains("stun:stun.chat.bilibili.com:3478", defaults);
+        Assert.Contains("stun:stun.cloudflare.com:3478", defaults);
+
+        Assert.True(P2pDataChannelCodec.TryParseStunHostPort("stun:clip.example.com:3478", out var parsedHost, out var parsedPort));
+        Assert.Equal("clip.example.com", parsedHost);
+        Assert.Equal(3478, parsedPort);
+        Assert.True(P2pDataChannelCodec.TryParseStunHostPort("stun:[2001:db8::1]:3479", out var ipv6Host, out var ipv6Port));
+        Assert.Equal("2001:db8::1", ipv6Host);
+        Assert.Equal(3479, ipv6Port);
 
         var custom = P2pDataChannelCodec.ResolveStunServers("my.stun.local, stun:[2001:db8::1]:3479, bad://ignore", new Uri("wss://clip.example.com/ws"), 3478);
         Assert.Equal(["stun:my.stun.local:3478", "stun:[2001:db8::1]:3479", "stun:clip.example.com:3478"], custom);
@@ -931,6 +940,71 @@ public class ProtocolTests
         Assert.False(legacyPeer.SupportsCapability(ProtocolConstants.CapabilityP2pV1));
         var legacyAuthOk = ControlMessageParser.Deserialize<AuthOkMessage>("{\"t\":\"auth_ok\",\"v\":1,\"sessionId\":\"s1\",\"peers\":[]}");
         Assert.Null(legacyAuthOk.StunPort);
+    }
+
+    [Fact]
+    public async Task StunServerSelector_PrefersRelayPrimaryWithinGraceAndFallsBackWhenBlocked()
+    {
+        var candidates = new[] { "stun:relay.example.com:3478", "stun:stun.hitv.com:3478", "stun:stun.cloudflare.com:3478" };
+
+        // 1. Primary (relay) succeeds slightly slower than fallback but within grace -> primary still wins & gets cached.
+        var probeCalls = 0;
+        var selector = new StunServerSelector(
+            probeFunc: async (uri, ct) =>
+            {
+                Interlocked.Increment(ref probeCalls);
+                if (uri == candidates[0])
+                {
+                    await Task.Delay(80, ct);
+                    return true;
+                }
+                await Task.Delay(15, ct);
+                return true;
+            },
+            primaryGraceMs: 250,
+            probeTimeoutMs: 1_000);
+
+        var chosen = await selector.SelectAsync(candidates);
+        Assert.Equal([candidates[0]], chosen);
+        Assert.Equal([candidates[0]], selector.GetCached(candidates));
+
+        var callsAfterFirst = Volatile.Read(ref probeCalls);
+        var cachedAgain = await selector.SelectAsync(candidates);
+        Assert.Equal([candidates[0]], cachedAgain);
+        Assert.Equal(callsAfterFirst, Volatile.Read(ref probeCalls));
+
+        // 2. Primary firewalled (times out), second dead, third alive -> returns only third after grace window.
+        var fallbackSelector = new StunServerSelector(
+            probeFunc: async (uri, ct) =>
+            {
+                if (uri == candidates[0])
+                {
+                    await Task.Delay(5_000, ct);
+                    return false;
+                }
+                if (uri == candidates[1])
+                {
+                    return false;
+                }
+                await Task.Delay(20, ct);
+                return true;
+            },
+            primaryGraceMs: 120,
+            probeTimeoutMs: 800);
+
+        var fallbackChosen = await fallbackSelector.SelectAsync(candidates);
+        Assert.Equal([candidates[2]], fallbackChosen);
+        Assert.Equal([candidates[2]], fallbackSelector.GetCached(candidates));
+
+        // 3. All probes fail -> returns primary deterministically without caching failure.
+        var allFailSelector = new StunServerSelector(
+            probeFunc: (_, _) => Task.FromResult(false),
+            primaryGraceMs: 80,
+            probeTimeoutMs: 400);
+
+        var failChosen = await allFailSelector.SelectAsync(candidates);
+        Assert.Equal([candidates[0]], failChosen);
+        Assert.Null(allFailSelector.GetCached(candidates));
     }
 
     private static string FindRepoFile(string relativePath)

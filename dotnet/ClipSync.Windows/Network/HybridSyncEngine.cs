@@ -331,6 +331,22 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         _ = RefreshLobbyRoomsAsync();
     }
 
+    // P2P 开关即时生效：关闭时清理缓存通道，中转在线时刷新能力声明并按需预热 STUN，不中断局域网连接。
+    public async Task ApplyP2pSwitchAsync(bool enabled)
+    {
+        if (!enabled)
+            _p2pManager?.InvalidateAll("p2p_disabled");
+        if (_disposed) return;
+        if (_relayClient is not null)
+        {
+            await ApplyRelaySwitchAsync().ConfigureAwait(false);
+        }
+        else if (enabled)
+        {
+            _p2pManager?.PrewarmStunServers();
+        }
+    }
+
     private void StartRelayIfEnabled()
     {
         if (!string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl) &&
@@ -409,6 +425,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                     }
                 }
                 _ = HandleAuthenticatedAsync(client, authOk, isLanDirect: false, transportLabel: "中转");
+                _p2pManager?.PrewarmStunServers();
                 _ = RefreshLobbyRoomsAsync();
             };
             _relayClient.RoomMetaSynced += (syncedName, syncedVisible) =>

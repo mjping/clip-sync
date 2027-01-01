@@ -1009,8 +1009,9 @@ class MainActivity : AppCompatActivity() {
             applyRelaySwitch(isChecked)
         }
 
-        binding.switchP2pEnabled.setOnCheckedChangeListener { _, _ ->
-            if (!loadingSettingsUi) refreshSettingsSaveButton()
+        binding.switchP2pEnabled.setOnCheckedChangeListener { _, isChecked ->
+            if (loadingSettingsUi || isChecked == app.configStore.current.p2pEnabled) return@setOnCheckedChangeListener
+            applyP2pSwitch(isChecked)
         }
 
         listOf(binding.etDeviceName, binding.etRelayUrl, binding.etRelayToken, binding.etCustomStunServers, binding.etLanHint).forEach { field ->
@@ -2456,12 +2457,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyP2pSwitch(enabled: Boolean) {
+        lifecycleScope.launch {
+            val ran = app.syncEngine.runRoomSwitchExclusive("正在应用 P2P 设置...", waitForConnect = false) {
+                val cur = app.configStore.current
+                if (cur.p2pEnabled != enabled) {
+                    val updated = cur.copy(p2pEnabled = enabled)
+                    app.configStore.save(updated)
+                    app.syncEngine.applyP2pSwitch(updated)
+                }
+            }
+            if (!ran) {
+                loadingSettingsUi = true
+                try {
+                    binding.switchP2pEnabled.isChecked = app.configStore.current.p2pEnabled
+                } finally {
+                    loadingSettingsUi = false
+                }
+            } else {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (enabled) "已开启优先 P2P 文件直连" else "已关闭 P2P 文件直连（将走中转传输）",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            refreshSettingsSaveButton()
+        }
+    }
+
     private fun readSettingsInputs(current: AppConfig) = current.withSettingsInputs(
         name = binding.etDeviceName.text.toString(),
         url = binding.etRelayUrl.text.toString(),
         token = binding.etRelayToken.text.toString(),
         lan = binding.etLanHint.text.toString(),
-        p2p = binding.switchP2pEnabled.isChecked,
         stunServers = binding.etCustomStunServers.text.toString()
     )
 

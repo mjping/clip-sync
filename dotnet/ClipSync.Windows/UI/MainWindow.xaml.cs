@@ -75,6 +75,7 @@ public partial class MainWindow : Window
     public event Action<int>? RetentionHoursChanged;
     public event Action<string>? DownloadDirectorySelected;
     public event Action<bool>? RelayEnabledChanged;
+    public event Action<bool>? P2pEnabledChanged;
     public event Action<string, string, bool>? CreateRoomCompleted;
     public event Action<string, bool>? DirectJoinRoomRequested;
     public event Action<SavedRoom>? SwitchSavedRoomRequested;
@@ -2485,14 +2486,16 @@ public partial class MainWindow : Window
 
     private void OnP2pSettingChanged(object sender, RoutedEventArgs e)
     {
-        if (!IsInitialized || _loadingSettingsForm) return;
+        if (!IsInitialized || _loadingSettingsForm || P2pEnabledCheck is null) return;
+        var enabled = P2pEnabledCheck.IsChecked == true;
+        if (enabled != _settings.P2pEnabled)
+            P2pEnabledChanged?.Invoke(enabled);
         RefreshSettingsSaveButton();
     }
 
     private bool RelayInputsChanged => _settings.RelayEnabled &&
         (RelayUrlBox.Text.Trim() != _settings.RelayUrl ||
          RelayTokenBox.Text.Trim() != _settings.RelayToken ||
-         (P2pEnabledCheck.IsChecked == true) != _settings.P2pEnabled ||
          CustomStunServersBox.Text.Trim() != _settings.CustomStunServers);
 
     private void RefreshSettingsSaveButton()
@@ -2541,7 +2544,6 @@ public partial class MainWindow : Window
         {
             updated.RelayUrl = relayUrl;
             updated.RelayToken = RelayTokenBox.Text.Trim();
-            updated.P2pEnabled = P2pEnabledCheck.IsChecked == true;
             updated.CustomStunServers = CustomStunServersBox.Text.Trim();
         }
         updated.LanWsPort = wsPort;
