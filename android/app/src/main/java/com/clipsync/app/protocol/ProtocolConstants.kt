@@ -45,7 +45,7 @@ object ProtocolConstants {
     const val CAPABILITY_P2P_V1 = "p2p_v1"
     const val P2P_DATA_CHANNEL_LABEL = "clipsync-file-v1"
     const val P2P_MIN_FILE_SIZE_BYTES = 1L * 1024L * 1024L // 1 MiB threshold for on-demand hole punch
-    const val P2P_CONNECT_TIMEOUT_MS = 4_500L
+    const val P2P_CONNECT_TIMEOUT_MS = 8_000L
     const val P2P_OFFER_TIMEOUT_MS = 5_000L
     const val P2P_IDLE_TIMEOUT_MS = 180_000L               // 3 min cached channel idle TTL
     const val P2P_KEEPALIVE_INTERVAL_MS = 15_000L          // 15s NAT keepalive while cached
@@ -56,9 +56,9 @@ object ProtocolConstants {
     const val DEFAULT_STUN_PORT = 3478
 
     val DEFAULT_STUN_SERVERS: List<String> = listOf(
-        "stun:stun.hitv.com:3478",
         "stun:stun.chat.bilibili.com:3478",
-        "stun:stun.cloudflare.com:3478"
+        "stun:stun.cloudflare.com:3478",
+        "stun:stun.nextcloud.com:443"
     )
 
     const val KIND_TEXT = "text"

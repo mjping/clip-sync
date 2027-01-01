@@ -49,6 +49,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -186,7 +187,7 @@ class P2pTransportManager(
                 session.touchActivity()
                 session.asStreamChannel()
             } else {
-                AppLogger.info("P2P", "P2P connect to $peerId did not succeed within budget (session=$sessionId); falling back to Relay.")
+                AppLogger.info("P2P", "P2P connect to $peerId did not succeed within budget (session=$sessionId, ${session.formatDiagnostics()}); falling back to Relay.")
                 removeAndDisposeSession(peerId, session, sendCloseSignal = true)
                 null
             }
@@ -239,7 +240,8 @@ class P2pTransportManager(
                 val closeKey = earlyKey(peerId, sessionId)
                 val closing = sessions[peerId]
                 if (closing != null && closing.sessionId == sessionId) {
-                    AppLogger.info("P2P", "Remote peer $peerId sent p2p ${payload.kind} (session=$sessionId, reason=${payload.reason})")
+                    val diagSuffix = if (closing.hasEverOpened) "" else ", ${closing.formatDiagnostics()}"
+                    AppLogger.info("P2P", "Remote peer $peerId sent p2p ${payload.kind} (session=$sessionId, reason=${payload.reason}$diagSuffix)")
                     removeAndDisposeSession(peerId, closing, sendCloseSignal = false)
                 } else {
                     closedOfferSessions[closeKey] = System.currentTimeMillis()
@@ -424,12 +426,17 @@ class P2pTransportManager(
         sessionId: String,
         seq: Long,
         payload: P2pSignalPayload
-    ) {
-        runCatching {
+    ): Boolean {
+        return try {
             val msg = SyncCrypto.encryptP2pSignal(keys, sessionId, localDeviceId, peerId, seq, payload)
-            sendSignalViaRelay(msg)
-        }.onFailure { err ->
+            val sent = sendSignalViaRelay(msg)
+            if (!sent) {
+                AppLogger.warn("P2P", "Relay did not send p2p_signal (${payload.kind}) to $peerId (session=$sessionId, seq=$seq)")
+            }
+            sent
+        } catch (err: Throwable) {
             AppLogger.warn("P2P", "Failed sending p2p_signal (${payload.kind}) to $peerId: ${err.message}")
+            false
         }
     }
 
@@ -543,7 +550,19 @@ class P2pTransportManager(
         private val closedFlag = AtomicBoolean(false)
         private val signalSeq = AtomicLong(0L)
         private val nextMessageId = AtomicLong(0L)
+        private val createdAtMs = System.currentTimeMillis()
+        private val localHostCandidates = AtomicInteger(0)
+        private val localSrflxCandidates = AtomicInteger(0)
+        private val remoteHostCandidates = AtomicInteger(0)
+        private val remoteSrflxCandidates = AtomicInteger(0)
+        private val signalSendFailures = AtomicInteger(0)
 
+        @Volatile
+        private var localDescKind = "none"
+        @Volatile
+        private var lastPeerState = "NEW"
+        @Volatile
+        private var lastIceState = "NEW"
         @Volatile
         private var lastTransferActivityMs = System.currentTimeMillis()
         @Volatile
@@ -558,6 +577,7 @@ class P2pTransportManager(
 
         val channelId: String = "p2p:$peerId"
         val isClosed: Boolean get() = closedFlag.get()
+        val hasEverOpened: Boolean get() = openFired.get()
         val isReady: Boolean get() = !closedFlag.get() && runCatching { dataChannel?.isOpen == true }.getOrDefault(false)
 
         init {
@@ -576,27 +596,37 @@ class P2pTransportManager(
             peerConnection = PeerConnection.createPeer(cfg, DIRECT_EXECUTOR)
             peerConnection.onLocalDescription.register { _, sdp, type ->
                 if (isClosed) return@register
+                val kind = if (type == SessionDescriptionType.ANSWER) {
+                    P2pSignalPayload.KIND_ANSWER
+                } else {
+                    P2pSignalPayload.KIND_OFFER
+                }
+                localDescKind = kind
                 owner.enqueueCallback {
                     if (isClosed) return@enqueueCallback
-                    val kind = if (type == SessionDescriptionType.ANSWER) {
-                        P2pSignalPayload.KIND_ANSWER
-                    } else {
-                        P2pSignalPayload.KIND_OFFER
-                    }
-                    owner.sendEncryptedSignal(keys, localDeviceId, peerId, sessionId, nextSignalSeq(),
+                    val ok = owner.sendEncryptedSignal(keys, localDeviceId, peerId, sessionId, nextSignalSeq(),
                         P2pSignalPayload(kind = kind, sdp = sdp))
+                    if (!ok) signalSendFailures.incrementAndGet()
                 }
             }
             peerConnection.onLocalCandidate.register { _, candidate, mid ->
                 if (isClosed || shouldFilterCandidate(candidate)) return@register
+                countCandidate(candidate, isLocal = true)
                 owner.enqueueCallback {
                     if (isClosed) return@enqueueCallback
-                    owner.sendEncryptedSignal(keys, localDeviceId, peerId, sessionId, nextSignalSeq(),
+                    val ok = owner.sendEncryptedSignal(keys, localDeviceId, peerId, sessionId, nextSignalSeq(),
                         P2pSignalPayload(kind = P2pSignalPayload.KIND_CANDIDATE, candidate = candidate, mid = mid))
+                    if (!ok) signalSendFailures.incrementAndGet()
                 }
             }
             peerConnection.onStateChange.register { _, state ->
+                lastPeerState = state.name
                 if (state == PeerState.RTC_FAILED || state == PeerState.RTC_CLOSED) {
+                    if (!hasEverOpened && state == PeerState.RTC_FAILED) {
+                        owner.enqueueCallback {
+                            AppLogger.info("P2P", "PeerConnection failed before open for $peerId (session=$sessionId, ${formatDiagnostics()})")
+                        }
+                    }
                     readyDeferred.complete(false)
                     signalBufferWake(false)
                     owner.enqueueCallback {
@@ -605,7 +635,13 @@ class P2pTransportManager(
                 }
             }
             peerConnection.onIceStateChange.register { _, iceState ->
+                lastIceState = iceState.name
                 if (iceState == IceState.RTC_ICE_FAILED) {
+                    if (!hasEverOpened) {
+                        owner.enqueueCallback {
+                            AppLogger.info("P2P", "ICE failed before open for $peerId (session=$sessionId, ${formatDiagnostics()})")
+                        }
+                    }
                     readyDeferred.complete(false)
                     signalBufferWake(false)
                     owner.enqueueCallback {
@@ -648,6 +684,7 @@ class P2pTransportManager(
 
         fun addOrQueueRemoteCandidate(candidate: String, mid: String) {
             if (isClosed) return
+            countCandidate(candidate, isLocal = false)
             val applyNow = synchronized(gate) {
                 if (remoteDescriptionSet) {
                     true
@@ -660,6 +697,22 @@ class P2pTransportManager(
             }
             if (applyNow) {
                 runCatching { peerConnection.addRemoteCandidate(candidate, mid) }
+            }
+        }
+
+        fun formatDiagnostics(): String {
+            val elapsed = System.currentTimeMillis() - createdAtMs
+            val (remoteSet, pendingRemote) = synchronized(gate) {
+                remoteDescriptionSet to pendingRemoteCandidates.size
+            }
+            return "elapsed=${elapsed}ms, ice=$lastIceState, peer=$lastPeerState, localDesc=$localDescKind, remoteDesc=$remoteSet, localCand=${localHostCandidates.get()}h/${localSrflxCandidates.get()}s, remoteCand=${remoteHostCandidates.get()}h/${remoteSrflxCandidates.get()}s(q=$pendingRemote), sigFail=${signalSendFailures.get()}"
+        }
+
+        private fun countCandidate(candidate: String, isLocal: Boolean) {
+            if (candidate.contains(" typ srflx", ignoreCase = true)) {
+                if (isLocal) localSrflxCandidates.incrementAndGet() else remoteSrflxCandidates.incrementAndGet()
+            } else if (candidate.contains(" typ host", ignoreCase = true)) {
+                if (isLocal) localHostCandidates.incrementAndGet() else remoteHostCandidates.incrementAndGet()
             }
         }
 
@@ -863,7 +916,7 @@ class P2pTransportManager(
             owner.enqueueCallback {
                 if (isClosed) return@enqueueCallback
                 val pair = runCatching { peerConnection.selectedCandidatePair() }.getOrNull()
-                AppLogger.info("P2P", "P2P DataChannel opened to $peerId (session=$sessionId, pair=${pair?.local()} <-> ${pair?.remote()})")
+                AppLogger.info("P2P", "P2P DataChannel opened to $peerId (session=$sessionId, elapsed=${System.currentTimeMillis() - createdAtMs}ms, pair=${pair?.local()} <-> ${pair?.remote()})")
             }
         }
 

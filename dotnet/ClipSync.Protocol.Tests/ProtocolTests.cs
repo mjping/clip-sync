@@ -921,9 +921,10 @@ public class ProtocolTests
         // 3. STUN normalization & priority resolution
         var defaults = P2pDataChannelCodec.ResolveStunServers(null, new Uri("wss://clip.example.com/ws"), 3478);
         Assert.Equal("stun:clip.example.com:3478", defaults[0]);
-        Assert.Contains("stun:stun.hitv.com:3478", defaults);
         Assert.Contains("stun:stun.chat.bilibili.com:3478", defaults);
         Assert.Contains("stun:stun.cloudflare.com:3478", defaults);
+        Assert.Contains("stun:stun.nextcloud.com:443", defaults);
+        Assert.DoesNotContain("stun:stun.hitv.com:3478", defaults);
 
         Assert.True(P2pDataChannelCodec.TryParseStunHostPort("stun:clip.example.com:3478", out var parsedHost, out var parsedPort));
         Assert.Equal("clip.example.com", parsedHost);
@@ -945,7 +946,14 @@ public class ProtocolTests
     [Fact]
     public async Task StunServerSelector_PrefersRelayPrimaryWithinGraceAndFallsBackWhenBlocked()
     {
-        var candidates = new[] { "stun:relay.example.com:3478", "stun:stun.hitv.com:3478", "stun:stun.cloudflare.com:3478" };
+        // Verify Binding Request matches libjuice's 40B SOFTWARE("libjuice") + FINGERPRINT wire format.
+        var knownTxId = Convert.FromHexString("ccfbc10fd5bfdd21fad4ceee");
+        var probePacket = StunServerSelector.BuildBindingRequest(knownTxId);
+        Assert.Equal(
+            "000100142112a442ccfbc10fd5bfdd21fad4ceee802200086c69626a75696365802800049385ac4e",
+            Convert.ToHexString(probePacket).ToLowerInvariant());
+
+        var candidates = new[] { "stun:relay.example.com:3478", "stun:stun.chat.bilibili.com:3478", "stun:stun.cloudflare.com:3478" };
 
         // 1. Primary (relay) succeeds slightly slower than fallback but within grace -> primary still wins & gets cached.
         var probeCalls = 0;

@@ -68,8 +68,8 @@ data class AppConfig(
         deviceName = name.trim().ifBlank { deviceName },
         relayUrl = if (relayEnabled) url.trim() else relayUrl,
         relayToken = if (relayEnabled) token.trim() else relayToken,
-        p2pEnabled = if (relayEnabled) p2p else p2pEnabled,
-        customStunServers = if (relayEnabled) stunServers.trim() else customStunServers,
+        p2pEnabled = p2p,
+        customStunServers = stunServers.trim(),
         lanHint = lan.trim()
     )
 

@@ -19,7 +19,11 @@ public sealed class StunServerSelector
     private const ushort StunBindingRequestType = 0x0001;
     private const ushort StunBindingSuccessResponseType = 0x0101;
     private const uint StunMagicCookie = 0x2112A442;
+    private const ushort StunAttrSoftware = 0x8022;
+    private const ushort StunAttrFingerprint = 0x8028;
+    private const uint StunFingerprintXor = 0x5354554E;
     private const int StunHeaderBytes = 20;
+    private static readonly byte[] SoftwareLibjuice = "libjuice"u8.ToArray();
 
     private readonly Func<string, CancellationToken, Task<bool>> _probeFunc;
     private readonly int _primaryGraceMs;
@@ -261,14 +265,48 @@ public sealed class StunServerSelector
         return false;
     }
 
-    internal static byte[] BuildBindingRequest(ReadOnlySpan<byte> txId)
+    /// <summary>
+    /// 构造与 libjuice 一致的 RFC 5389 STUN Binding Request（含 SOFTWARE="libjuice" 与 FINGERPRINT 属性），
+    /// 防止仅接受 20B 裸请求但丢弃带 FINGERPRINT 请求的 STUN 节点（如 stun.hitv.com）被误判可用。
+    /// </summary>
+    public static byte[] BuildBindingRequest(ReadOnlySpan<byte> txId)
     {
-        var req = new byte[StunHeaderBytes];
+        const int softwareAttrBytes = 4 + 8;     // type(2) + len(2) + "libjuice"(8)
+        const int fingerprintAttrBytes = 4 + 4;  // type(2) + len(2) + crc32^xor(4)
+        const int bodyBytes = softwareAttrBytes + fingerprintAttrBytes;
+
+        var req = new byte[StunHeaderBytes + bodyBytes];
         BinaryPrimitives.WriteUInt16BigEndian(req.AsSpan(0, 2), StunBindingRequestType);
-        BinaryPrimitives.WriteUInt16BigEndian(req.AsSpan(2, 2), 0);
+        BinaryPrimitives.WriteUInt16BigEndian(req.AsSpan(2, 2), bodyBytes);
         BinaryPrimitives.WriteUInt32BigEndian(req.AsSpan(4, 4), StunMagicCookie);
         txId.CopyTo(req.AsSpan(8, 12));
+
+        // SOFTWARE attribute (0x8022, length 8, "libjuice")
+        BinaryPrimitives.WriteUInt16BigEndian(req.AsSpan(20, 2), StunAttrSoftware);
+        BinaryPrimitives.WriteUInt16BigEndian(req.AsSpan(22, 2), (ushort)SoftwareLibjuice.Length);
+        SoftwareLibjuice.CopyTo(req.AsSpan(24, SoftwareLibjuice.Length));
+
+        // FINGERPRINT attribute (0x8028, length 4, CRC32(bytes[0..32]) ^ 0x5354554E)
+        var fpOffset = StunHeaderBytes + softwareAttrBytes;
+        var fingerprint = ComputeCrc32(req.AsSpan(0, fpOffset)) ^ StunFingerprintXor;
+        BinaryPrimitives.WriteUInt16BigEndian(req.AsSpan(fpOffset, 2), StunAttrFingerprint);
+        BinaryPrimitives.WriteUInt16BigEndian(req.AsSpan(fpOffset + 2, 2), 4);
+        BinaryPrimitives.WriteUInt32BigEndian(req.AsSpan(fpOffset + 4, 4), fingerprint);
         return req;
+    }
+
+    private static uint ComputeCrc32(ReadOnlySpan<byte> data)
+    {
+        var crc = 0xFFFFFFFFu;
+        foreach (var b in data)
+        {
+            crc ^= b;
+            for (var bit = 0; bit < 8; bit++)
+            {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+            }
+        }
+        return ~crc;
     }
 
     internal static bool IsValidBindingSuccessResponse(ReadOnlySpan<byte> response, ReadOnlySpan<byte> expectedTxId)

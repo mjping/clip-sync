@@ -153,9 +153,17 @@ class P2pFileRoutingTest {
 
     @Test
     fun stunServerSelectorPrefersPrimaryWithinGraceAndFallsBackWhenBlocked() = runBlocking {
+        // Verify Binding Request matches libjuice's 40B SOFTWARE("libjuice") + FINGERPRINT wire format.
+        val knownTxId = SyncCrypto.fromHex("ccfbc10fd5bfdd21fad4ceee")
+        val probePacket = StunServerSelector.buildBindingRequest(knownTxId)
+        assertEquals(
+            "000100142112a442ccfbc10fd5bfdd21fad4ceee802200086c69626a75696365802800049385ac4e",
+            SyncCrypto.toHexLower(probePacket)
+        )
+
         val candidates = listOf(
             "stun:relay.example.com:3478",
-            "stun:stun.hitv.com:3478",
+            "stun:stun.chat.bilibili.com:3478",
             "stun:stun.cloudflare.com:3478"
         )
 

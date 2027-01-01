@@ -44,7 +44,7 @@ public static class ProtocolConstants
     public const string CapabilityP2pV1 = "p2p_v1";
     public const string P2pDataChannelLabel = "clipsync-file-v1";
     public const long P2pMinFileSizeBytes = 1L * 1024 * 1024; // 1 MiB threshold for on-demand hole punch
-    public const int P2pConnectTimeoutMs = 4_500;
+    public const int P2pConnectTimeoutMs = 8_000;
     public const int P2pOfferTimeoutMs = 5_000;
     public const int P2pIdleTimeoutMs = 180_000;              // 3 min cached channel idle TTL
     public const int P2pKeepaliveIntervalMs = 15_000;         // 15s NAT keepalive while cached
@@ -56,9 +56,9 @@ public static class ProtocolConstants
 
     public static readonly IReadOnlyList<string> DefaultStunServers =
     [
-        "stun:stun.hitv.com:3478",
         "stun:stun.chat.bilibili.com:3478",
-        "stun:stun.cloudflare.com:3478"
+        "stun:stun.cloudflare.com:3478",
+        "stun:stun.nextcloud.com:443"
     ];
 
     public const string KindText = "text";

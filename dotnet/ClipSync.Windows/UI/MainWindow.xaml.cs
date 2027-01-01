@@ -2495,8 +2495,7 @@ public partial class MainWindow : Window
 
     private bool RelayInputsChanged => _settings.RelayEnabled &&
         (RelayUrlBox.Text.Trim() != _settings.RelayUrl ||
-         RelayTokenBox.Text.Trim() != _settings.RelayToken ||
-         CustomStunServersBox.Text.Trim() != _settings.CustomStunServers);
+         RelayTokenBox.Text.Trim() != _settings.RelayToken);
 
     private void RefreshSettingsSaveButton()
     {
@@ -2506,6 +2505,7 @@ public partial class MainWindow : Window
              FileDownloadDirBox.Text.Trim() != _settings.FileDownloadDir ||
              LanWsPortBox.Text.Trim() != _settings.LanWsPort.ToString() ||
              LanUdpPortBox.Text.Trim() != _settings.LanUdpPort.ToString() ||
+             CustomStunServersBox.Text.Trim() != _settings.CustomStunServers ||
              RelayInputsChanged);
         SaveSettingsButton.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -2544,8 +2544,8 @@ public partial class MainWindow : Window
         {
             updated.RelayUrl = relayUrl;
             updated.RelayToken = RelayTokenBox.Text.Trim();
-            updated.CustomStunServers = CustomStunServersBox.Text.Trim();
         }
+        updated.CustomStunServers = CustomStunServersBox.Text.Trim();
         updated.LanWsPort = wsPort;
         updated.LanUdpPort = udpPort;
         updated.FileDownloadDir = downloadDir;

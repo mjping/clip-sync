@@ -18,6 +18,7 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.security.SecureRandom
+import java.util.zip.CRC32
 
 /**
  * 基于 RFC 5389 UDP Binding 探测的 STUN 优先级选择器。
@@ -157,6 +158,12 @@ class StunServerSelector(
         const val DEFAULT_CACHE_TTL_MS = 300_000L
 
         private const val STUN_HEADER_BYTES = 20
+        private const val STUN_FINGERPRINT_XOR = 0x5354554EL
+        private val SOFTWARE_LIBJUICE = byteArrayOf(
+            0x80.toByte(), 0x22, 0x00, 0x08,
+            'l'.code.toByte(), 'i'.code.toByte(), 'b'.code.toByte(), 'j'.code.toByte(),
+            'u'.code.toByte(), 'i'.code.toByte(), 'c'.code.toByte(), 'e'.code.toByte()
+        )
         private val rng = SecureRandom()
 
         suspend fun probeUdpStun(stunUri: String): Boolean = withContext(Dispatchers.IO) {
@@ -190,17 +197,34 @@ class StunServerSelector(
             }
         }
 
+        /**
+         * 构造与 libjuice 一致的 RFC 5389 STUN Binding Request（含 SOFTWARE="libjuice" 与 FINGERPRINT 属性），
+         * 防止仅接受 20B 裸请求但丢弃带 FINGERPRINT 请求的 STUN 节点（如 stun.hitv.com）被误判可用。
+         */
         internal fun buildBindingRequest(txId: ByteArray): ByteArray {
-            val req = ByteArray(STUN_HEADER_BYTES)
+            val bodyBytes = SOFTWARE_LIBJUICE.size + 8 // SOFTWARE(12B) + FINGERPRINT(8B)
+            val req = ByteArray(STUN_HEADER_BYTES + bodyBytes)
             req[0] = 0x00
             req[1] = 0x01
-            req[2] = 0x00
-            req[3] = 0x00
+            req[2] = ((bodyBytes ushr 8) and 0xFF).toByte()
+            req[3] = (bodyBytes and 0xFF).toByte()
             req[4] = 0x21
             req[5] = 0x12
             req[6] = 0xA4.toByte()
             req[7] = 0x42
             System.arraycopy(txId, 0, req, 8, 12)
+            System.arraycopy(SOFTWARE_LIBJUICE, 0, req, STUN_HEADER_BYTES, SOFTWARE_LIBJUICE.size)
+
+            val fpOffset = STUN_HEADER_BYTES + SOFTWARE_LIBJUICE.size
+            val crc = CRC32().apply { update(req, 0, fpOffset) }.value xor STUN_FINGERPRINT_XOR
+            req[fpOffset] = 0x80.toByte()
+            req[fpOffset + 1] = 0x28
+            req[fpOffset + 2] = 0x00
+            req[fpOffset + 3] = 0x04
+            req[fpOffset + 4] = ((crc ushr 24) and 0xFFL).toByte()
+            req[fpOffset + 5] = ((crc ushr 16) and 0xFFL).toByte()
+            req[fpOffset + 6] = ((crc ushr 8) and 0xFFL).toByte()
+            req[fpOffset + 7] = (crc and 0xFFL).toByte()
             return req
         }
 

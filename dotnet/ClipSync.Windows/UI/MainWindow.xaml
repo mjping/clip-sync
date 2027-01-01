@@ -2095,30 +2095,7 @@
                                             <TextBlock Text="服务器门禁口令（可选）" Style="{StaticResource FieldLabel}"/>
                                             <TextBox x:Name="RelayTokenBox"
                                                      Style="{StaticResource ModernTextBox}"
-                                                     Tag="仅私有中转站设置了服务器门禁时填写"
-                                                     Margin="0,0,0,12"/>
-
-                                            <Border Background="#F8FAFC"
-                                                    BorderBrush="#E8EDF5"
-                                                    BorderThickness="1"
-                                                    CornerRadius="11"
-                                                    Padding="12,10"
-                                                    Margin="0,0,0,12">
-                                                <CheckBox x:Name="P2pEnabledCheck"
-                                                          Style="{StaticResource ToggleSwitch}"
-                                                          Checked="OnP2pSettingChanged"
-                                                          Unchecked="OnP2pSettingChanged">
-                                                    <StackPanel>
-                                                        <TextBlock Text="优先 P2P 文件直连" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
-                                                        <TextBlock Text="跨网发大文件优先打洞直连（省服务器带宽），失败自动回退中转" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
-                                                    </StackPanel>
-                                                </CheckBox>
-                                            </Border>
-
-                                            <TextBlock Text="自定义 STUN 服务器（可选）" Style="{StaticResource FieldLabel}"/>
-                                            <TextBox x:Name="CustomStunServersBox"
-                                                     Style="{StaticResource ModernTextBox}"
-                                                     Tag="留空使用中转站内置或默认国内 STUN（多个用逗号分隔）"/>
+                                                     Tag="仅私有中转站设置了服务器门禁时填写"/>
                                         </StackPanel>
                                     </StackPanel>
                                 </StackPanel>
@@ -2349,7 +2326,7 @@
                                                            FontSize="14"
                                                            FontWeight="SemiBold"
                                                            Foreground="{StaticResource TextPrimaryBrush}"/>
-                                                <TextBlock Text="组 ID、局域网入口、端口与日志"
+                                                <TextBlock Text="P2P 直连、组 ID、端口与日志"
                                                            FontSize="11.5"
                                                            Foreground="{StaticResource TextMutedBrush}"
                                                            Margin="0,3,0,0"/>
@@ -2440,6 +2417,29 @@
                                                 <TextBox x:Name="LanUdpPortBox" Style="{StaticResource ModernTextBox}" Tag="19528"/>
                                             </StackPanel>
                                         </Grid>
+
+                                        <Border Background="#F8FAFC"
+                                                BorderBrush="#E8EDF5"
+                                                BorderThickness="1"
+                                                CornerRadius="11"
+                                                Padding="12,10"
+                                                Margin="0,0,0,12">
+                                            <CheckBox x:Name="P2pEnabledCheck"
+                                                      Style="{StaticResource ToggleSwitch}"
+                                                      Checked="OnP2pSettingChanged"
+                                                      Unchecked="OnP2pSettingChanged">
+                                                <StackPanel>
+                                                    <TextBlock Text="优先 P2P 文件直连" FontSize="12.5" FontWeight="Medium" Foreground="#1E293B"/>
+                                                    <TextBlock Text="跨网发大文件优先打洞直连（省服务器带宽），失败自动回退中转" FontSize="11" Foreground="#8A94A6" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </CheckBox>
+                                        </Border>
+
+                                        <TextBlock Text="自定义 STUN 服务器（可选）" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox x:Name="CustomStunServersBox"
+                                                 Style="{StaticResource ModernTextBox}"
+                                                 Tag="留空优先使用中转站内置或默认 STUN（多个用逗号分隔）"
+                                                 Margin="0,0,0,14"/>
 
                                         <Border Background="#F8FAFC"
                                                 BorderBrush="#E8EDF5"

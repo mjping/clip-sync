@@ -2125,54 +2125,10 @@
                                     style="@style/Widget.ClipSync.TextInputLayout"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
-                                    android:layout_marginBottom="10dp"
                                     android:hint="服务器门禁口令（可选）">
 
                                     <com.google.android.material.textfield.TextInputEditText
                                         android:id="@+id/etRelayToken"
-                                        android:layout_width="match_parent"
-                                        android:layout_height="wrap_content"
-                                        android:singleLine="true"
-                                        android:textColor="@color/text_primary"
-                                        android:textSize="13.5sp" />
-                                </com.google.android.material.textfield.TextInputLayout>
-
-                                <LinearLayout
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginBottom="10dp"
-                                    android:background="@drawable/bg_soft_container"
-                                    android:orientation="vertical"
-                                    android:paddingHorizontal="12dp"
-                                    android:paddingVertical="8dp">
-
-                                    <com.google.android.material.materialswitch.MaterialSwitch
-                                        android:id="@+id/switchP2pEnabled"
-                                        style="@style/Widget.ClipSync.Switch"
-                                        android:layout_width="match_parent"
-                                        android:layout_height="wrap_content"
-                                        android:checked="true"
-                                        android:text="优先 P2P 文件直连" />
-
-                                    <TextView
-                                        android:layout_width="match_parent"
-                                        android:layout_height="wrap_content"
-                                        android:layout_marginTop="2dp"
-                                        android:text="跨网发大文件优先打洞直连（省服务器带宽），失败自动回退中转"
-                                        android:textColor="@color/text_muted"
-                                        android:textSize="11sp" />
-                                </LinearLayout>
-
-                                <com.google.android.material.textfield.TextInputLayout
-                                    style="@style/Widget.ClipSync.TextInputLayout"
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:hint="自定义 STUN 服务器（可选，逗号分隔）"
-                                    app:helperText="留空自动使用中转站内置或默认国内 STUN"
-                                    app:helperTextEnabled="true">
-
-                                    <com.google.android.material.textfield.TextInputEditText
-                                        android:id="@+id/etCustomStunServers"
                                         android:layout_width="match_parent"
                                         android:layout_height="wrap_content"
                                         android:singleLine="true"
@@ -2348,7 +2304,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_marginTop="2dp"
-                                    android:text="组 ID、局域网地址与日志"
+                                    android:text="P2P 直连、组 ID、局域网地址与日志"
                                     android:textColor="@color/text_muted"
                                     android:textSize="11.5sp" />
                             </LinearLayout>
@@ -2437,6 +2393,50 @@
 
                                 <com.google.android.material.textfield.TextInputEditText
                                     android:id="@+id/etLanHint"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:singleLine="true"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="13.5sp" />
+                            </com.google.android.material.textfield.TextInputLayout>
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="10dp"
+                                android:background="@drawable/bg_soft_container"
+                                android:orientation="vertical"
+                                android:paddingHorizontal="12dp"
+                                android:paddingVertical="8dp">
+
+                                <com.google.android.material.materialswitch.MaterialSwitch
+                                    android:id="@+id/switchP2pEnabled"
+                                    style="@style/Widget.ClipSync.Switch"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:checked="true"
+                                    android:text="优先 P2P 文件直连" />
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="2dp"
+                                    android:text="跨网发大文件优先打洞直连（省服务器带宽），失败自动回退中转"
+                                    android:textColor="@color/text_muted"
+                                    android:textSize="11sp" />
+                            </LinearLayout>
+
+                            <com.google.android.material.textfield.TextInputLayout
+                                style="@style/Widget.ClipSync.TextInputLayout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="12dp"
+                                android:hint="自定义 STUN 服务器（可选，逗号分隔）"
+                                app:helperText="留空优先使用中转站内置或默认 STUN"
+                                app:helperTextEnabled="true">
+
+                                <com.google.android.material.textfield.TextInputEditText
+                                    android:id="@+id/etCustomStunServers"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
                                     android:singleLine="true"

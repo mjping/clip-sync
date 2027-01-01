@@ -132,7 +132,7 @@ public sealed class P2pTransportManager : IAsyncDisposable
                 return session.AsStreamChannel();
             }
 
-            AppLogger.Info("P2P", $"P2P connect to {peerId} did not succeed within budget (session={sessionId}); falling back to Relay.");
+            AppLogger.Info("P2P", $"P2P connect to {peerId} did not succeed within budget (session={sessionId}, {session.FormatDiagnostics()}); falling back to Relay.");
             RemoveAndDisposeSession(peerId, session, sendCloseSignal: true);
             return null;
         }
@@ -209,7 +209,8 @@ public sealed class P2pTransportManager : IAsyncDisposable
                 if (_sessions.TryGetValue(peerId, out var closing) &&
                     string.Equals(closing.SessionId, sessionId, StringComparison.Ordinal))
                 {
-                    AppLogger.Info("P2P", $"Remote peer {peerId} sent p2p {payload.Kind} (session={sessionId}, reason={payload.Reason})");
+                    var diagSuffix = closing.HasEverOpened ? string.Empty : $", {closing.FormatDiagnostics()}";
+                    AppLogger.Info("P2P", $"Remote peer {peerId} sent p2p {payload.Kind} (session={sessionId}, reason={payload.Reason}{diagSuffix})");
                     RemoveAndDisposeSession(peerId, closing, sendCloseSignal: false);
                 }
                 else
@@ -399,17 +400,21 @@ public sealed class P2pTransportManager : IAsyncDisposable
         _ = Task.Run(() => session.Dispose());
     }
 
-    internal async Task SendEncryptedSignalAsync(string peerId, string sessionId, long seq, P2pSignalPayload payload)
+    internal async Task<bool> SendEncryptedSignalAsync(string peerId, string sessionId, long seq, P2pSignalPayload payload)
     {
-        if (Volatile.Read(ref _disposed) != 0) return;
+        if (Volatile.Read(ref _disposed) != 0) return false;
         try
         {
             var msg = SyncCrypto.EncryptP2pSignal(_keys, sessionId, _localDeviceId, peerId, seq, payload);
-            await _sendSignalAsync(msg, CancellationToken.None).ConfigureAwait(false);
+            var sent = await _sendSignalAsync(msg, CancellationToken.None).ConfigureAwait(false);
+            if (!sent)
+                AppLogger.Warn("P2P", $"Relay did not send p2p_signal ({payload.Kind}) to {peerId} (session={sessionId}, seq={seq})");
+            return sent;
         }
         catch (Exception ex)
         {
             AppLogger.Warn("P2P", $"Failed sending p2p_signal ({payload.Kind}) to {peerId}: {ex.Message}");
+            return false;
         }
     }
 
@@ -626,12 +631,23 @@ public sealed class P2pTransportManager : IAsyncDisposable
         private uint _nextMessageId;
         private long _lastTransferActivityTicks = DateTimeOffset.UtcNow.UtcTicks;
         private long _lastKeepaliveTicks = DateTimeOffset.UtcNow.UtcTicks;
+        private readonly long _createdTickMs = Environment.TickCount64;
+        private int _everOpened;
+        private int _localHostCandidates;
+        private int _localSrflxCandidates;
+        private int _remoteHostCandidates;
+        private int _remoteSrflxCandidates;
+        private int _signalSendFailures;
+        private string _localDescKind = "none";
+        private RtcState _lastPeerState = RtcState.New;
+        private RtcIceState _lastIceState = RtcIceState.New;
         private int _disposed;
 
         public string PeerId { get; }
         public string SessionId { get; }
         public string ChannelId => $"p2p:{PeerId}";
         public bool IsClosed => Volatile.Read(ref _disposed) != 0;
+        public bool HasEverOpened => Volatile.Read(ref _everOpened) != 0;
         public bool IsReady => Volatile.Read(ref _disposed) == 0 && _dc is { IsOpen: true };
 
         public PeerP2pSession(
@@ -654,19 +670,22 @@ public sealed class P2pTransportManager : IAsyncDisposable
                 var kind = string.Equals(type, "answer", StringComparison.OrdinalIgnoreCase)
                     ? P2pSignalPayload.KindAnswer
                     : P2pSignalPayload.KindOffer;
-                _ = _owner.SendEncryptedSignalAsync(PeerId, SessionId, NextSignalSeq(),
-                    new P2pSignalPayload(kind, Sdp: sdp));
+                Volatile.Write(ref _localDescKind, kind);
+                _ = SendSignalTrackedAsync(new P2pSignalPayload(kind, Sdp: sdp));
             };
             _pc.LocalCandidateReady += (cand, mid) =>
             {
                 if (IsClosed || ShouldFilterCandidate(cand, _excludedVirtualIps)) return;
-                _ = _owner.SendEncryptedSignalAsync(PeerId, SessionId, NextSignalSeq(),
-                    new P2pSignalPayload(P2pSignalPayload.KindCandidate, Candidate: cand, Mid: mid));
+                CountCandidate(cand, isLocal: true);
+                _ = SendSignalTrackedAsync(new P2pSignalPayload(P2pSignalPayload.KindCandidate, Candidate: cand, Mid: mid));
             };
             _pc.StateChanged += state =>
             {
+                _lastPeerState = state;
                 if (state is RtcState.Failed or RtcState.Closed)
                 {
+                    if (!HasEverOpened && state == RtcState.Failed)
+                        AppLogger.Info("P2P", $"PeerConnection failed before open for {PeerId} (session={SessionId}, {FormatDiagnostics()})");
                     _readyTcs.TrySetResult(false);
                     SignalBufferWake(false);
                     _owner.NotifyChannelDisconnected(PeerId, this);
@@ -674,8 +693,11 @@ public sealed class P2pTransportManager : IAsyncDisposable
             };
             _pc.IceStateChanged += state =>
             {
+                _lastIceState = state;
                 if (state == RtcIceState.Failed)
                 {
+                    if (!HasEverOpened)
+                        AppLogger.Info("P2P", $"ICE failed before open for {PeerId} (session={SessionId}, {FormatDiagnostics()})");
                     _readyTcs.TrySetResult(false);
                     SignalBufferWake(false);
                     _owner.NotifyChannelDisconnected(PeerId, this);
@@ -720,6 +742,7 @@ public sealed class P2pTransportManager : IAsyncDisposable
         public void AddOrQueueRemoteCandidate(string candidate, string mid)
         {
             if (IsClosed) return;
+            CountCandidate(candidate, isLocal: false);
             bool applyNow;
             lock (_gate)
             {
@@ -729,6 +752,39 @@ public sealed class P2pTransportManager : IAsyncDisposable
             }
             if (applyNow)
                 _pc.AddRemoteCandidate(candidate, mid);
+        }
+
+        public string FormatDiagnostics()
+        {
+            var elapsed = Environment.TickCount64 - _createdTickMs;
+            bool remoteSet;
+            int pendingRemote;
+            lock (_gate)
+            {
+                remoteSet = _remoteDescriptionSet;
+                pendingRemote = _pendingRemoteCandidates.Count;
+            }
+            return $"elapsed={elapsed}ms, ice={_lastIceState}, peer={_lastPeerState}, localDesc={Volatile.Read(ref _localDescKind)}, remoteDesc={remoteSet}, localCand={Volatile.Read(ref _localHostCandidates)}h/{Volatile.Read(ref _localSrflxCandidates)}s, remoteCand={Volatile.Read(ref _remoteHostCandidates)}h/{Volatile.Read(ref _remoteSrflxCandidates)}s(q={pendingRemote}), sigFail={Volatile.Read(ref _signalSendFailures)}";
+        }
+
+        private async Task SendSignalTrackedAsync(P2pSignalPayload payload)
+        {
+            var ok = await _owner.SendEncryptedSignalAsync(PeerId, SessionId, NextSignalSeq(), payload).ConfigureAwait(false);
+            if (!ok) Interlocked.Increment(ref _signalSendFailures);
+        }
+
+        private void CountCandidate(string candidate, bool isLocal)
+        {
+            if (candidate.Contains(" typ srflx", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isLocal) Interlocked.Increment(ref _localSrflxCandidates);
+                else Interlocked.Increment(ref _remoteSrflxCandidates);
+            }
+            else if (candidate.Contains(" typ host", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isLocal) Interlocked.Increment(ref _localHostCandidates);
+                else Interlocked.Increment(ref _remoteHostCandidates);
+            }
         }
 
         public async Task<bool> WaitUntilReadyAsync(int timeoutMs, CancellationToken ct)
@@ -885,9 +941,10 @@ public sealed class P2pTransportManager : IAsyncDisposable
             _dc = dc;
             dc.Opened += () =>
             {
+                Interlocked.Exchange(ref _everOpened, 1);
                 TouchActivity();
                 var pair = _pc.TryGetSelectedCandidatePair();
-                AppLogger.Info("P2P", $"P2P DataChannel opened to {PeerId} (session={SessionId}, pair={pair?.Local} <-> {pair?.Remote})");
+                AppLogger.Info("P2P", $"P2P DataChannel opened to {PeerId} (session={SessionId}, elapsed={Environment.TickCount64 - _createdTickMs}ms, pair={pair?.Local} <-> {pair?.Remote})");
                 _readyTcs.TrySetResult(true);
             };
             dc.Closed += () =>
