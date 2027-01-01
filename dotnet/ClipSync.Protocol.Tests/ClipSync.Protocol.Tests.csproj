@@ -2,6 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <IsPackable>false</IsPackable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
@@ -11,6 +12,12 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\ClipSync.Windows\Storage\HistoryDatabase.cs" Link="HistoryDatabase.cs" />
+    <Compile Include="..\ClipSync.Windows\Network\P2p\LibDataChannelNative.cs" Link="LibDataChannelNative.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\ClipSync.Windows\native\win-x64\datachannel.dll')">
+    <Content Include="..\ClipSync.Windows\native\win-x64\datachannel.dll" Link="datachannel.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\ClipSync.Protocol\ClipSync.Protocol.csproj" />

@@ -18,7 +18,12 @@ import com.clipsync.app.protocol.FileStreamFinal
 import com.clipsync.app.protocol.FileStreamMeta
 import com.clipsync.app.protocol.LanDiscoveryPacket
 import com.clipsync.app.protocol.LoopGuard
+import com.clipsync.app.protocol.P2pDataChannelCodec
+import com.clipsync.app.protocol.P2pFrameReassembler
+import com.clipsync.app.protocol.P2pFrameType
+import com.clipsync.app.protocol.P2pSignalPayload
 import com.clipsync.app.protocol.PairSecretsPayload
+import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.PairingUri
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
@@ -811,6 +816,76 @@ class ProtocolVectorsTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun p2pSignalCryptoAndSubFrameCodecWorks() {
+        val keys = SyncCrypto.deriveKeys("ClipSync-Test-Vector-Key-2026_v1")
+        val wrongKeys = SyncCrypto.deriveKeys("wrong-p2p-key-1234567890")
+        val nonce = SyncCrypto.fromHex("000102030405060708090a0b")
+
+        val payload = P2pSignalPayload(
+            kind = P2pSignalPayload.KIND_CANDIDATE,
+            candidate = "candidate:1 1 UDP 2130706431 2001:db8::1 54321 typ host",
+            mid = "0"
+        )
+        val msg = SyncCrypto.encryptP2pSignal(
+            keys = keys,
+            sessionId = "p2p-sess-01",
+            senderId = "win-test-01",
+            targetDeviceId = "android-test-01",
+            seq = 7L,
+            payload = payload,
+            deterministicNonce = nonce
+        )
+
+        assertEquals("p2p_signal", msg.t)
+        val decrypted = SyncCrypto.decryptP2pSignal(keys, msg)
+        assertEquals(P2pSignalPayload.KIND_CANDIDATE, decrypted.kind)
+        assertEquals(payload.candidate, decrypted.candidate)
+        assertEquals("0", decrypted.mid)
+
+        // Wrong key or tampered AAD must fail
+        var failedWrongKey = false
+        try { SyncCrypto.decryptP2pSignal(wrongKeys, msg) } catch (_: GeneralSecurityException) { failedWrongKey = true }
+        assertTrue(failedWrongKey)
+
+        var failedTamperedTarget = false
+        try { SyncCrypto.decryptP2pSignal(keys, msg.copy(targetDeviceId = "evil-peer")) } catch (_: GeneralSecurityException) { failedTamperedTarget = true }
+        assertTrue(failedTamperedTarget)
+
+        // Sub-framing 256 KiB + 128 B -> 9 sub-frames
+        val bigPayload = ByteArray(ProtocolConstants.FILE_STREAM_CHUNK_SIZE_BYTES + 128).also { SecureRandom().nextBytes(it) }
+        val parts = P2pDataChannelCodec.splitMessage(P2pFrameType.BINARY_FILE_CHUNK, 42L, bigPayload)
+        assertEquals(9, parts.size)
+
+        val reassembler = P2pFrameReassembler()
+        for (i in parts.lastIndex downTo 1) {
+            assertNull(reassembler.addSubFrame(parts[i]))
+        }
+        val done = reassembler.addSubFrame(parts[0])
+        assertNotNull(done)
+        assertEquals(P2pFrameType.BINARY_FILE_CHUNK, done!!.type)
+        assertEquals(42L, done.messageId)
+        assertArrayEquals(bigPayload, done.payload)
+
+        // Keepalive ping/pong
+        val ping = P2pDataChannelCodec.encodeKeepalive(P2pFrameType.KEEPALIVE_PING, 100L, 1735100099999L)
+        val pingDone = reassembler.addSubFrame(ping)
+        assertNotNull(pingDone)
+        assertEquals(1735100099999L, P2pDataChannelCodec.decodeKeepaliveTimestamp(pingDone!!.payload))
+
+        // STUN server resolution
+        val defaults = P2pDataChannelCodec.resolveStunServers(null, "wss://clip.example.com/ws", 3478)
+        assertEquals("stun:clip.example.com:3478", defaults[0])
+        assertTrue("stun:stun.miwifi.com:3478" in defaults)
+
+        val custom = P2pDataChannelCodec.resolveStunServers("my.stun.local, stun:[2001:db8::1]:3479, bad://ignore", "wss://clip.example.com/ws", 3478)
+        assertEquals(listOf("stun:my.stun.local:3478", "stun:[2001:db8::1]:3479", "stun:clip.example.com:3478"), custom)
+
+        // Legacy PeerInfo without capabilities
+        val legacyPeer = ProtocolJson.decode<PeerInfo>("""{"deviceId":"old-1","deviceName":"OldPhone","platform":"android"}""")
+        assertFalse(legacyPeer.supportsCapability(ProtocolConstants.CAPABILITY_P2P_V1))
     }
 
     private fun findVectorFile(): File {

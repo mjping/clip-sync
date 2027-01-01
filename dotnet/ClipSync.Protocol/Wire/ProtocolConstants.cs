@@ -40,6 +40,27 @@ public static class ProtocolConstants
     public const int DiscoveryReplayWindowMs = 300_000;       // 5 min clock skew tolerance
     public const int ReassemblyTimeoutMs = 60_000;
 
+    // P2P WebRTC DataChannel (libdatachannel) constants
+    public const string CapabilityP2pV1 = "p2p_v1";
+    public const string P2pDataChannelLabel = "clipsync-file-v1";
+    public const long P2pMinFileSizeBytes = 1L * 1024 * 1024; // 1 MiB threshold for on-demand hole punch
+    public const int P2pConnectTimeoutMs = 4_500;
+    public const int P2pOfferTimeoutMs = 5_000;
+    public const int P2pIdleTimeoutMs = 180_000;              // 3 min cached channel idle TTL
+    public const int P2pKeepaliveIntervalMs = 15_000;         // 15s NAT keepalive while cached
+    public const int P2pSubFramePayloadBytes = 32 * 1024;     // 32 KiB per SCTP DataChannel message
+    public const int P2pBufferedAmountHighWaterBytes = 1024 * 1024; // 1 MiB send backpressure high water
+    public const int P2pBufferedAmountLowWaterBytes = 256 * 1024;   // 256 KiB send backpressure low water
+    public const int MaxP2pSignalBytes = 32 * 1024;           // 32 KiB relay signaling frame cap
+    public const int DefaultStunPort = 3478;
+
+    public static readonly IReadOnlyList<string> DefaultStunServers =
+    [
+        "stun:stun.miwifi.com:3478",
+        "stun:stun.qq.com:3478",
+        "stun:stun.cloudflare.com:3478"
+    ];
+
     public const string KindText = "text";
     public const string KindImage = "image";
     public const string KindFile = "file";

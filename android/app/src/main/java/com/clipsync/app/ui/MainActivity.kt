@@ -337,7 +337,7 @@ class MainActivity : AppCompatActivity() {
             MainTab.CLIPBOARD -> "剪贴板"
             MainTab.FILES -> "传文件"
             MainTab.PAIRING -> "房间"
-            MainTab.SETTINGS -> "系统设置"
+            MainTab.SETTINGS -> "设置"
         }
 
         applyNavItemStyle(binding.navPillClipboard, binding.navIconClipboard, binding.navLabelClipboard, tab == MainTab.CLIPBOARD)
@@ -1009,7 +1009,11 @@ class MainActivity : AppCompatActivity() {
             applyRelaySwitch(isChecked)
         }
 
-        listOf(binding.etDeviceName, binding.etRelayUrl, binding.etRelayToken, binding.etLanHint).forEach { field ->
+        binding.switchP2pEnabled.setOnCheckedChangeListener { _, _ ->
+            if (!loadingSettingsUi) refreshSettingsSaveButton()
+        }
+
+        listOf(binding.etDeviceName, binding.etRelayUrl, binding.etRelayToken, binding.etCustomStunServers, binding.etLanHint).forEach { field ->
             field.doAfterTextChanged {
                 if (field === binding.etRelayUrl) updateRelayUrlPreview(it?.toString().orEmpty())
                 refreshSettingsSaveButton()
@@ -2410,6 +2414,8 @@ class MainActivity : AppCompatActivity() {
         binding.etRelayUrl.setText(config.relayUrl)
         updateRelayUrlPreview(config.relayUrl)
         binding.etRelayToken.setText(config.relayToken)
+        binding.switchP2pEnabled.isChecked = config.p2pEnabled
+        binding.etCustomStunServers.setText(config.customStunServers)
         binding.etLanHint.setText(config.lanHint)
         refreshSettingsSaveButton()
     }
@@ -2451,8 +2457,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun readSettingsInputs(current: AppConfig) = current.withSettingsInputs(
-        binding.etDeviceName.text.toString(), binding.etRelayUrl.text.toString(),
-        binding.etRelayToken.text.toString(), binding.etLanHint.text.toString()
+        name = binding.etDeviceName.text.toString(),
+        url = binding.etRelayUrl.text.toString(),
+        token = binding.etRelayToken.text.toString(),
+        lan = binding.etLanHint.text.toString(),
+        p2p = binding.switchP2pEnabled.isChecked,
+        stunServers = binding.etCustomStunServers.text.toString()
     )
 
     private fun refreshSettingsSaveButton() {

@@ -94,7 +94,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="7dp"
                 android:lineSpacingExtra="4dp"
-                android:text="1. 手机开启「开发者选项 → USB 调试」并用数据线连接电脑（首次点击允许）\n2. 打开 Windows 端 ClipSync →「系统设置」→「手机后台同步激活」点击「USB 一键激活」\n3. 激活成功后即可拔掉数据线（重启手机后需再次激活）"
+                android:text="1. 手机开启「开发者选项 → USB 调试」并用数据线连接电脑（首次点击允许）\n2. 打开 Windows 端 ClipSync →「设置」→「手机后台同步激活」点击「USB 一键激活」\n3. 激活成功后即可拔掉数据线（重启手机后需再次激活）"
                 android:textColor="@color/text_primary"
                 android:textSize="12.5sp" />
         </LinearLayout>

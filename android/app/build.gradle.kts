@@ -60,6 +60,13 @@ android {
         buildConfig = true
     }
 
+    packaging {
+        jniLibs {
+            // Direct APK distribution (GitHub Releases / Relay update proxy): compress native .so (~22MB smaller download)
+            useLegacyPackaging = true
+        }
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
@@ -78,6 +85,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("tel.schich:libdatachannel-java:0.24.1.1")
+    implementation("tel.schich:libdatachannel-java-android:0.24.1.1")
 
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")

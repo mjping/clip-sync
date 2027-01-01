@@ -28,6 +28,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -41,14 +43,27 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 
+/**
+ * 文件流式传输底层通道类型（用于区分局域网直连、跨网 P2P 打洞直连与中转兜底，并隔离各通道生命周期）。
+ */
+enum class StreamTransportKind {
+    LAN,
+    P2P,
+    RELAY
+}
+
 data class StreamTransportChannel(
     val channelId: String,
     val transportLabel: String,
-    val isLan: Boolean,
+    val kind: StreamTransportKind,
     val peerIds: List<String>,
     val sendText: (String) -> Boolean,
     val sendBinary: suspend (ByteArray) -> Boolean
-)
+) {
+    val isLan: Boolean get() = kind == StreamTransportKind.LAN
+    val isP2p: Boolean get() = kind == StreamTransportKind.P2P
+    val isRelay: Boolean get() = kind == StreamTransportKind.RELAY
+}
 
 class FileStreamTransferManager(
     private val scope: CoroutineScope,
@@ -59,7 +74,10 @@ class FileStreamTransferManager(
     private val getKeys: () -> DerivedKeys?,
     private val getLocalDeviceInfo: () -> Pair<String, String>,
     private val getLanChannels: () -> List<StreamTransportChannel>,
-    private val getRelayChannel: () -> StreamTransportChannel?
+    private val getRelayChannel: () -> StreamTransportChannel?,
+    private val getCachedP2pChannel: ((String) -> StreamTransportChannel?)? = null,
+    private val canAttemptP2p: ((String, Long) -> Boolean)? = null,
+    private val tryAcquireP2pChannel: (suspend (String, Long) -> StreamTransportChannel?)? = null
 ) {
     private val outgoing = ConcurrentHashMap<String, OutgoingSession>()
     private val incoming = ConcurrentHashMap<String, IncomingSession>()
@@ -160,7 +178,7 @@ class FileStreamTransferManager(
 
         try {
             return withContext(Dispatchers.IO + transferJob) {
-                // Phase 1: Offer negotiation (point-to-point when targetDeviceId is specified; LAN first with Relay failover)
+                // Phase 1: Offer negotiation (LAN > P2P > Relay automatic priority & fallback)
                 if (normalizedTargetId != null) {
                     val targetIds = listOf(normalizedTargetId)
                     if (targetedLanChannel != null) {
@@ -183,8 +201,61 @@ class FileStreamTransferManager(
                         session.waitForOfferResponses(1, ProtocolConstants.FILE_OFFER_LAN_TIMEOUT_MS)
 
                         if (session.acceptedReceiverCount == 0 && !session.wasExplicitlyRejected && relayHasTarget && relayChannel != null) {
-                            session.registerOfferedChannel(relayChannel)
-                            val fallbackOfferJson = ProtocolJson.encode(
+                            val p2pChannel = tryResolveP2pChannel(normalizedTargetId, totalBytes, transferId, showProbingStatus = true)
+                            if (p2pChannel != null) {
+                                session.registerOfferedChannel(p2pChannel)
+                                val p2pOfferJson = ProtocolJson.encode(
+                                    FileOfferMessage(
+                                        transferId = transferId,
+                                        senderId = localDeviceId,
+                                        ts = nowMs,
+                                        totalBytes = totalBytes,
+                                        chunkSize = chunkSize,
+                                        totalChunks = totalChunks,
+                                        baseNonce = baseNonceB64,
+                                        encryptedMeta = encryptedMetaB64,
+                                        excludeDeviceIds = null,
+                                        targetDeviceIds = targetIds
+                                    )
+                                )
+                                if (p2pChannel.sendText(p2pOfferJson)) {
+                                    session.waitForOfferResponses(1, ProtocolConstants.P2P_OFFER_TIMEOUT_MS)
+                                }
+                            }
+
+                            if (session.acceptedReceiverCount == 0 && !session.wasExplicitlyRejected) {
+                                fileTransferStore.updateProgress(transferId, 0L, 0.0, "中转", "切换中转等待对端响应...")
+                                session.registerOfferedChannel(relayChannel)
+                                val fallbackOfferJson = ProtocolJson.encode(
+                                    FileOfferMessage(
+                                        transferId = transferId,
+                                        senderId = localDeviceId,
+                                        ts = nowMs,
+                                        totalBytes = totalBytes,
+                                        chunkSize = chunkSize,
+                                        totalChunks = totalChunks,
+                                        baseNonce = baseNonceB64,
+                                        encryptedMeta = encryptedMetaB64,
+                                        excludeDeviceIds = null,
+                                        targetDeviceIds = targetIds
+                                    )
+                                )
+                                relayChannel.sendText(fallbackOfferJson)
+                                session.waitForAnyAccept(ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS)
+                            }
+                        }
+                    } else if (relayHasTarget && relayChannel != null) {
+                        var attemptedP2p = false
+                        var p2pChannel = getCachedP2pChannel?.invoke(normalizedTargetId)
+                        if (p2pChannel == null && canAttemptP2p?.invoke(normalizedTargetId, totalBytes) == true) {
+                            attemptedP2p = true
+                            p2pChannel = tryResolveP2pChannel(normalizedTargetId, totalBytes, transferId, showProbingStatus = true)
+                        }
+
+                        if (p2pChannel != null) {
+                            attemptedP2p = true
+                            session.registerOfferedChannel(p2pChannel)
+                            val p2pOfferJson = ProtocolJson.encode(
                                 FileOfferMessage(
                                     transferId = transferId,
                                     senderId = localDeviceId,
@@ -198,27 +269,33 @@ class FileStreamTransferManager(
                                     targetDeviceIds = targetIds
                                 )
                             )
-                            relayChannel.sendText(fallbackOfferJson)
-                            session.waitForAnyAccept(ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS)
+                            if (p2pChannel.sendText(p2pOfferJson)) {
+                                session.waitForOfferResponses(1, ProtocolConstants.P2P_OFFER_TIMEOUT_MS)
+                            }
                         }
-                    } else if (relayHasTarget && relayChannel != null) {
-                        session.registerOfferedChannel(relayChannel)
-                        val offerJson = ProtocolJson.encode(
-                            FileOfferMessage(
-                                transferId = transferId,
-                                senderId = localDeviceId,
-                                ts = nowMs,
-                                totalBytes = totalBytes,
-                                chunkSize = chunkSize,
-                                totalChunks = totalChunks,
-                                baseNonce = baseNonceB64,
-                                encryptedMeta = encryptedMetaB64,
-                                excludeDeviceIds = null,
-                                targetDeviceIds = targetIds
+
+                        if (session.acceptedReceiverCount == 0 && !session.wasExplicitlyRejected) {
+                            if (attemptedP2p) {
+                                fileTransferStore.updateProgress(transferId, 0L, 0.0, "中转", "P2P 未连通，自动切换中转...")
+                            }
+                            session.registerOfferedChannel(relayChannel)
+                            val offerJson = ProtocolJson.encode(
+                                FileOfferMessage(
+                                    transferId = transferId,
+                                    senderId = localDeviceId,
+                                    ts = nowMs,
+                                    totalBytes = totalBytes,
+                                    chunkSize = chunkSize,
+                                    totalChunks = totalChunks,
+                                    baseNonce = baseNonceB64,
+                                    encryptedMeta = encryptedMetaB64,
+                                    excludeDeviceIds = null,
+                                    targetDeviceIds = targetIds
+                                )
                             )
-                        )
-                        relayChannel.sendText(offerJson)
-                        session.waitForOfferResponses(1, ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS)
+                            relayChannel.sendText(offerJson)
+                            session.waitForOfferResponses(1, ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS)
+                        }
                     }
                 } else {
                     val offeredChannelIds = linkedSetOf<String>()
@@ -241,12 +318,45 @@ class FileStreamTransferManager(
                         ch.sendText(offerJson)
                     }
 
-                    var offeredPeerCount = lanPeerIds.size
-                    val hasNonLanRelayPeers = relayChannel != null && relayPeerIds.any { it !in lanPeerIds }
-                    if (relayChannel != null && (lanChannels.isEmpty() || hasNonLanRelayPeers)) {
+                    val p2pPeerIds = linkedSetOf<String>()
+                    val nonLanRelayPeers = relayPeerIds.filter { it !in lanPeerIds }
+                    if (relayChannel != null && nonLanRelayPeers.isNotEmpty()) {
+                        val p2pChannels = acquireP2pChannelsForPeers(
+                            nonLanRelayPeers,
+                            totalBytes,
+                            transferId,
+                            showProbingStatus = lanChannels.isEmpty()
+                        )
+                        for ((peerId, p2pCh) in p2pChannels) {
+                            offeredChannelIds.add(p2pCh.channelId)
+                            session.registerOfferedChannel(p2pCh)
+                            val p2pOfferJson = ProtocolJson.encode(
+                                FileOfferMessage(
+                                    transferId = transferId,
+                                    senderId = localDeviceId,
+                                    ts = nowMs,
+                                    totalBytes = totalBytes,
+                                    chunkSize = chunkSize,
+                                    totalChunks = totalChunks,
+                                    baseNonce = baseNonceB64,
+                                    encryptedMeta = encryptedMetaB64,
+                                    excludeDeviceIds = null,
+                                    targetDeviceIds = listOf(peerId)
+                                )
+                            )
+                            if (p2pCh.sendText(p2pOfferJson)) {
+                                p2pPeerIds.add(peerId)
+                            }
+                        }
+                    }
+
+                    val directPeerIds = lanPeerIds + p2pPeerIds
+                    var offeredPeerCount = directPeerIds.size
+                    val hasRemainingRelayPeers = relayChannel != null && relayPeerIds.any { it !in directPeerIds }
+                    if (relayChannel != null && (directPeerIds.isEmpty() || hasRemainingRelayPeers)) {
                         offeredChannelIds.add(relayChannel.channelId)
                         session.registerOfferedChannel(relayChannel)
-                        val excludes = lanPeerIds.toList().takeIf { it.isNotEmpty() }
+                        val excludes = directPeerIds.toList().takeIf { it.isNotEmpty() }
                         val offerJson = ProtocolJson.encode(
                             FileOfferMessage(
                                 transferId = transferId,
@@ -261,20 +371,20 @@ class FileStreamTransferManager(
                             )
                         )
                         relayChannel.sendText(offerJson)
-                        offeredPeerCount = (lanPeerIds + relayPeerIds).size
+                        offeredPeerCount = (directPeerIds + relayPeerIds).size
                     }
 
-                    val initialOfferTimeout = if (lanChannels.isNotEmpty()) {
-                        ProtocolConstants.FILE_OFFER_LAN_TIMEOUT_MS
+                    val initialOfferTimeout = if (directPeerIds.isNotEmpty()) {
+                        maxOf(ProtocolConstants.FILE_OFFER_LAN_TIMEOUT_MS, ProtocolConstants.P2P_OFFER_TIMEOUT_MS)
                     } else {
                         ProtocolConstants.FILE_OFFER_RELAY_TIMEOUT_MS
                     }
                     session.waitForOfferResponses(offeredPeerCount, initialOfferTimeout)
 
-                    if (lanChannels.isNotEmpty() && relayChannel != null) {
+                    if (directPeerIds.isNotEmpty() && relayChannel != null) {
                         val responded = session.getRespondedPeerIds()
-                        val missingLanPeers = lanPeerIds.filter { it !in responded && it in relayPeerIds }
-                        if (missingLanPeers.isNotEmpty()) {
+                        val missingDirectPeers = directPeerIds.filter { it !in responded && it in relayPeerIds }
+                        if (missingDirectPeers.isNotEmpty()) {
                             if (offeredChannelIds.add(relayChannel.channelId)) {
                                 session.registerOfferedChannel(relayChannel)
                             }
@@ -308,12 +418,9 @@ class FileStreamTransferManager(
                 }
 
                 val hasLan = activeChannels.any { it.isLan }
-                val hasRelay = activeChannels.any { !it.isLan }
-                finalTransportLabel = when {
-                    hasLan && hasRelay -> "局域网+中转"
-                    hasLan -> "局域网"
-                    else -> "中转"
-                }
+                val hasP2p = activeChannels.any { it.isP2p }
+                val hasRelay = activeChannels.any { it.isRelay }
+                finalTransportLabel = formatCombinedTransportLabel(hasLan, hasP2p, hasRelay)
                 fileTransferStore.updateProgress(transferId, 0L, 0.0, finalTransportLabel, "发送中 0%")
 
                 // Phase 2: Stream chunks from InputStream with constant memory + sliding window
@@ -432,7 +539,7 @@ class FileStreamTransferManager(
                     throw TransferAbortedException("等待对端校验确认超时", remoteCancelled = false)
                 }
 
-                val doneStatus = if (hasLan && !hasRelay) "已直连送达" else "已送达"
+                val doneStatus = if ((hasLan || hasP2p) && !hasRelay) "已直连送达" else "已送达"
                 AppLogger.info("FileStream", "Sent file ok: id=$transferId, name=${source.fileName}, bytes=$totalBytes, transport=$finalTransportLabel")
                 fileTransferStore.markCompleted(transferId, source.fileName, source.localUri, finalTransportLabel, doneStatus)
                 null
@@ -620,9 +727,94 @@ class FileStreamTransferManager(
             outSession.pruneRelayReceiversNotIn(onlineIds)
         }
         for (inSession in incoming.values) {
-            if (!inSession.replyChannel.isLan && inSession.offer.senderId !in onlineIds) {
+            if (inSession.replyChannel.isRelay && inSession.offer.senderId !in onlineIds) {
                 inSession.abortFromDisconnect("发送方已离线，已清理临时文件")
             }
+        }
+    }
+
+    private suspend fun tryResolveP2pChannel(
+        peerId: String,
+        totalBytes: Long,
+        transferId: String,
+        showProbingStatus: Boolean
+    ): StreamTransportChannel? {
+        getCachedP2pChannel?.invoke(peerId)?.let { return it }
+        val acquirer = tryAcquireP2pChannel ?: return null
+        if (canAttemptP2p?.invoke(peerId, totalBytes) != true) return null
+
+        if (showProbingStatus) {
+            fileTransferStore.updateProgress(transferId, 0L, 0.0, "P2P 探测", "正在尝试 P2P 直连...")
+        }
+        return try {
+            acquirer(peerId, totalBytes)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLogger.warn("FileStream", "P2P acquire failed for $peerId, falling back to Relay: ${t.message}")
+            null
+        }
+    }
+
+    private suspend fun acquireP2pChannelsForPeers(
+        candidatePeerIds: List<String>,
+        totalBytes: Long,
+        transferId: String,
+        showProbingStatus: Boolean
+    ): List<Pair<String, StreamTransportChannel>> {
+        val resolved = ArrayList<Pair<String, StreamTransportChannel>>()
+        val toPunch = ArrayList<String>()
+
+        for (peerId in candidatePeerIds) {
+            val cached = getCachedP2pChannel?.invoke(peerId)
+            if (cached != null) {
+                resolved.add(peerId to cached)
+            } else if (tryAcquireP2pChannel != null && canAttemptP2p?.invoke(peerId, totalBytes) == true) {
+                toPunch.add(peerId)
+            }
+        }
+
+        val acquirer = tryAcquireP2pChannel
+        if (toPunch.isEmpty() || acquirer == null) return resolved
+
+        if (showProbingStatus && resolved.isEmpty()) {
+            fileTransferStore.updateProgress(transferId, 0L, 0.0, "P2P 探测", "正在尝试 P2P 直连...")
+        }
+
+        val jobs = toPunch.map { peerId ->
+            scope.async(Dispatchers.IO) {
+                try {
+                    peerId to acquirer(peerId, totalBytes)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    AppLogger.warn("FileStream", "P2P acquire failed for $peerId: ${t.message}")
+                    peerId to null
+                }
+            }
+        }
+        for ((peerId, ch) in jobs.awaitAll()) {
+            if (ch != null) resolved.add(peerId to ch)
+        }
+        return resolved
+    }
+
+    companion object {
+        internal fun formatCombinedTransportLabel(hasLan: Boolean, hasP2p: Boolean, hasRelay: Boolean): String {
+            val activeCount = (if (hasLan) 1 else 0) + (if (hasP2p) 1 else 0) + (if (hasRelay) 1 else 0)
+            if (activeCount == 0) return "离线"
+            if (activeCount == 1) {
+                return when {
+                    hasLan -> "局域网"
+                    hasP2p -> "P2P 直连"
+                    else -> "中转"
+                }
+            }
+            val parts = ArrayList<String>(3)
+            if (hasLan) parts.add("局域网")
+            if (hasP2p) parts.add("P2P")
+            if (hasRelay) parts.add("中转")
+            return parts.joinToString("+")
         }
     }
 
@@ -1031,7 +1223,7 @@ class FileStreamTransferManager(
 
         fun pruneRelayReceiversNotIn(onlineRelayPeerIds: Set<String>) {
             synchronized(gate) {
-                val removed = receivers.values.filter { !it.channel.isLan && it.deviceId !in onlineRelayPeerIds }.map { it.deviceId }
+                val removed = receivers.values.filter { it.channel.isRelay && it.deviceId !in onlineRelayPeerIds }.map { it.deviceId }
                 for (id in removed) receivers.remove(id)
                 if (removed.isNotEmpty()) {
                     if (receivers.isEmpty() && abortReason == null) abortReason = "对端已离线"

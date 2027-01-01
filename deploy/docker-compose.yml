@@ -7,6 +7,8 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8787:8787"
+      # Optional: expose built-in stateless UDP STUN responder for P2P hole-punching
+      # - "3478:3478/udp"
     environment:
       - ASPNETCORE_URLS=http://0.0.0.0:8787
       # Optional: set an access token if you want to restrict VPS relay usage
@@ -15,4 +17,6 @@ services:
       - CLIPSYNC_ALLOWED_GROUPS=
       # Keep clipboard cache below container memory limit so LRU eviction triggers before OOM-Kill
       - CLIPSYNC_MAX_CACHE_BYTES=67108864
+      # Optional: set to 3478 (and expose 3478/udp above) to enable built-in lightweight UDP STUN
+      # - CLIPSYNC_STUN_UDP_PORT=3478
     mem_limit: 256m

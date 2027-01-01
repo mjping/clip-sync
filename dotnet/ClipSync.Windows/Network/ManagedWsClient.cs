@@ -31,6 +31,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
     private readonly bool _isLanDirect;
     private readonly Func<(string? EventId, long Ts)> _getLatestLocalInfo;
     private readonly Func<(string RoomName, bool VisibleInLobby)>? _getRoomMeta;
+    private readonly Func<List<string>?>? _getCapabilities;
 
     private readonly CancellationTokenSource _rootCts = new();
     private readonly ChunkReassembler _reassembler = new();
@@ -43,6 +44,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
     private volatile WsClientState _state = WsClientState.Disconnected;
     private volatile string _lastError = string.Empty;
     private volatile string? _publicRoomId;
+    private int _advertisedStunPort;
     private TaskCompletionSource<bool>? _reconnectWakeTcs;
     private CancellationTokenSource? _attemptCts;
     private List<PeerInfo> _peers = [];
@@ -53,6 +55,14 @@ public sealed class ManagedWsClient : IAsyncDisposable
     public WsClientState State => _state;
     public string LastError => _lastError;
     public string? PublicRoomId => _publicRoomId;
+    public int? AdvertisedStunPort
+    {
+        get
+        {
+            var port = Volatile.Read(ref _advertisedStunPort);
+            return port > 0 ? port : null;
+        }
+    }
     public IReadOnlyList<PeerInfo> Peers => _peers;
     public bool IsReady => _state == WsClientState.Ready && _activeConn is { IsOpen: true };
 
@@ -69,6 +79,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
     public event Action<FileDoneMessage>? FileDoneReceived;
     public event Action<FileAckMessage>? FileAckReceived;
     public event Action<FileCancelMessage>? FileCancelReceived;
+    public event Action<P2pSignalMessage>? P2pSignalReceived;
     public event Action<string, bool>? RoomMetaSynced;
 
     public ManagedWsClient(
@@ -79,7 +90,8 @@ public sealed class ManagedWsClient : IAsyncDisposable
         bool isLanDirect,
         string? relayToken,
         Func<(string? EventId, long Ts)> getLatestLocalInfo,
-        Func<(string RoomName, bool VisibleInLobby)>? getRoomMeta = null)
+        Func<(string RoomName, bool VisibleInLobby)>? getRoomMeta = null,
+        Func<List<string>?>? getCapabilities = null)
     {
         _endpoint = endpoint;
         _keys = keys;
@@ -89,6 +101,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
         _relayToken = relayToken;
         _getLatestLocalInfo = getLatestLocalInfo;
         _getRoomMeta = getRoomMeta;
+        _getCapabilities = getCapabilities;
     }
 
     public void Start()
@@ -263,6 +276,23 @@ public sealed class ManagedWsClient : IAsyncDisposable
         }
     }
 
+    public async Task<bool> SendP2pSignalAsync(P2pSignalMessage signal, CancellationToken ct)
+    {
+        var conn = _activeConn;
+        if (conn is null || !conn.IsOpen || _state != WsClientState.Ready)
+            return false;
+
+        try
+        {
+            await conn.SendControlAsync(signal, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private async Task RunLoopAsync(CancellationToken ct)
     {
         var attempt = 0;
@@ -311,9 +341,10 @@ public sealed class ManagedWsClient : IAsyncDisposable
                     ? SyncCrypto.ComputeRelayAuthSignature(_relayToken, challenge.Nonce, _keys.GroupId, _deviceId, ProtocolConstants.PlatformWindows)
                     : null;
                 var roomMeta = !_isLanDirect && _getRoomMeta is not null ? _getRoomMeta() : ((string?)null, (bool?)null);
+                var capabilities = !_isLanDirect ? _getCapabilities?.Invoke() : null;
 
                 await conn.SendControlAsync(
-                    AuthMessage.Create(_keys.GroupId, _deviceId, _deviceName, ProtocolConstants.PlatformWindows, latestId, latestTs, clientSig, relaySig, roomMeta.Item1, roomMeta.Item2),
+                    AuthMessage.Create(_keys.GroupId, _deviceId, _deviceName, ProtocolConstants.PlatformWindows, latestId, latestTs, clientSig, relaySig, roomMeta.Item1, roomMeta.Item2, expectedPublicRoomId: null, capabilities: capabilities),
                     sessionCts.Token).ConfigureAwait(false);
 
                 var authRespRaw = await conn.ReceiveMessageAsync(10_000, sessionCts.Token).ConfigureAwait(false);
@@ -351,8 +382,10 @@ public sealed class ManagedWsClient : IAsyncDisposable
                 _reassembler.Clear();
                 attempt = 0;
                 _publicRoomId = authOk.PublicRoomId;
+                Volatile.Write(ref _advertisedStunPort, authOk.StunPort ?? 0);
                 _peers = authOk.Peers ?? [];
-                AppLogger.Info("WsClient", $"Connected ({(_isLanDirect ? "LAN" : "Relay")}) to {_endpoint.Host}:{_endpoint.Port}, peers={_peers.Count}");
+                AppLogger.Info("WsClient", $"Connected ({(_isLanDirect ? "LAN" : "Relay")}) to {_endpoint.Host}:{_endpoint.Port}, peers={_peers.Count}" +
+                    (authOk.StunPort is > 0 ? $", stunPort={authOk.StunPort}" : string.Empty));
                 SetState(WsClientState.Ready, string.Empty);
                 PeersChanged?.Invoke(_peers);
                 Authenticated?.Invoke(authOk);
@@ -367,6 +400,7 @@ public sealed class ManagedWsClient : IAsyncDisposable
                     await sessionCts.CancelAsync().ConfigureAwait(false);
                     try { await heartbeatTask.ConfigureAwait(false); } catch { }
                     _activeConn = null;
+                    Volatile.Write(ref _advertisedStunPort, 0);
                     _peers = [];
                     PeersChanged?.Invoke(_peers);
                     ClearPendingPongs();
@@ -530,6 +564,12 @@ public sealed class ManagedWsClient : IAsyncDisposable
                     {
                         var cancel = ControlMessageParser.Deserialize<FileCancelMessage>(json);
                         FileCancelReceived?.Invoke(cancel);
+                        break;
+                    }
+                    case "p2p_signal":
+                    {
+                        var signal = ControlMessageParser.Deserialize<P2pSignalMessage>(json);
+                        P2pSignalReceived?.Invoke(signal);
                         break;
                     }
                 }

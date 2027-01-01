@@ -23,6 +23,7 @@ import com.clipsync.app.protocol.FileOfferMessage
 import com.clipsync.app.protocol.FileStreamCodec
 import com.clipsync.app.protocol.ListRoomsMessage
 import com.clipsync.app.protocol.LobbyRoomInfo
+import com.clipsync.app.protocol.P2pSignalMessage
 import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.PeersMessage
 import com.clipsync.app.protocol.PingMessage
@@ -122,7 +123,9 @@ class ManagedWsClient(
     private val getRoomMeta: (() -> Pair<String, Boolean>)? = null,
     private val onRoomMetaSynced: (String, Boolean) -> Unit = { _, _ -> },
     private val onDeleteItemReceived: (DeleteItemMessage) -> Unit = {},
-    private val onDeleteItemsReceived: (DeleteItemsMessage) -> Unit = {}
+    private val onDeleteItemsReceived: (DeleteItemsMessage) -> Unit = {},
+    private val getCapabilities: (() -> List<String>?)? = null,
+    private val onP2pSignalReceived: (P2pSignalMessage) -> Unit = {}
 ) {
     private val backoffSec = intArrayOf(1, 2, 4, 8, 15, 30)
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -145,6 +148,10 @@ class ManagedWsClient(
 
     @Volatile
     var publicRoomId: String? = null
+        private set
+
+    @Volatile
+    var advertisedStunPort: Int? = null
         private set
 
     private val okHttp = OkHttpClient.Builder()
@@ -267,6 +274,12 @@ class ManagedWsClient(
     fun sendControlJson(json: String): Boolean {
         val ws = activeSocket ?: return false
         return runCatching { ws.send(json) }.getOrDefault(false)
+    }
+
+    fun sendP2pSignal(signal: P2pSignalMessage): Boolean {
+        val ws = activeSocket ?: return false
+        if (state != WsClientState.Ready) return false
+        return runCatching { ws.send(ProtocolJson.encode(signal)) }.getOrDefault(false)
     }
 
     suspend fun sendRoomMetaAndAwait(roomName: String, visibleInLobby: Boolean): RoomMetaResultMessage? {
@@ -416,6 +429,7 @@ class ManagedWsClient(
                                     )
                                 } else null
                                 val meta = if (!isLanDirect) getRoomMeta?.invoke() else null
+                                val capabilities = if (!isLanDirect) getCapabilities?.invoke() else null
 
                                 val auth = AuthMessage(
                                     groupId = keys.groupId,
@@ -427,7 +441,8 @@ class ManagedWsClient(
                                     sig = sig,
                                     relaySig = relaySig,
                                     roomName = meta?.first,
-                                    roomVisible = meta?.second
+                                    roomVisible = meta?.second,
+                                    capabilities = capabilities
                                 )
                                 webSocket.send(ProtocolJson.encode(auth))
                             }.onFailure {
@@ -473,8 +488,13 @@ class ManagedWsClient(
                                 reassembler.clear()
                                 attempt = 0
                                 publicRoomId = ok.publicRoomId
+                                advertisedStunPort = ok.stunPort
                                 peers = ok.peers
-                                AppLogger.info("WsClient", "Connected ($transportTag) to $endpointUrl, peers=${peers.size}")
+                                AppLogger.info(
+                                    "WsClient",
+                                    "Connected ($transportTag) to $endpointUrl, peers=${peers.size}" +
+                                        if (ok.stunPort != null) ", stunPort=${ok.stunPort}" else ""
+                                )
                                 setState(WsClientState.Ready, "")
                                 onPeersChanged(peers)
                                 onAuthenticated(ok)
@@ -592,6 +612,13 @@ class ManagedWsClient(
                                 onFileCancelReceived(cancel)
                             }
                         }
+
+                        "p2p_signal" -> {
+                            runCatching {
+                                val signal = ProtocolJson.decode<P2pSignalMessage>(text)
+                                onP2pSignalReceived(signal)
+                            }
+                        }
                     }
                 }
 
@@ -647,6 +674,7 @@ class ManagedWsClient(
             if (activeSocket === ws) activeSocket = null
             if (currentSocket === ws) currentSocket = null
             if (currentSessionDone === sessionDone) currentSessionDone = null
+            advertisedStunPort = null
             if (peers.isNotEmpty()) {
                 peers = emptyList()
                 onPeersChanged(peers)

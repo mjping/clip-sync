@@ -130,3 +130,17 @@ JSON UTF-8 datagram:
 
 - QR Pairing URI: `clipsync://pair?v=1&k=<urlEncodedSyncKey>&r=<urlEncodedRelayUrl>&lan=<urlEncodedLanHostPort>`
 - Interactive LAN Pairing (over `ws://<lan-ip>:19527/ws`): after server `challenge`, client sends `pair_req` (with ephemeral P-256 X.509 SPKI public key), server replies `pair_verify` (with its ephemeral P-256 public key), both derive a 6-digit SAS code and HKDF-SHA256 `pairKey`; upon explicit user confirmation on the server, server sends `pair_ok` with AES-256-GCM encrypted `PairSecretsPayload(syncKey, relayUrl, relayToken)`.
+
+## 6. P2P File Transfer Signaling & DataChannel Sub-Framing (`p2p_v1`)
+
+1. **Capability Negotiation & Optional Built-in STUN**:
+   - Clients advertise optional `capabilities: ["p2p_v1"]` in `auth`; Relay echoes sanitized `capabilities` in `auth_ok.peers` and `peers` broadcasts.
+   - If Relay runs its optional built-in RFC 5389 UDP STUN responder (`CLIPSYNC_STUN_UDP_PORT`), `auth_ok` includes `stunPort`.
+2. **End-to-End Encrypted Signaling (`p2p_signal`)**:
+   - `{"t":"p2p_signal","sessionId":"...","senderId":"...","targetDeviceId":"...","seq":1,"nonce":"<b64 12B>","encryptedPayload":"<b64 AES-256-GCM>"}`
+   - `AAD = UTF8("v1|p2p-signal|" + groupId + "|" + sessionId + "|" + senderId + "|" + targetDeviceId + "|" + seq)`.
+   - Plaintext JSON: `{"kind":"offer|answer|candidate|reject|close","sdp":"...","candidate":"...","mid":"...","reason":"..."}`.
+   - Relay validates `senderId == session.DeviceId`, enforces size/rate limits, and forwards strictly within the same `GroupRoom` to `targetDeviceId`.
+3. **WebRTC DataChannel (`clipsync-file-v1`) Sub-Framing**:
+   - Every SCTP binary message uses a 9-byte big-endian header: `[1B type][4B uint32 messageId][2B uint16 partIndex][2B uint16 totalParts][payload <= 32768B]`.
+   - `type`: `0x01` (UTF-8 file control JSON), `0x02` (raw `FileStreamCodec` `0x02` binary chunk frame), `0x03` (8B keepalive ping), `0x04` (8B keepalive pong).

@@ -962,7 +962,7 @@ public partial class App : System.Windows.Application
                     res.IsInstalledMode ? "下载更新" : "下载安装版",
                     buttonEnabled: true,
                     usePrimaryAccent: true);
-                _mainWindow?.ShowNotice($"发现新版本 v{res.TargetVersion}，可在弹窗或「系统设置 → 软件更新」中升级");
+                _mainWindow?.ShowNotice($"发现新版本 v{res.TargetVersion}，可在弹窗或「设置 → 软件更新」中升级");
 
                 if (!string.IsNullOrWhiteSpace(res.TargetVersion) &&
                     !string.Equals(_startupPromptedVersion, res.TargetVersion, StringComparison.OrdinalIgnoreCase))

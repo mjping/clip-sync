@@ -5,6 +5,8 @@ import com.clipsync.app.protocol.FileDoneMessage
 import com.clipsync.app.protocol.FileOfferMessage
 import com.clipsync.app.protocol.FileStreamFinal
 import com.clipsync.app.protocol.FileStreamMeta
+import com.clipsync.app.protocol.P2pSignalMessage
+import com.clipsync.app.protocol.P2pSignalPayload
 import com.clipsync.app.protocol.PairSecretsPayload
 import com.clipsync.app.protocol.ProtocolConstants
 import com.clipsync.app.protocol.ProtocolJson
@@ -321,6 +323,15 @@ object SyncCrypto {
     ): ByteArray =
         "v1|file-done|$groupId|$transferId|$senderId|$totalBytes|$totalChunks".toByteArray(StandardCharsets.UTF_8)
 
+    fun buildP2pSignalAad(
+        groupId: String,
+        sessionId: String,
+        senderId: String,
+        targetDeviceId: String,
+        seq: Long
+    ): ByteArray =
+        "v1|p2p-signal|$groupId|$sessionId|$senderId|$targetDeviceId|$seq".toByteArray(StandardCharsets.UTF_8)
+
     fun generateStreamBaseNonce(): ByteArray = ByteArray(12).also { rng.nextBytes(it) }
 
     fun deriveStreamNonce(baseNonce: ByteArray, domain: Byte, sequence: Long): ByteArray {
@@ -438,6 +449,65 @@ object SyncCrypto {
             throw GeneralSecurityException("File done envelope does not match authenticated digest.")
         }
         return finalMeta
+    }
+
+    /**
+     * 使用房间派生密钥加密 P2P 信令明文并封装为可经中转站定向转发的 P2pSignalMessage。
+     */
+    fun encryptP2pSignal(
+        keys: DerivedKeys,
+        sessionId: String,
+        senderId: String,
+        targetDeviceId: String,
+        seq: Long,
+        payload: P2pSignalPayload,
+        deterministicNonce: ByteArray? = null
+    ): P2pSignalMessage {
+        require(sessionId.isNotBlank() && senderId.isNotBlank() && targetDeviceId.isNotBlank()) {
+            "P2P signal sessionId/senderId/targetDeviceId must be non-empty."
+        }
+        require(seq >= 0L) { "P2P signal seq must be non-negative." }
+
+        val nonce = if (deterministicNonce != null) {
+            require(deterministicNonce.size == 12) { "Nonce must be 12 bytes." }
+            deterministicNonce.copyOf()
+        } else {
+            ByteArray(12).also { rng.nextBytes(it) }
+        }
+        val plaintext = ProtocolJson.encode(payload).toByteArray(StandardCharsets.UTF_8)
+        val aad = buildP2pSignalAad(keys.groupId, sessionId, senderId, targetDeviceId, seq)
+        val cipher = encryptAead(keys.encKey, nonce, plaintext, 0, plaintext.size, aad)
+        return P2pSignalMessage(
+            sessionId = sessionId,
+            senderId = senderId,
+            targetDeviceId = targetDeviceId,
+            seq = seq,
+            nonce = Base64.getEncoder().encodeToString(nonce),
+            encryptedPayload = Base64.getEncoder().encodeToString(cipher)
+        )
+    }
+
+    /**
+     * 校验 AAD 并解密收到的 P2P 加密信令载荷。
+     */
+    fun decryptP2pSignal(keys: DerivedKeys, message: P2pSignalMessage): P2pSignalPayload {
+        if (message.sessionId.isBlank() ||
+            message.senderId.isBlank() ||
+            message.targetDeviceId.isBlank() ||
+            message.seq < 0L ||
+            message.nonce.isBlank() ||
+            message.encryptedPayload.isBlank()
+        ) {
+            throw GeneralSecurityException("Incomplete P2P signal envelope.")
+        }
+        val nonce = Base64.getDecoder().decode(message.nonce)
+        if (nonce.size != 12) throw GeneralSecurityException("Invalid P2P signal nonce length: ${nonce.size}")
+        val cipher = Base64.getDecoder().decode(message.encryptedPayload)
+        val aad = buildP2pSignalAad(keys.groupId, message.sessionId, message.senderId, message.targetDeviceId, message.seq)
+        val plaintext = decryptAead(keys.encKey, nonce, cipher, aad)
+        val payload = ProtocolJson.decode<P2pSignalPayload>(String(plaintext, StandardCharsets.UTF_8))
+        if (payload.kind.isBlank()) throw GeneralSecurityException("Missing P2P signal payload kind.")
+        return payload
     }
 
     private fun encryptAead(

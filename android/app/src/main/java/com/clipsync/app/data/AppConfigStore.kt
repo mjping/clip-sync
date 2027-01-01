@@ -42,6 +42,8 @@ data class AppConfig(
     val relayEnabled: Boolean = false,
     val relayUrl: String,
     val relayToken: String,
+    val p2pEnabled: Boolean = true,
+    val customStunServers: String = "",
     val lanHint: String,
     val lanUdpPort: Int,
     val autoStartOnBoot: Boolean,
@@ -55,10 +57,19 @@ data class AppConfig(
     val effectiveRelayToken: String get() = if (relayEnabled) relayToken.trim() else ""
 
     /** 只提交可编辑字段。关闭中转时保留已保存的服务器信息，不提交收起的草稿。 */
-    fun withSettingsInputs(name: String, url: String, token: String, lan: String): AppConfig = copy(
+    fun withSettingsInputs(
+        name: String,
+        url: String,
+        token: String,
+        lan: String,
+        p2p: Boolean = p2pEnabled,
+        stunServers: String = customStunServers
+    ): AppConfig = copy(
         deviceName = name.trim().ifBlank { deviceName },
         relayUrl = if (relayEnabled) url.trim() else relayUrl,
         relayToken = if (relayEnabled) token.trim() else relayToken,
+        p2pEnabled = if (relayEnabled) p2p else p2pEnabled,
+        customStunServers = if (relayEnabled) stunServers.trim() else customStunServers,
         lanHint = lan.trim()
     )
 
@@ -232,6 +243,8 @@ class AppConfigStore(context: Context) {
             relayUrl.isNotBlank()
         }
         val relayToken = prefs.getString("relay_token", "") ?: ""
+        val p2pEnabled = prefs.getBoolean("p2p_enabled", true)
+        val customStunServers = prefs.getString("custom_stun_servers", "") ?: ""
         val lanHint = prefs.getString("lan_hint", "") ?: ""
         val lanUdpPort = prefs.getInt("lan_udp_port", ProtocolConstants.DEFAULT_LAN_UDP_PORT)
         val autoStart = prefs.getBoolean("auto_start", true)
@@ -255,6 +268,8 @@ class AppConfigStore(context: Context) {
             relayEnabled = relayEnabled,
             relayUrl = relayUrl,
             relayToken = relayToken,
+            p2pEnabled = p2pEnabled,
+            customStunServers = customStunServers,
             lanHint = lanHint,
             lanUdpPort = lanUdpPort,
             autoStartOnBoot = autoStart,
@@ -292,6 +307,8 @@ class AppConfigStore(context: Context) {
             .putBoolean("relay_enabled", normalized.relayEnabled)
             .putString("relay_url", normalized.relayUrl.trim())
             .putString("relay_token", normalized.relayToken.trim())
+            .putBoolean("p2p_enabled", normalized.p2pEnabled)
+            .putString("custom_stun_servers", normalized.customStunServers.trim())
             .putString("lan_hint", normalized.lanHint.trim())
             .putInt("lan_udp_port", normalized.lanUdpPort)
             .putBoolean("auto_start", normalized.autoStartOnBoot)

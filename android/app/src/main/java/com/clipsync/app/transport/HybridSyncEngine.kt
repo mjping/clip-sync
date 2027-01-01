@@ -27,6 +27,7 @@ import com.clipsync.app.protocol.DeleteItemsMessage
 import com.clipsync.app.protocol.EncryptedBlobEnvelope
 import com.clipsync.app.protocol.EventIdGenerator
 import com.clipsync.app.protocol.LobbyRoomInfo
+import com.clipsync.app.protocol.P2pDataChannelCodec
 import com.clipsync.app.protocol.PairSecretsPayload
 import com.clipsync.app.protocol.PeerInfo
 import com.clipsync.app.protocol.ProtocolConstants
@@ -163,7 +164,22 @@ class HybridSyncEngine(
     private val _userNotices = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val userNotices: SharedFlow<String> = _userNotices.asSharedFlow()
 
-    private val fileStreamManager = FileStreamTransferManager(
+    private val p2pManager: P2pTransportManager = P2pTransportManager(
+        scope = scope,
+        getKeys = { keys },
+        getLocalDeviceId = { configStore.current.deviceId },
+        isP2pEnabled = { configStore.current.p2pEnabled },
+        getStunServers = { resolveActiveStunServers() },
+        sendSignalViaRelay = { sig -> relayClient?.sendP2pSignal(sig) == true },
+        onFileOfferReceived = { offer, ch -> fileStreamManager.handleIncomingOffer(offer, ch) },
+        onFileChunkReceived = { frame -> fileStreamManager.handleIncomingChunk(frame) },
+        onFileDoneReceived = { done -> fileStreamManager.handleIncomingDone(done) },
+        onFileAckReceived = { ack, chId -> fileStreamManager.handleIncomingAck(ack, chId) },
+        onFileCancelReceived = { cancel -> fileStreamManager.handleIncomingCancel(cancel) },
+        onChannelDisconnected = { chId -> fileStreamManager.onChannelDisconnected(chId) }
+    )
+
+    private val fileStreamManager: FileStreamTransferManager = FileStreamTransferManager(
         scope = scope,
         fileTransferStore = fileTransferStore,
         notifier = fileNotifier,
@@ -175,7 +191,10 @@ class HybridSyncEngine(
             Pair(cfg.deviceId, cfg.deviceName)
         },
         getLanChannels = { getLanStreamChannels() },
-        getRelayChannel = { getRelayStreamChannel() }
+        getRelayChannel = { getRelayStreamChannel() },
+        getCachedP2pChannel = { peerId -> p2pManager.getCachedChannel(peerId) },
+        canAttemptP2p = { peerId, fileBytes -> p2pManager.canAttemptP2p(peerId, fileBytes, relayPeerSupportsP2p(peerId)) },
+        tryAcquireP2pChannel = { peerId, fileBytes -> p2pManager.tryAcquireChannel(peerId, fileBytes) }
     )
 
     private val latestGate = Any()
@@ -357,6 +376,7 @@ class HybridSyncEngine(
 
     /** 仅切换中转通道，保留局域网会话和正在进行的局域网传输。 */
     fun applyRelaySwitch(config: AppConfig) {
+        p2pManager.invalidateAll("relay_switch")
         val previous = relayClient
         relayClient = null
         if (previous != null) {
@@ -1526,7 +1546,7 @@ class HybridSyncEngine(
                 val ch = StreamTransportChannel(
                     channelId = channelId,
                     transportLabel = transportLabel,
-                    isLan = isLanDirect,
+                    kind = if (isLanDirect) StreamTransportKind.LAN else StreamTransportKind.RELAY,
                     peerIds = client.peers.map { it.deviceId },
                     sendText = { txt -> client.sendControlJson(txt) },
                     sendBinary = { bin -> client.sendBinaryWithBackpressure(bin) }
@@ -1547,9 +1567,29 @@ class HybridSyncEngine(
                 syncAuthoritativeRoomMeta(syncedName, syncedVisible)
             },
             onDeleteItemReceived = { del -> handleRemoteDeleteItem(del) },
-            onDeleteItemsReceived = { batch -> handleRemoteDeleteItems(batch) }
+            onDeleteItemsReceived = { batch -> handleRemoteDeleteItems(batch) },
+            getCapabilities = if (isLanDirect) null else {
+                {
+                    if (p2pManager.canAdvertiseP2p) listOf(ProtocolConstants.CAPABILITY_P2P_V1) else null
+                }
+            },
+            onP2pSignalReceived = if (isLanDirect) { _ -> } else { sig -> p2pManager.handleIncomingSignal(sig) }
         )
         return client
+    }
+
+    private fun resolveActiveStunServers(): List<String> {
+        val cfg = configStore.current
+        return P2pDataChannelCodec.resolveStunServers(
+            customRaw = cfg.customStunServers,
+            relayUrl = cfg.effectiveRelayUrl,
+            relayStunPort = relayClient?.advertisedStunPort
+        )
+    }
+
+    private fun relayPeerSupportsP2p(peerId: String): Boolean {
+        val peers = relayClient?.peers ?: return false
+        return peers.any { it.deviceId == peerId && it.supportsCapability(ProtocolConstants.CAPABILITY_P2P_V1) }
     }
 
     private fun getLanStreamChannels(): List<StreamTransportChannel> {
@@ -1564,7 +1604,7 @@ class HybridSyncEngine(
                 StreamTransportChannel(
                     channelId = "lan:$wsUrl",
                     transportLabel = "局域网",
-                    isLan = true,
+                    kind = StreamTransportKind.LAN,
                     peerIds = peerIds,
                     sendText = { txt -> client.sendControlJson(txt) },
                     sendBinary = { bin -> client.sendBinaryWithBackpressure(bin) }
@@ -1580,7 +1620,7 @@ class HybridSyncEngine(
         return StreamTransportChannel(
             channelId = "relay",
             transportLabel = "中转",
-            isLan = false,
+            kind = StreamTransportKind.RELAY,
             peerIds = relay.peers.map { it.deviceId },
             sendText = { txt -> relay.sendControlJson(txt) },
             sendBinary = { bin -> relay.sendBinaryWithBackpressure(bin) }
@@ -2050,6 +2090,9 @@ class HybridSyncEngine(
             lanGeneration.incrementAndGet()
             rawScannedDevices.clear()
         }
+        if (action.resetRelayClient || action.resetLanClients) {
+            p2pManager.invalidateAll("network_transition:$reason")
+        }
         if (action.cancelScheduledRefresh) {
             synchronized(refreshGate) {
                 networkRefreshDebounceJob?.cancel()
@@ -2106,6 +2149,7 @@ class HybridSyncEngine(
     private fun stopClientsOnly() {
         initialConnectDeferred?.complete(Unit)
         fileStreamManager.cancelAllAndCleanup()
+        p2pManager.invalidateAll("clients_stopped")
         relayClient?.stop()
         relayClient = null
         for (c in lanClients.values) c.stop()
@@ -2129,6 +2173,7 @@ class HybridSyncEngine(
         networkCapsCache.clear()
         networkLinkCache.clear()
         stopClientsOnly()
+        p2pManager.shutdown()
         scope.cancel()
     }
 

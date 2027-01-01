@@ -7,6 +7,7 @@ using ClipSync.Protocol.Discovery;
 using ClipSync.Protocol.Sync;
 using ClipSync.Protocol.Wire;
 using ClipSync.Windows.Clipboard;
+using ClipSync.Windows.Network.P2p;
 using ClipSync.Windows.Storage;
 using Microsoft.Win32;
 
@@ -178,6 +179,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     private LanWsServer? _lanServer;
     private LanUdpDiscovery? _udpDiscovery;
     private volatile ManagedWsClient? _relayClient;
+    private P2pTransportManager? _p2pManager;
     private FileStreamTransferManager? _fileTransferManager;
     private EncryptedBlobEnvelope? _latestEnvelope;
     private SyncHistoryItem? _pendingBackfillItem;
@@ -224,6 +226,19 @@ public sealed class HybridSyncEngine : IAsyncDisposable
 
     public void Start()
     {
+        _p2pManager = new P2pTransportManager(
+            _keys,
+            _settings.DeviceId,
+            () => _settings.P2pEnabled,
+            ResolveActiveStunServers,
+            SendP2pSignalViaRelayAsync);
+        _p2pManager.FileOfferReceived += (offer, ch) => _fileTransferManager?.HandleIncomingOffer(offer, ch);
+        _p2pManager.FileChunkReceived += (frame, _) => _fileTransferManager?.HandleIncomingChunk(frame);
+        _p2pManager.FileDoneReceived += (done, _) => _fileTransferManager?.HandleIncomingDone(done);
+        _p2pManager.FileAckReceived += (ack, chId) => _fileTransferManager?.HandleIncomingAck(ack, chId);
+        _p2pManager.FileCancelReceived += (cancel, _) => _fileTransferManager?.HandleIncomingCancel(cancel);
+        _p2pManager.ChannelDisconnected += chId => _fileTransferManager?.OnChannelDisconnected(chId);
+
         _fileTransferManager = new FileStreamTransferManager(
             _keys,
             _settings.DeviceId,
@@ -231,7 +246,12 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             () => _settings.FileDownloadDir,
             GetLanStreamChannels,
             GetRelayStreamChannel,
-            _dedup);
+            _dedup,
+            getCachedP2pChannel: peerId => _p2pManager?.GetCachedChannel(peerId),
+            canAttemptP2p: (peerId, fileBytes) => _p2pManager?.CanAttemptP2p(peerId, fileBytes, RelayPeerSupportsP2p(peerId)) == true,
+            tryAcquireP2pChannelAsync: (peerId, fileBytes, ct) => _p2pManager is not null
+                ? _p2pManager.TryAcquireChannelAsync(peerId, fileBytes, ct)
+                : Task.FromResult<StreamTransportChannel?>(null));
         _fileTransferManager.FileTransferAdded += item => FileTransferAdded?.Invoke(item);
         _fileTransferManager.RemoteFileReceived += item => RemoteFileReceived?.Invoke(item);
 
@@ -263,7 +283,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             var ch = new StreamTransportChannel(
                 $"lan-in:{peerId}",
                 "局域网",
-                IsLan: true,
+                StreamTransportKind.Lan,
                 [peerId],
                 async (text, ct) => { try { await conn.SendTextAsync(text, ct).ConfigureAwait(false); return true; } catch { return false; } },
                 async (bin, ct) => { try { await conn.SendBinaryAsync(bin, ct).ConfigureAwait(false); return true; } catch { return false; } });
@@ -299,6 +319,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
     // 中转开关只调整中转连接，局域网会话和文件传输继续运行。
     public async Task ApplyRelaySwitchAsync()
     {
+        _p2pManager?.InvalidateIdleSessions("relay_switch");
         if (_relayClient is { } previous)
         {
             await previous.DisposeAsync().ConfigureAwait(false);
@@ -324,7 +345,8 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 isLanDirect: false,
                 _settings.EffectiveRelayToken,
                 GetLatestMetaTuple,
-                () => (_roomName, _roomVisibleInLobby));
+                () => (_roomName, _roomVisibleInLobby),
+                () => _p2pManager is { CanAdvertiseP2p: true } ? [ProtocolConstants.CapabilityP2pV1] : null);
             _relayClient = client;
             _relayClient.StateChanged += (state, _) =>
             {
@@ -421,6 +443,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             _relayClient.FileDoneReceived += done => _fileTransferManager?.HandleIncomingDone(done);
             _relayClient.FileAckReceived += ack => _fileTransferManager?.HandleIncomingAck(ack, "relay");
             _relayClient.FileCancelReceived += cancel => _fileTransferManager?.HandleIncomingCancel(cancel);
+            _relayClient.P2pSignalReceived += sig => _p2pManager?.HandleIncomingSignal(sig);
             _relayClient.Start();
         }
         else
@@ -1851,7 +1874,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             var ch = new StreamTransportChannel(
                 channelId,
                 "局域网",
-                IsLan: true,
+                StreamTransportKind.Lan,
                 [deviceId],
                 client.SendTextRawAsync,
                 client.SendBinaryFrameAsync);
@@ -2093,7 +2116,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
                 channels.Add(new StreamTransportChannel(
                     $"lan-in:{peer.DeviceId}",
                     "局域网",
-                    IsLan: true,
+                    StreamTransportKind.Lan,
                     [peer.DeviceId],
                     async (text, ct) => { try { await conn.SendTextAsync(text, ct).ConfigureAwait(false); return true; } catch { return false; } },
                     async (bin, ct) => { try { await conn.SendBinaryAsync(bin, ct).ConfigureAwait(false); return true; } catch { return false; } }));
@@ -2106,7 +2129,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             channels.Add(new StreamTransportChannel(
                 $"lan-out:{peerId}",
                 "局域网",
-                IsLan: true,
+                StreamTransportKind.Lan,
                 [peerId],
                 client.SendTextRawAsync,
                 client.SendBinaryFrameAsync));
@@ -2122,7 +2145,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         return new StreamTransportChannel(
             "relay",
             "中转",
-            IsLan: false,
+            StreamTransportKind.Relay,
             peerIds,
             relay.SendTextRawAsync,
             relay.SendBinaryFrameAsync);
@@ -2236,15 +2259,59 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         }
     }
 
-    private void OnOsNetworkChanged(object? sender, EventArgs e) => TriggerReconnectNow();
+    private IReadOnlyList<string> ResolveActiveStunServers()
+    {
+        Uri? relayUri = null;
+        if (!string.IsNullOrWhiteSpace(_settings.EffectiveRelayUrl))
+            Uri.TryCreate(_settings.EffectiveRelayUrl, UriKind.Absolute, out relayUri);
+        return P2pDataChannelCodec.ResolveStunServers(_settings.CustomStunServers, relayUri, _relayClient?.AdvertisedStunPort);
+    }
+
+    private bool RelayPeerSupportsP2p(string peerId)
+    {
+        var peers = _relayClient?.Peers;
+        if (peers is null) return false;
+        foreach (var p in peers)
+        {
+            if (string.Equals(p.DeviceId, peerId, StringComparison.Ordinal))
+                return p.SupportsCapability(ProtocolConstants.CapabilityP2pV1);
+        }
+        return false;
+    }
+
+    private Task<bool> SendP2pSignalViaRelayAsync(P2pSignalMessage signal, CancellationToken ct)
+    {
+        var relay = _relayClient;
+        return relay is { IsReady: true }
+            ? relay.SendP2pSignalAsync(signal, ct)
+            : Task.FromResult(false);
+    }
+
+    private void OnOsNetworkChanged(object? sender, EventArgs e)
+    {
+        _p2pManager?.InvalidateIdleSessions("os_network_changed");
+        TriggerReconnectNow();
+    }
     private void OnOsNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
     {
-        if (e.IsAvailable) TriggerReconnectNow();
-        else EmitStatus();
+        if (e.IsAvailable)
+        {
+            _p2pManager?.InvalidateIdleSessions("os_network_available");
+            TriggerReconnectNow();
+        }
+        else
+        {
+            _p2pManager?.InvalidateAll("os_network_unavailable");
+            EmitStatus();
+        }
     }
     private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
     {
-        if (e.Mode == PowerModes.Resume) TriggerReconnectNow();
+        if (e.Mode == PowerModes.Resume)
+        {
+            _p2pManager?.InvalidateAll("os_power_resume");
+            TriggerReconnectNow();
+        }
     }
 
     private void EmitStatus() => StatusChanged?.Invoke(GetStatusSnapshot());
@@ -2266,6 +2333,7 @@ public sealed class HybridSyncEngine : IAsyncDisposable
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
 
         if (_fileTransferManager is not null) await _fileTransferManager.DisposeAsync().ConfigureAwait(false);
+        if (_p2pManager is not null) await _p2pManager.DisposeAsync().ConfigureAwait(false);
         if (_udpDiscovery is not null) await _udpDiscovery.DisposeAsync().ConfigureAwait(false);
         if (_lanServer is not null) await _lanServer.DisposeAsync().ConfigureAwait(false);
         if (_relayClient is not null) await _relayClient.DisposeAsync().ConfigureAwait(false);

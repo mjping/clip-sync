@@ -851,6 +851,88 @@ public class ProtocolTests
         }
     }
 
+    [Fact]
+    public void P2pSignalCrypto_EncryptDecryptAndTamperRejection_Works()
+    {
+        var keys = SyncCrypto.DeriveKeys("ClipSync-Test-Vector-Key-2026_v1");
+        var wrongKeys = SyncCrypto.DeriveKeys("wrong-p2p-key-1234567890");
+        var nonce = Convert.FromHexString("000102030405060708090a0b");
+
+        var payload = new P2pSignalPayload(
+            Kind: P2pSignalPayload.KindCandidate,
+            Candidate: "candidate:1 1 UDP 2130706431 2001:db8::1 54321 typ host",
+            Mid: "0");
+
+        var msg = SyncCrypto.EncryptP2pSignal(
+            keys,
+            sessionId: "p2p-sess-01",
+            senderId: "win-test-01",
+            targetDeviceId: "android-test-01",
+            seq: 7,
+            payload: payload,
+            deterministicNonce: nonce);
+
+        Assert.Equal("p2p_signal", msg.T);
+        var decrypted = SyncCrypto.DecryptP2pSignal(keys, msg);
+        Assert.Equal(P2pSignalPayload.KindCandidate, decrypted.Kind);
+        Assert.Equal(payload.Candidate, decrypted.Candidate);
+        Assert.Equal("0", decrypted.Mid);
+
+        // Wrong key or tampered AAD fields must fail
+        Assert.ThrowsAny<CryptographicException>(() => SyncCrypto.DecryptP2pSignal(wrongKeys, msg));
+        Assert.ThrowsAny<CryptographicException>(() => SyncCrypto.DecryptP2pSignal(keys, msg with { TargetDeviceId = "evil-peer" }));
+        Assert.ThrowsAny<CryptographicException>(() => SyncCrypto.DecryptP2pSignal(keys, msg with { Seq = 8 }));
+        Assert.ThrowsAny<CryptographicException>(() => SyncCrypto.DecryptP2pSignal(keys, msg with { SessionId = "other-sess" }));
+    }
+
+    [Fact]
+    public void P2pDataChannelCodec_SplitReassembleStunResolveAndBackCompat_Works()
+    {
+        // 1. 256 KiB + 128 B binary chunk -> splits into 9 sub-frames of <= 32 KiB
+        var bigPayload = RandomNumberGenerator.GetBytes(ProtocolConstants.FileStreamChunkSizeBytes + 128);
+        var parts = P2pDataChannelCodec.SplitMessage(P2pFrameType.BinaryFileChunk, 42, bigPayload);
+        Assert.Equal(9, parts.Count);
+        Assert.All(parts, p => Assert.True(p.Length <= P2pDataChannelCodec.HeaderBytes + P2pDataChannelCodec.MaxPartPayloadBytes));
+
+        var reassembler = new P2pFrameReassembler();
+        // Deliver out-of-order + duplicate part 0
+        for (var i = parts.Count - 1; i >= 1; i--)
+            Assert.Null(reassembler.AddSubFrame(parts[i]));
+        Assert.Null(reassembler.AddSubFrame(parts[parts.Count - 1])); // duplicate ignored
+        var done = reassembler.AddSubFrame(parts[0]);
+        Assert.NotNull(done);
+        Assert.Equal(P2pFrameType.BinaryFileChunk, done!.Type);
+        Assert.Equal(42u, done.MessageId);
+        Assert.Equal(bigPayload, done.Payload);
+
+        // 2. Single-frame control text & keepalive
+        var textFrames = P2pDataChannelCodec.SplitText(99, "{\"t\":\"file_ack\",\"ackedChunk\":-1}");
+        Assert.Single(textFrames);
+        var textDone = reassembler.AddSubFrame(textFrames[0]);
+        Assert.NotNull(textDone);
+        Assert.Equal("{\"t\":\"file_ack\",\"ackedChunk\":-1}", textDone!.AsUtf8Text());
+
+        var pingFrame = P2pDataChannelCodec.EncodeKeepalive(P2pFrameType.KeepalivePing, 100, 1735100099999L);
+        var pingDone = reassembler.AddSubFrame(pingFrame);
+        Assert.NotNull(pingDone);
+        Assert.Equal(P2pFrameType.KeepalivePing, pingDone!.Type);
+        Assert.Equal(1735100099999L, P2pDataChannelCodec.DecodeKeepaliveTimestamp(pingDone.Payload));
+
+        // 3. STUN normalization & priority resolution
+        var defaults = P2pDataChannelCodec.ResolveStunServers(null, new Uri("wss://clip.example.com/ws"), 3478);
+        Assert.Equal("stun:clip.example.com:3478", defaults[0]);
+        Assert.Contains("stun:stun.miwifi.com:3478", defaults);
+
+        var custom = P2pDataChannelCodec.ResolveStunServers("my.stun.local, stun:[2001:db8::1]:3479, bad://ignore", new Uri("wss://clip.example.com/ws"), 3478);
+        Assert.Equal(["stun:my.stun.local:3478", "stun:[2001:db8::1]:3479", "stun:clip.example.com:3478"], custom);
+
+        // 4. Backward compatibility: legacy PeerInfo / AuthOkMessage JSON without capabilities or stunPort
+        var legacyPeer = ControlMessageParser.Deserialize<PeerInfo>("{\"deviceId\":\"old-1\",\"deviceName\":\"OldPhone\",\"platform\":\"android\"}");
+        Assert.False(legacyPeer.SupportsCapability(ProtocolConstants.CapabilityP2pV1));
+        var legacyAuthOk = ControlMessageParser.Deserialize<AuthOkMessage>("{\"t\":\"auth_ok\",\"v\":1,\"sessionId\":\"s1\",\"peers\":[]}");
+        Assert.Null(legacyAuthOk.StunPort);
+    }
+
     private static string FindRepoFile(string relativePath)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

@@ -17,7 +17,12 @@ public static class ProtocolJson
 public sealed record PeerInfo(
     string DeviceId,
     string DeviceName,
-    string Platform);
+    string Platform,
+    List<string>? Capabilities = null)
+{
+    public bool SupportsCapability(string capability) =>
+        Capabilities is not null && Capabilities.Contains(capability, StringComparer.Ordinal);
+}
 
 public sealed record LatestItemMeta(
     string EventId,
@@ -52,7 +57,8 @@ public sealed record AuthMessage(
     string? RelaySig = null,
     string? RoomName = null,
     bool? RoomVisible = null,
-    string? ExpectedPublicRoomId = null)
+    string? ExpectedPublicRoomId = null,
+    List<string>? Capabilities = null)
 {
     public static AuthMessage Create(
         string groupId,
@@ -65,8 +71,9 @@ public sealed record AuthMessage(
         string? relaySig = null,
         string? roomName = null,
         bool? roomVisible = null,
-        string? expectedPublicRoomId = null) =>
-        new("auth", ProtocolConstants.ProtocolVersion, groupId, deviceId, deviceName, platform, latestEventId, latestTs, sig, relaySig, roomName, roomVisible, expectedPublicRoomId);
+        string? expectedPublicRoomId = null,
+        List<string>? capabilities = null) =>
+        new("auth", ProtocolConstants.ProtocolVersion, groupId, deviceId, deviceName, platform, latestEventId, latestTs, sig, relaySig, roomName, roomVisible, expectedPublicRoomId, capabilities);
 }
 
 public sealed record AuthOkMessage(
@@ -79,7 +86,8 @@ public sealed record AuthOkMessage(
     LatestItemMeta? LatestMeta,
     string? PublicRoomId = null,
     string? RoomName = null,
-    bool? RoomVisible = null)
+    bool? RoomVisible = null,
+    int? StunPort = null)
 {
     public static AuthOkMessage Create(
         string sessionId,
@@ -89,8 +97,9 @@ public sealed record AuthOkMessage(
         string? serverSig = null,
         string? publicRoomId = null,
         string? roomName = null,
-        bool? roomVisible = null) =>
-        new("auth_ok", ProtocolConstants.ProtocolVersion, sessionId, serverDeviceId, serverSig, peers, latestMeta, publicRoomId, roomName, roomVisible);
+        bool? roomVisible = null,
+        int? stunPort = null) =>
+        new("auth_ok", ProtocolConstants.ProtocolVersion, sessionId, serverDeviceId, serverSig, peers, latestMeta, publicRoomId, roomName, roomVisible, stunPort);
 }
 
 /// <summary>
@@ -402,6 +411,45 @@ public sealed record FileCancelMessage(
         string? targetDeviceId = null,
         string? reason = null) =>
         new("file_cancel", transferId, senderId, actorId, targetDeviceId, reason);
+}
+
+/// <summary>
+/// 端到端加密的 P2P 打洞信令外壳（由中转站仅在同房间内定向转发，不解密载荷）。
+/// </summary>
+public sealed record P2pSignalMessage(
+    string T,
+    string SessionId,
+    string SenderId,
+    string TargetDeviceId,
+    long Seq,
+    string Nonce,
+    string EncryptedPayload)
+{
+    public static P2pSignalMessage Create(
+        string sessionId,
+        string senderId,
+        string targetDeviceId,
+        long seq,
+        string nonceB64,
+        string encryptedPayloadB64) =>
+        new("p2p_signal", sessionId, senderId, targetDeviceId, seq, nonceB64, encryptedPayloadB64);
+}
+
+/// <summary>
+/// P2P 信令加密明文载荷（SDP Offer/Answer、Trickle ICE 候选、拒绝或关闭通知）。
+/// </summary>
+public sealed record P2pSignalPayload(
+    string Kind,
+    string? Sdp = null,
+    string? Candidate = null,
+    string? Mid = null,
+    string? Reason = null)
+{
+    public const string KindOffer = "offer";
+    public const string KindAnswer = "answer";
+    public const string KindCandidate = "candidate";
+    public const string KindReject = "reject";
+    public const string KindClose = "close";
 }
 
 public sealed record FileChunkHeader(

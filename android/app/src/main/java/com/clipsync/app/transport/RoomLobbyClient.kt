@@ -294,7 +294,7 @@ object RoomLobbyClient {
         "ROOM_PASSWORD_INVALID" -> "房间密码错误"
         "ROOM_NOT_FOUND" -> "该房间已关闭或无人在线"
         "RATE_LIMITED" -> err.message.ifBlank { "密码尝试过于频繁，请稍后再试" }
-        "INVALID_RELAY_TOKEN" -> "中转站门禁口令错误，请在系统设置中核对"
+        "INVALID_RELAY_TOKEN" -> "中转站门禁口令错误，请在设置中核对"
         "GROUP_NOT_ALLOWED" -> "该房间不在中转站白名单中"
         else -> err?.message?.takeIf { it.isNotBlank() } ?: "校验失败，请重试"
     }

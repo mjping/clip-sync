@@ -11,6 +11,8 @@ Environment=CLIPSYNC_BIND_URL=http://127.0.0.1:8787
 Environment=CLIPSYNC_ACCESS_TOKEN=
 Environment=CLIPSYNC_ALLOWED_GROUPS=
 Environment=CLIPSYNC_MAX_CACHE_BYTES=67108864
+# Optional: set to 3478 (and allow UDP 3478 in firewall) to enable built-in lightweight UDP STUN
+# Environment=CLIPSYNC_STUN_UDP_PORT=3478
 Restart=always
 RestartSec=3
 MemoryMax=256M

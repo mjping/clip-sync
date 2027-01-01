@@ -16,6 +16,8 @@ public sealed class RelayOptions
     public string? UpdateCacheDir { get; set; }
     public string? UpdateUpstreamBaseUrl { get; set; }
     public int UpdateManifestTtlSeconds { get; set; } = 30;
+    public int StunUdpPort { get; set; } = 0;
+    public int MaxP2pSignalsPer10Seconds { get; set; } = 80;
 
     public HashSet<string> GetAllowedGroupSet()
     {

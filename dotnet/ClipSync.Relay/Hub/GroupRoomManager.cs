@@ -14,6 +14,9 @@ public sealed record FileTransferRoute(
 
 public sealed class RelayPeerSession : IAsyncDisposable
 {
+    private readonly Lock _signalRateGate = new();
+    private readonly Queue<DateTimeOffset> _p2pSignalTimestamps = new();
+
     public string SessionId { get; } = Guid.NewGuid().ToString("N")[..12];
     public string GroupId { get; }
     public string DeviceId { get; }
@@ -21,6 +24,7 @@ public sealed class RelayPeerSession : IAsyncDisposable
     public string Platform { get; }
     public string? RoomName { get; set; }
     public bool? RoomVisible { get; set; }
+    public IReadOnlyList<string>? Capabilities { get; }
     public WebSocketConnection Connection { get; }
     public ChunkReassembler Reassembler { get; } = new();
     public ConcurrentDictionary<string, HashSet<string>> EventExcludes { get; } = new(StringComparer.Ordinal);
@@ -33,7 +37,8 @@ public sealed class RelayPeerSession : IAsyncDisposable
         string platform,
         WebSocketConnection connection,
         string? roomName = null,
-        bool? roomVisible = null)
+        bool? roomVisible = null,
+        IEnumerable<string>? capabilities = null)
     {
         GroupId = groupId;
         DeviceId = deviceId;
@@ -42,9 +47,48 @@ public sealed class RelayPeerSession : IAsyncDisposable
         Connection = connection;
         RoomName = roomName;
         RoomVisible = roomVisible;
+        Capabilities = SanitizeCapabilities(capabilities);
     }
 
-    public PeerInfo ToPeerInfo() => new(DeviceId, DeviceName, Platform);
+    public PeerInfo ToPeerInfo() =>
+        new(DeviceId, DeviceName, Platform, Capabilities is { Count: > 0 } ? Capabilities.ToList() : null);
+
+    public bool TryConsumeP2pSignalQuota(int maxPer10Seconds)
+    {
+        var limit = Math.Max(1, maxPer10Seconds);
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now.AddSeconds(-10);
+        lock (_signalRateGate)
+        {
+            while (_p2pSignalTimestamps.Count > 0 && _p2pSignalTimestamps.Peek() < cutoff)
+                _p2pSignalTimestamps.Dequeue();
+
+            if (_p2pSignalTimestamps.Count >= limit)
+                return false;
+
+            _p2pSignalTimestamps.Enqueue(now);
+            return true;
+        }
+    }
+
+    private static IReadOnlyList<string>? SanitizeCapabilities(IEnumerable<string>? raw)
+    {
+        if (raw is null) return null;
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in raw)
+        {
+            if (string.IsNullOrWhiteSpace(item)) continue;
+            var trimmed = item.Trim();
+            if (trimmed.Length > 32) continue;
+            if (seen.Add(trimmed))
+            {
+                list.Add(trimmed);
+                if (list.Count >= 8) break;
+            }
+        }
+        return list.Count > 0 ? list : null;
+    }
 
     public ValueTask DisposeAsync() => Connection.DisposeAsync();
 }
@@ -659,6 +703,50 @@ public sealed class GroupRoomManager
             {
                 _logger.LogDebug(ex, "Failed forwarding file_cancel {TransferId} to {Target}", cancel.TransferId, target.DeviceId);
             }
+        }
+    }
+
+    /// <summary>
+    /// 在同房间内将加密的 P2P 打洞信令定向转发给目标设备（不解密载荷，不跨房，带每会话频率限流）。
+    /// </summary>
+    public async Task HandleP2pSignalAsync(
+        GroupRoom room,
+        RelayPeerSession sender,
+        string rawJson,
+        P2pSignalMessage signal,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(signal.SessionId) ||
+            string.IsNullOrWhiteSpace(signal.TargetDeviceId) ||
+            string.Equals(signal.TargetDeviceId, sender.DeviceId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (!sender.TryConsumeP2pSignalQuota(_options.MaxP2pSignalsPer10Seconds))
+        {
+            _logger.LogWarning("Rate limited p2p_signal from {Sender} in group {Group}", sender.DeviceId, room.GroupId[..8]);
+            return;
+        }
+
+        RelayPeerSession? targetPeer;
+        lock (room.Gate)
+        {
+            room.LastActivityUtc = DateTimeOffset.UtcNow;
+            room.Peers.TryGetValue(signal.TargetDeviceId, out targetPeer);
+        }
+
+        if (targetPeer is null || !targetPeer.Connection.IsOpen)
+            return;
+
+        try
+        {
+            await targetPeer.Connection.SendTextAsync(rawJson, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed forwarding p2p_signal {SessionId}#{Seq} from {Sender} to {Target}",
+                signal.SessionId, signal.Seq, sender.DeviceId, signal.TargetDeviceId);
         }
     }
 

@@ -33,8 +33,12 @@ object ProtocolJson {
 data class PeerInfo(
     val deviceId: String,
     val deviceName: String,
-    val platform: String
-)
+    val platform: String,
+    val capabilities: List<String>? = null
+) {
+    fun supportsCapability(capability: String): Boolean =
+        capabilities != null && capability in capabilities
+}
 
 @Serializable
 data class LatestItemMeta(
@@ -70,7 +74,8 @@ data class AuthMessage(
     val relaySig: String? = null,
     val roomName: String? = null,
     val roomVisible: Boolean? = null,
-    val expectedPublicRoomId: String? = null
+    val expectedPublicRoomId: String? = null,
+    val capabilities: List<String>? = null
 )
 
 @Serializable
@@ -84,7 +89,8 @@ data class AuthOkMessage(
     val latestMeta: LatestItemMeta? = null,
     val publicRoomId: String? = null,
     val roomName: String? = null,
-    val roomVisible: Boolean? = null
+    val roomVisible: Boolean? = null,
+    val stunPort: Int? = null
 )
 
 /**
@@ -333,6 +339,40 @@ data class FileCancelMessage(
     val targetDeviceId: String? = null,
     val reason: String? = null
 )
+
+/**
+ * 端到端加密的 P2P 打洞信令外壳（由中转站仅在同房间内定向转发，不解密载荷）。
+ */
+@Serializable
+data class P2pSignalMessage(
+    val t: String = "p2p_signal",
+    val sessionId: String,
+    val senderId: String,
+    val targetDeviceId: String,
+    val seq: Long,
+    val nonce: String,
+    val encryptedPayload: String
+)
+
+/**
+ * P2P 信令加密明文载荷（SDP Offer/Answer、Trickle ICE 候选、拒绝或关闭通知）。
+ */
+@Serializable
+data class P2pSignalPayload(
+    val kind: String,
+    val sdp: String? = null,
+    val candidate: String? = null,
+    val mid: String? = null,
+    val reason: String? = null
+) {
+    companion object {
+        const val KIND_OFFER = "offer"
+        const val KIND_ANSWER = "answer"
+        const val KIND_CANDIDATE = "candidate"
+        const val KIND_REJECT = "reject"
+        const val KIND_CLOSE = "close"
+    }
+}
 
 @Serializable
 data class FileChunkHeader(

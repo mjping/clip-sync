@@ -30,8 +30,8 @@
 ## 快速开始
 
 1. 前往 [GitHub Releases](https://github.com/mjping/clip-sync/releases/latest) 下载 `ClipSyncApp-win-Portable.zip`（便携版）或 `ClipSyncApp-win-Setup.exe`（安装版），以及 `ClipSync-Android.apk`（Android 客户端）。
-2. （可选，跨网同步）部署自建中转站后，在客户端「系统设置」填入 `wss://你的域名/ws` 与访问令牌。
-3. 在 Windows「房间」页打开二维码，用手机扫码进房；手机端在「系统设置 → 后台无感同步」直接选择 **无线调试**（免电脑/免装 Shizuku）、**电脑 USB**（插线在 Windows 端点「USB 一键激活」）或 **Shizuku**，并忽略电池优化即可后台无感同步。
+2. （可选，跨网同步）部署自建中转站后，在客户端「设置」填入 `wss://你的域名/ws` 与访问令牌。
+3. 在 Windows「房间」页打开二维码，用手机扫码进房；手机端在「设置 → 后台无感同步」直接选择 **无线调试**（免电脑/免装 Shizuku）、**电脑 USB**（插线在 Windows 端点「USB 一键激活」）或 **Shizuku**，并忽略电池优化即可后台无感同步。
 
 ## 自建中转站
 
@@ -42,6 +42,7 @@
   - `CLIPSYNC_ACCESS_TOKEN`：中转站访问令牌（强烈建议设置）
   - `CLIPSYNC_ENABLE_ROOM_LOBBY`：是否启用公开房间大厅（默认 `true`，仅私用可设 `false`）
   - `CLIPSYNC_ALLOWED_GROUPS`：可选，逗号分隔的 `groupId` 白名单
+  - `CLIPSYNC_STUN_UDP_PORT`：可选，设为 `3478`（并开放 UDP 3478 端口）即可开启中转站内置轻量无状态 STUN 服务，协助跨网大文件 P2P 打洞直连（无需额外部署 `coturn`，未配置时客户端自动使用内置国内公共 STUN 并支持自定义，打洞失败自动回退中转）
 
 ## 从源码构建
 

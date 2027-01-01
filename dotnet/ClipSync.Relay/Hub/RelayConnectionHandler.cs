@@ -1,5 +1,6 @@
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Transport;
@@ -12,12 +13,18 @@ public sealed class RelayConnectionHandler
     private readonly GroupRoomManager _rooms;
     private readonly RelayOptions _options;
     private readonly ILogger<RelayConnectionHandler> _logger;
+    private readonly StunUdpHostedService? _stunService;
 
-    public RelayConnectionHandler(GroupRoomManager rooms, RelayOptions options, ILogger<RelayConnectionHandler> logger)
+    public RelayConnectionHandler(
+        GroupRoomManager rooms,
+        RelayOptions options,
+        ILogger<RelayConnectionHandler> logger,
+        StunUdpHostedService? stunService = null)
     {
         _rooms = rooms;
         _options = options;
         _logger = logger;
+        _stunService = stunService;
     }
 
     public async Task HandleAsync(HttpContext context)
@@ -116,7 +123,8 @@ public sealed class RelayConnectionHandler
                 auth.Platform.Trim().ToLowerInvariant(),
                 conn,
                 normalizedRoomName,
-                auth.RoomVisible);
+                auth.RoomVisible,
+                auth.Capabilities);
 
             GroupRoom room;
             List<PeerInfo> otherPeers;
@@ -139,7 +147,8 @@ public sealed class RelayConnectionHandler
                     latestMeta,
                     publicRoomId: room.PublicRoomId,
                     roomName: string.IsNullOrWhiteSpace(room.RoomName) ? null : room.RoomName,
-                    roomVisible: room.VisibleInLobby),
+                    roomVisible: room.VisibleInLobby,
+                    stunPort: _stunService?.ActivePort),
                 ct).ConfigureAwait(false);
 
             _logger.LogInformation("Peer connected: device={Device} platform={Platform} group={Group} peers={Count}",
@@ -336,6 +345,31 @@ public sealed class RelayConnectionHandler
                     break;
                 }
                 await _rooms.HandleFileCancelAsync(room, session, json, cancel, ct).ConfigureAwait(false);
+                break;
+            }
+            case "p2p_signal":
+            {
+                if (Encoding.UTF8.GetByteCount(json) > ProtocolConstants.MaxP2pSignalBytes)
+                {
+                    _logger.LogWarning("Rejected oversized p2p_signal frame from {Device}", session.DeviceId);
+                    break;
+                }
+                var signal = ControlMessageParser.Deserialize<P2pSignalMessage>(json);
+                if (!string.Equals(signal.SenderId, session.DeviceId, StringComparison.Ordinal))
+                {
+                    _logger.LogWarning("Rejected spoofed p2p_signal senderId {Claimed} from {Actual}", signal.SenderId, session.DeviceId);
+                    break;
+                }
+                if (string.IsNullOrWhiteSpace(signal.SessionId) ||
+                    string.IsNullOrWhiteSpace(signal.TargetDeviceId) ||
+                    string.IsNullOrWhiteSpace(signal.Nonce) ||
+                    string.IsNullOrWhiteSpace(signal.EncryptedPayload) ||
+                    signal.Seq < 0)
+                {
+                    _logger.LogWarning("Rejected malformed p2p_signal from {Device}", session.DeviceId);
+                    break;
+                }
+                await _rooms.HandleP2pSignalAsync(room, session, json, signal, ct).ConfigureAwait(false);
                 break;
             }
         }

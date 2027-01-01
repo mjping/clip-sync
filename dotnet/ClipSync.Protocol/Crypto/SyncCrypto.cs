@@ -248,6 +248,9 @@ public static class SyncCrypto
     public static byte[] BuildFileDoneAad(string groupId, string transferId, string senderId, long totalBytes, long totalChunks) =>
         Encoding.UTF8.GetBytes($"v1|file-done|{groupId}|{transferId}|{senderId}|{totalBytes}|{totalChunks}");
 
+    public static byte[] BuildP2pSignalAad(string groupId, string sessionId, string senderId, string targetDeviceId, long seq) =>
+        Encoding.UTF8.GetBytes($"v1|p2p-signal|{groupId}|{sessionId}|{senderId}|{targetDeviceId}|{seq}");
+
     public static byte[] GenerateStreamBaseNonce() => RandomNumberGenerator.GetBytes(12);
 
     public static byte[] DeriveStreamNonce(ReadOnlySpan<byte> baseNonce, byte domain, long sequence)
@@ -381,6 +384,68 @@ public static class SyncCrypto
         if (nonce.Length != 12)
             throw new CryptographicException($"Invalid stream base nonce length: {nonce.Length}");
         return nonce;
+    }
+
+    /// <summary>
+    /// 使用房间派生密钥加密 P2P 信令明文并封装为可经中转站定向转发的 P2pSignalMessage。
+    /// </summary>
+    public static P2pSignalMessage EncryptP2pSignal(
+        DerivedKeys keys,
+        string sessionId,
+        string senderId,
+        string targetDeviceId,
+        long seq,
+        P2pSignalPayload payload,
+        byte[]? deterministicNonce = null)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(senderId) || string.IsNullOrWhiteSpace(targetDeviceId))
+            throw new ArgumentException("P2P signal sessionId/senderId/targetDeviceId must be non-empty.");
+        if (seq < 0)
+            throw new ArgumentOutOfRangeException(nameof(seq));
+
+        var nonce = deterministicNonce is not null
+            ? (deterministicNonce.Length == 12 ? deterministicNonce.ToArray() : throw new ArgumentException("Nonce must be 12 bytes.", nameof(deterministicNonce)))
+            : RandomNumberGenerator.GetBytes(12);
+
+        var plaintext = JsonSerializer.SerializeToUtf8Bytes(payload, ProtocolJson.Options);
+        var aad = BuildP2pSignalAad(keys.GroupId, sessionId, senderId, targetDeviceId, seq);
+        var cipher = EncryptAead(keys.EncKey, nonce, plaintext, aad);
+        return P2pSignalMessage.Create(
+            sessionId,
+            senderId,
+            targetDeviceId,
+            seq,
+            Convert.ToBase64String(nonce),
+            Convert.ToBase64String(cipher));
+    }
+
+    /// <summary>
+    /// 校验 AAD 并解密收到的 P2P 加密信令载荷。
+    /// </summary>
+    public static P2pSignalPayload DecryptP2pSignal(DerivedKeys keys, P2pSignalMessage message)
+    {
+        if (string.IsNullOrWhiteSpace(message.SessionId) ||
+            string.IsNullOrWhiteSpace(message.SenderId) ||
+            string.IsNullOrWhiteSpace(message.TargetDeviceId) ||
+            message.Seq < 0 ||
+            string.IsNullOrWhiteSpace(message.Nonce) ||
+            string.IsNullOrWhiteSpace(message.EncryptedPayload))
+        {
+            throw new CryptographicException("Incomplete P2P signal envelope.");
+        }
+
+        var nonce = Convert.FromBase64String(message.Nonce);
+        if (nonce.Length != 12)
+            throw new CryptographicException($"Invalid P2P signal nonce length: {nonce.Length}");
+
+        var ciphertextAndTag = Convert.FromBase64String(message.EncryptedPayload);
+        var aad = BuildP2pSignalAad(keys.GroupId, message.SessionId, message.SenderId, message.TargetDeviceId, message.Seq);
+        var plaintext = DecryptAead(keys.EncKey, nonce, ciphertextAndTag, aad);
+        var payload = JsonSerializer.Deserialize<P2pSignalPayload>(plaintext, ProtocolJson.Options)
+                      ?? throw new CryptographicException("Null P2P signal payload.");
+        if (string.IsNullOrWhiteSpace(payload.Kind))
+            throw new CryptographicException("Missing P2P signal payload kind.");
+        return payload;
     }
 
     private static byte[] EncryptAead(byte[] key, ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> aad)

@@ -42,9 +42,13 @@ if (Environment.GetEnvironmentVariable("CLIPSYNC_UPDATE_CACHE_DIR") is { } envUp
     relayOptions.UpdateCacheDir = envUpdateCacheDir.Trim();
 if (int.TryParse(Environment.GetEnvironmentVariable("CLIPSYNC_UPDATE_MANIFEST_TTL_SECONDS"), out var envManifestTtl) && envManifestTtl >= 5)
     relayOptions.UpdateManifestTtlSeconds = envManifestTtl;
+if (int.TryParse(Environment.GetEnvironmentVariable("CLIPSYNC_STUN_UDP_PORT"), out var envStunPort) && envStunPort is >= 0 and <= 65535)
+    relayOptions.StunUdpPort = envStunPort;
 
 builder.Services.AddSingleton(relayOptions);
 builder.Services.AddSingleton<GroupRoomManager>();
+builder.Services.AddSingleton<StunUdpHostedService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<StunUdpHostedService>());
 builder.Services.AddSingleton<RelayConnectionHandler>();
 builder.Services.AddSingleton<UpdateProxyService>();
 
@@ -79,7 +83,7 @@ var appVersionRaw = Assembly.GetExecutingAssembly()
     ?? "2.0.0";
 var appVersion = appVersionRaw.Split('+')[0];
 
-app.MapGet("/healthz", (GroupRoomManager rooms, RelayOptions opts) =>
+app.MapGet("/healthz", (GroupRoomManager rooms, RelayOptions opts, StunUdpHostedService stun) =>
 {
     var stats = rooms.GetStats();
     return Results.Ok(new
@@ -88,6 +92,7 @@ app.MapGet("/healthz", (GroupRoomManager rooms, RelayOptions opts) =>
         version = 1,
         appVersion,
         updateProxyEnabled = opts.EnableUpdateProxy,
+        stunUdpPort = stun.ActivePort,
         groups = stats.ActiveGroups,
         peers = stats.ActivePeers,
         cachedBytes = stats.CachedBytes

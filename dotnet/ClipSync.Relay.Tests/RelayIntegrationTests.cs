@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -738,7 +739,8 @@ public class RelayIntegrationTests
         string? relayToken = null,
         string? roomName = null,
         bool? roomVisible = null,
-        string? expectedPublicRoomId = null)
+        string? expectedPublicRoomId = null,
+        List<string>? capabilities = null)
     {
         var wsClient = factory.Server.CreateWebSocketClient();
         var ws = await wsClient.ConnectAsync(new Uri("ws://localhost/ws"), CancellationToken.None);
@@ -751,7 +753,7 @@ public class RelayIntegrationTests
             : SyncCrypto.ComputeRelayAuthSignature(relayToken, challenge.Nonce, keys.GroupId, deviceId, platform);
 
         await conn.SendControlAsync(
-            AuthMessage.Create(keys.GroupId, deviceId, deviceName, platform, null, 0, clientSig, relaySig, roomName, roomVisible, expectedPublicRoomId),
+            AuthMessage.Create(keys.GroupId, deviceId, deviceName, platform, null, 0, clientSig, relaySig, roomName, roomVisible, expectedPublicRoomId, capabilities),
             CancellationToken.None);
 
         var authOk = await ExpectControlAsync<AuthOkMessage>(conn, "auth_ok");
@@ -1507,6 +1509,145 @@ public class RelayIntegrationTests
 
         var err = await ExpectControlAsync<AuthErrorMessage>(conn3, "auth_err");
         Assert.Equal("SERVER_BUSY", err.Code);
+    }
+
+    [Fact]
+    public async Task P2pCapabilitiesAndSignal_ForwardsStrictlyWithinRoom_BlocksSpoofingAndCrossRoom()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        var keysA = SyncCrypto.DeriveKeys("p2p-relay-room-a-key-01");
+        var keysB = SyncCrypto.DeriveKeys("p2p-relay-room-b-key-02");
+
+        await using var win = await ConnectAndAuthAsync(
+            factory, keysA, "win-a", "WorkPC", ProtocolConstants.PlatformWindows,
+            capabilities: [ProtocolConstants.CapabilityP2pV1]);
+        await using var android = await ConnectAndAuthAsync(
+            factory, keysA, "and-a", "Phone", ProtocolConstants.PlatformAndroid,
+            capabilities: [ProtocolConstants.CapabilityP2pV1]);
+        await using var legacy = await ConnectAndAuthAsync(
+            factory, keysA, "old-a", "LegacyPhone", ProtocolConstants.PlatformAndroid);
+        await using var outsider = await ConnectAndAuthAsync(
+            factory, keysB, "win-b", "OtherRoomPC", ProtocolConstants.PlatformWindows,
+            capabilities: [ProtocolConstants.CapabilityP2pV1]);
+
+        // android auth_ok sees win with p2p_v1
+        Assert.Contains(android.AuthOk.Peers, p => p.DeviceId == "win-a" && p.SupportsCapability(ProtocolConstants.CapabilityP2pV1));
+        // legacy peer does not advertise p2p_v1
+        Assert.Contains(legacy.AuthOk.Peers, p => p.DeviceId == "and-a" && p.SupportsCapability(ProtocolConstants.CapabilityP2pV1));
+
+        // Drain peers broadcasts on win/android
+        var winPeers1 = await ExpectControlAsync<PeersMessage>(win.Conn, "peers");
+        Assert.Contains(winPeers1.Peers, p => p.DeviceId == "and-a" && p.SupportsCapability(ProtocolConstants.CapabilityP2pV1));
+        var winPeers2 = await ExpectControlAsync<PeersMessage>(win.Conn, "peers");
+        Assert.Contains(winPeers2.Peers, p => p.DeviceId == "old-a" && !p.SupportsCapability(ProtocolConstants.CapabilityP2pV1));
+        _ = await ExpectControlAsync<PeersMessage>(android.Conn, "peers");
+
+        // 1. Valid encrypted p2p_signal from win-a -> and-a must be delivered only to and-a
+        var offerSig = SyncCrypto.EncryptP2pSignal(
+            keysA, "sess-100", "win-a", "and-a", 1,
+            new P2pSignalPayload(P2pSignalPayload.KindOffer, Sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n"));
+        await win.Conn.SendControlAsync(offerSig, CancellationToken.None);
+
+        var received = await ExpectControlAsync<P2pSignalMessage>(android.Conn, "p2p_signal");
+        Assert.Equal("sess-100", received.SessionId);
+        Assert.Equal("win-a", received.SenderId);
+        var decrypted = SyncCrypto.DecryptP2pSignal(keysA, received);
+        Assert.Equal(P2pSignalPayload.KindOffer, decrypted.Kind);
+        Assert.Contains("v=0", decrypted.Sdp);
+
+        // 2. Spoofed senderId must be dropped
+        var spoofed = SyncCrypto.EncryptP2pSignal(
+            keysA, "sess-spoof", "old-a", "and-a", 1,
+            new P2pSignalPayload(P2pSignalPayload.KindOffer, Sdp: "spoof"));
+        await win.Conn.SendControlAsync(spoofed, CancellationToken.None);
+
+        // 3. Cross-room target must be dropped
+        var crossRoom = SyncCrypto.EncryptP2pSignal(
+            keysA, "sess-cross", "win-a", "win-b", 2,
+            new P2pSignalPayload(P2pSignalPayload.KindOffer, Sdp: "cross"));
+        await win.Conn.SendControlAsync(crossRoom, CancellationToken.None);
+
+        // Verify neither legacy, outsider, nor android got spoofed/cross-room signals (ping/pong barrier)
+        await android.Conn.SendControlAsync(PingMessage.Create(701, 1), CancellationToken.None);
+        Assert.Equal(701, (await ExpectControlAsync<PongMessage>(android.Conn, "pong")).Seq);
+
+        await legacy.Conn.SendControlAsync(PingMessage.Create(702, 1), CancellationToken.None);
+        Assert.Equal(702, (await ExpectControlAsync<PongMessage>(legacy.Conn, "pong")).Seq);
+
+        await outsider.Conn.SendControlAsync(PingMessage.Create(703, 1), CancellationToken.None);
+        Assert.Equal(703, (await ExpectControlAsync<PongMessage>(outsider.Conn, "pong")).Seq);
+    }
+
+    [Fact]
+    public void StunPacketCodec_EncodesAndDecodesIpv4Ipv6AndMappedAddresses()
+    {
+        var txId = RandomNumberGenerator.GetBytes(12);
+        var req = StunPacketCodec.BuildBindingRequest(txId);
+
+        // IPv4
+        var v4Ep = new IPEndPoint(IPAddress.Parse("203.0.113.45"), 51234);
+        Assert.True(StunPacketCodec.TryBuildBindingResponse(req, v4Ep, out var v4Resp));
+        Assert.True(StunPacketCodec.TryParseXorMappedAddress(v4Resp, txId, out var parsedV4));
+        Assert.Equal(v4Ep, parsedV4);
+
+        // IPv4-mapped IPv6 -> unmapped to IPv4
+        var mappedEp = new IPEndPoint(IPAddress.Parse("::ffff:198.51.100.88"), 42000);
+        Assert.True(StunPacketCodec.TryBuildBindingResponse(req, mappedEp, out var mappedResp));
+        Assert.True(StunPacketCodec.TryParseXorMappedAddress(mappedResp, txId, out var parsedMapped));
+        Assert.Equal(new IPEndPoint(IPAddress.Parse("198.51.100.88"), 42000), parsedMapped);
+
+        // Native IPv6
+        var v6Ep = new IPEndPoint(IPAddress.Parse("2001:db8:85a3::8a2e:370:7334"), 61001);
+        Assert.True(StunPacketCodec.TryBuildBindingResponse(req, v6Ep, out var v6Resp));
+        Assert.True(StunPacketCodec.TryParseXorMappedAddress(v6Resp, txId, out var parsedV6));
+        Assert.Equal(v6Ep, parsedV6);
+
+        // Invalid magic cookie rejected
+        var badReq = req.ToArray();
+        badReq[4] ^= 0xFF;
+        Assert.False(StunPacketCodec.TryBuildBindingResponse(badReq, v4Ep, out _));
+    }
+
+    [Fact]
+    public async Task BuiltInStunHostedService_RespondsToLoopbackBindingRequest_AndAdvertisesInAuthOkAndHealthz()
+    {
+        int freeUdpPort;
+        using (var probe = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+        {
+            freeUdpPort = ((IPEndPoint)probe.Client.LocalEndPoint!).Port;
+        }
+
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<RelayOptions>();
+                services.AddSingleton(new RelayOptions { StunUdpPort = freeUdpPort });
+            });
+        });
+
+        using var http = factory.CreateClient();
+        var healthJson = await http.GetStringAsync("/healthz");
+        using (var doc = JsonDocument.Parse(healthJson))
+        {
+            Assert.Equal(freeUdpPort, doc.RootElement.GetProperty("stunUdpPort").GetInt32());
+        }
+
+        var keys = SyncCrypto.DeriveKeys("stun-advertise-test-key");
+        await using var peer = await ConnectAndAuthAsync(factory, keys, "win-stun", "PC", ProtocolConstants.PlatformWindows);
+        Assert.Equal(freeUdpPort, peer.AuthOk.StunPort);
+
+        using var clientUdp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var localClientEp = (IPEndPoint)clientUdp.Client.LocalEndPoint!;
+        var txId = RandomNumberGenerator.GetBytes(12);
+        var request = StunPacketCodec.BuildBindingRequest(txId);
+        await clientUdp.SendAsync(request, new IPEndPoint(IPAddress.Loopback, freeUdpPort));
+
+        using var cts = new CancellationTokenSource(3000);
+        var reply = await clientUdp.ReceiveAsync(cts.Token);
+        Assert.True(StunPacketCodec.TryParseXorMappedAddress(reply.Buffer, txId, out var mapped));
+        Assert.Equal(IPAddress.Loopback, mapped!.Address);
+        Assert.Equal(localClientEp.Port, mapped.Port);
     }
 
     private sealed class GatedTwoChunkStream(byte[] firstChunk, byte[] secondChunk, Task gate) : Stream

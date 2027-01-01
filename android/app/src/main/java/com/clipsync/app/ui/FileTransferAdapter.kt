@@ -56,8 +56,15 @@ class FileTransferAdapter(
                 "${FileTransferStore.formatSize(item.byteSize)} · ${item.senderName} · ${formatTimeLabel(item.timeMillis)}"
             }
 
-            val statusBg = ContextCompat.getColor(ctx, if (item.isError) R.color.rose_soft else R.color.canvas_bg)
-            val statusFg = ContextCompat.getColor(ctx, if (item.isError) R.color.rose_text else R.color.slate_text)
+            val (statusBgRes, statusFgRes) = when {
+                item.isError -> R.color.rose_soft to R.color.rose_text
+                item.transportLabel == "局域网" -> R.color.accent_emerald_soft to R.color.accent_emerald_text
+                item.transportLabel == "P2P 直连" -> R.color.blue_soft to R.color.blue_text
+                item.transportLabel == "P2P 探测" -> R.color.violet_soft to R.color.violet_text
+                else -> R.color.canvas_bg to R.color.slate_text
+            }
+            val statusBg = ContextCompat.getColor(ctx, statusBgRes)
+            val statusFg = ContextCompat.getColor(ctx, statusFgRes)
             tvFileTransportStatus.text = "${item.transportLabel} · ${item.statusLabel}"
             tvFileTransportStatus.backgroundTintList = ColorStateList.valueOf(statusBg)
             tvFileTransportStatus.setTextColor(statusFg)

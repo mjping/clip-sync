@@ -6,6 +6,7 @@ obj/
 .vs/
 TestResults/
 publish/
+dotnet/ClipSync.Windows/native/
 
 # Android / Gradle
 android/.gradle/

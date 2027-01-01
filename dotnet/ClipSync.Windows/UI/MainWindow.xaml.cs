@@ -131,7 +131,7 @@ public partial class MainWindow : Window
 
         AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler(OnAnyContextMenuOpening), true);
         LoadSettingsIntoForm(initialSettings);
-        foreach (var field in new[] { DeviceNameBox, RelayUrlBox, RelayTokenBox, LanWsPortBox, LanUdpPortBox, FileDownloadDirBox })
+        foreach (var field in new[] { DeviceNameBox, RelayUrlBox, RelayTokenBox, CustomStunServersBox, LanWsPortBox, LanUdpPortBox, FileDownloadDirBox })
             field.TextChanged += (_, _) => RefreshSettingsSaveButton();
         foreach (var persistedFile in FileTransferHistoryStore.Load(downloadDir: initialSettings.FileDownloadDir))
         {
@@ -883,6 +883,8 @@ public partial class MainWindow : Window
                 RelayUrlBox.Text = settings.RelayUrl;
                 UpdateRelayUrlPreview();
                 RelayTokenBox.Text = settings.RelayToken;
+                P2pEnabledCheck.IsChecked = settings.P2pEnabled;
+                CustomStunServersBox.Text = settings.CustomStunServers;
                 LanWsPortBox.Text = settings.LanWsPort.ToString();
                 LanUdpPortBox.Text = settings.LanUdpPort.ToString();
                 FileDownloadDirBox.Text = settings.FileDownloadDir;
@@ -1163,7 +1165,7 @@ public partial class MainWindow : Window
                 ? "传文件"
                 : NavPairing.IsChecked == true
                     ? "房间"
-                    : "系统设置";
+                    : "设置";
 
         var onFilesNow = NavFiles.IsChecked == true;
         if (onFilesNow)
@@ -2481,8 +2483,17 @@ public partial class MainWindow : Window
         AdvancedChevronIcon.Text = show ? "\uE70E" : "\uE70D";
     }
 
+    private void OnP2pSettingChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _loadingSettingsForm) return;
+        RefreshSettingsSaveButton();
+    }
+
     private bool RelayInputsChanged => _settings.RelayEnabled &&
-        (RelayUrlBox.Text.Trim() != _settings.RelayUrl || RelayTokenBox.Text.Trim() != _settings.RelayToken);
+        (RelayUrlBox.Text.Trim() != _settings.RelayUrl ||
+         RelayTokenBox.Text.Trim() != _settings.RelayToken ||
+         (P2pEnabledCheck.IsChecked == true) != _settings.P2pEnabled ||
+         CustomStunServersBox.Text.Trim() != _settings.CustomStunServers);
 
     private void RefreshSettingsSaveButton()
     {
@@ -2530,6 +2541,8 @@ public partial class MainWindow : Window
         {
             updated.RelayUrl = relayUrl;
             updated.RelayToken = RelayTokenBox.Text.Trim();
+            updated.P2pEnabled = P2pEnabledCheck.IsChecked == true;
+            updated.CustomStunServers = CustomStunServersBox.Text.Trim();
         }
         updated.LanWsPort = wsPort;
         updated.LanUdpPort = udpPort;

@@ -20,6 +20,11 @@
 -dontwarn javax.annotation.**
 -dontwarn org.bouncycastle.**
 
+# libdatachannel-java JNI native callbacks & classes
+-keep class tel.schich.libdatachannel.** { *; }
+-dontwarn tel.schich.libdatachannel.**
+-dontwarn org.slf4j.**
+
 # Keep kotlinx.serialization models & generated serializers
 -keepattributes *Annotation*, InnerClasses
 -keepclassmembers class kotlinx.serialization.json.** {

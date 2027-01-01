@@ -10,13 +10,28 @@ using ClipSync.Windows.Storage;
 
 namespace ClipSync.Windows.Network;
 
+/// <summary>
+/// 文件流式传输底层通道类型（用于区分局域网直连、跨网 P2P 打洞直连与中转兜底，并隔离各通道生命周期）。
+/// </summary>
+public enum StreamTransportKind
+{
+    Lan,
+    P2p,
+    Relay
+}
+
 public sealed record StreamTransportChannel(
     string ChannelId,
     string TransportLabel,
-    bool IsLan,
+    StreamTransportKind Kind,
     IReadOnlyList<string> PeerIds,
     Func<string, CancellationToken, Task<bool>> SendTextAsync,
-    Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> SendBinaryAsync);
+    Func<ReadOnlyMemory<byte>, CancellationToken, Task<bool>> SendBinaryAsync)
+{
+    public bool IsLan => Kind == StreamTransportKind.Lan;
+    public bool IsP2p => Kind == StreamTransportKind.P2p;
+    public bool IsRelay => Kind == StreamTransportKind.Relay;
+}
 
 public sealed class FileStreamTransferManager : IAsyncDisposable
 {
@@ -27,6 +42,9 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
     private readonly Func<List<StreamTransportChannel>> _getLanChannels;
     private readonly Func<StreamTransportChannel?> _getRelayChannel;
     private readonly DeduplicationCache _dedup;
+    private readonly Func<string, StreamTransportChannel?>? _getCachedP2pChannel;
+    private readonly Func<string, long, bool>? _canAttemptP2p;
+    private readonly Func<string, long, CancellationToken, Task<StreamTransportChannel?>>? _tryAcquireP2pChannelAsync;
 
     private readonly ConcurrentDictionary<string, OutgoingSession> _outgoing = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, IncomingSession> _incoming = new(StringComparer.Ordinal);
@@ -42,7 +60,10 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         Func<string> getDownloadDir,
         Func<List<StreamTransportChannel>> getLanChannels,
         Func<StreamTransportChannel?> getRelayChannel,
-        DeduplicationCache dedup)
+        DeduplicationCache dedup,
+        Func<string, StreamTransportChannel?>? getCachedP2pChannel = null,
+        Func<string, long, bool>? canAttemptP2p = null,
+        Func<string, long, CancellationToken, Task<StreamTransportChannel?>>? tryAcquireP2pChannelAsync = null)
     {
         _keys = keys;
         _localDeviceId = localDeviceId;
@@ -51,6 +72,9 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         _getLanChannels = getLanChannels;
         _getRelayChannel = getRelayChannel;
         _dedup = dedup;
+        _getCachedP2pChannel = getCachedP2pChannel;
+        _canAttemptP2p = canAttemptP2p;
+        _tryAcquireP2pChannelAsync = tryAcquireP2pChannelAsync;
     }
 
     public async Task<string?> SendFileAsync(
@@ -156,7 +180,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         {
             var ct = session.Cts.Token;
 
-            // Phase 1: Offer negotiation (point-to-point when targetDeviceId is specified; LAN first with Relay failover)
+            // Phase 1: Offer negotiation (LAN > P2P > Relay automatic priority & fallback)
             if (normalizedTargetId is not null)
             {
                 var targetIds = new List<string> { normalizedTargetId };
@@ -176,27 +200,72 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
                     if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected && relayHasTarget && relayChannel is not null)
                     {
-                        session.RegisterOfferedChannel(relayChannel);
-                        var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
-                        ct.ThrowIfCancellationRequested();
-                        _ = await relayChannel.SendTextAsync(fallbackOfferJson, CancellationToken.None).ConfigureAwait(false);
-                        await session.WaitForAnyAcceptAsync(ProtocolConstants.FileOfferRelayTimeoutMs, ct).ConfigureAwait(false);
+                        var p2pChannel = await TryResolveP2pChannelAsync(normalizedTargetId, totalBytes, transferItem, showProbingStatus: true, ct).ConfigureAwait(false);
+                        if (p2pChannel is not null)
+                        {
+                            session.RegisterOfferedChannel(p2pChannel);
+                            var p2pOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                            ct.ThrowIfCancellationRequested();
+                            if (await p2pChannel.SendTextAsync(p2pOfferJson, CancellationToken.None).ConfigureAwait(false))
+                            {
+                                await session.WaitForOfferResponsesAsync(1, ProtocolConstants.P2pOfferTimeoutMs, ct).ConfigureAwait(false);
+                            }
+                        }
+
+                        if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected)
+                        {
+                            transferItem.UpdateProgress(0, 0, "中转", "切换中转等待对端响应...");
+                            session.RegisterOfferedChannel(relayChannel);
+                            var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                            ct.ThrowIfCancellationRequested();
+                            _ = await relayChannel.SendTextAsync(fallbackOfferJson, CancellationToken.None).ConfigureAwait(false);
+                            await session.WaitForAnyAcceptAsync(ProtocolConstants.FileOfferRelayTimeoutMs, ct).ConfigureAwait(false);
+                        }
                     }
                 }
                 else if (relayHasTarget && relayChannel is not null)
                 {
-                    session.RegisterOfferedChannel(relayChannel);
-                    var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                        transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                        baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
-                    ct.ThrowIfCancellationRequested();
-                    _ = await relayChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
-                    await session.WaitForOfferResponsesAsync(
-                        expectedPeerCount: 1,
-                        timeoutMs: ProtocolConstants.FileOfferRelayTimeoutMs,
-                        ct: ct).ConfigureAwait(false);
+                    var attemptedP2p = false;
+                    var p2pChannel = _getCachedP2pChannel?.Invoke(normalizedTargetId);
+                    if (p2pChannel is null && _canAttemptP2p?.Invoke(normalizedTargetId, totalBytes) == true)
+                    {
+                        attemptedP2p = true;
+                        p2pChannel = await TryResolveP2pChannelAsync(normalizedTargetId, totalBytes, transferItem, showProbingStatus: true, ct).ConfigureAwait(false);
+                    }
+
+                    if (p2pChannel is not null)
+                    {
+                        attemptedP2p = true;
+                        session.RegisterOfferedChannel(p2pChannel);
+                        var p2pOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                        ct.ThrowIfCancellationRequested();
+                        if (await p2pChannel.SendTextAsync(p2pOfferJson, CancellationToken.None).ConfigureAwait(false))
+                        {
+                            await session.WaitForOfferResponsesAsync(1, ProtocolConstants.P2pOfferTimeoutMs, ct).ConfigureAwait(false);
+                        }
+                    }
+
+                    if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected)
+                    {
+                        if (attemptedP2p)
+                            transferItem.UpdateProgress(0, 0, "中转", "P2P 未连通，自动切换中转...");
+                        session.RegisterOfferedChannel(relayChannel);
+                        var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                        ct.ThrowIfCancellationRequested();
+                        _ = await relayChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
+                        await session.WaitForOfferResponsesAsync(
+                            expectedPeerCount: 1,
+                            timeoutMs: ProtocolConstants.FileOfferRelayTimeoutMs,
+                            ct: ct).ConfigureAwait(false);
+                    }
                 }
             }
             else
@@ -213,23 +282,49 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                     _ = await ch.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
                 }
 
-                var offeredPeerCount = lanPeerIds.Count;
-                var hasNonLanRelayPeers = relayChannel is not null && relayPeerIds.Any(id => !lanPeerIds.Contains(id));
-                if (relayChannel is not null && (lanChannels.Count == 0 || hasNonLanRelayPeers))
+                // Attempt P2P concurrently for eligible non-LAN relay peers within a single bounded budget
+                var p2pPeerIds = new HashSet<string>(StringComparer.Ordinal);
+                var nonLanRelayPeers = relayPeerIds.Where(id => !lanPeerIds.Contains(id)).ToList();
+                if (relayChannel is not null && nonLanRelayPeers.Count > 0)
+                {
+                    var p2pChannels = await AcquireP2pChannelsForPeersAsync(
+                        nonLanRelayPeers, totalBytes, transferItem, showProbingStatus: lanChannels.Count == 0, ct).ConfigureAwait(false);
+
+                    foreach (var (peerId, p2pCh) in p2pChannels)
+                    {
+                        offeredChannels[p2pCh.ChannelId] = p2pCh;
+                        session.RegisterOfferedChannel(p2pCh);
+                        var p2pOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: [peerId]));
+                        ct.ThrowIfCancellationRequested();
+                        if (await p2pCh.SendTextAsync(p2pOfferJson, CancellationToken.None).ConfigureAwait(false))
+                        {
+                            p2pPeerIds.Add(peerId);
+                        }
+                    }
+                }
+
+                var directPeerIds = new HashSet<string>(lanPeerIds, StringComparer.Ordinal);
+                directPeerIds.UnionWith(p2pPeerIds);
+
+                var offeredPeerCount = directPeerIds.Count;
+                var hasRemainingRelayPeers = relayChannel is not null && relayPeerIds.Any(id => !directPeerIds.Contains(id));
+                if (relayChannel is not null && (directPeerIds.Count == 0 || hasRemainingRelayPeers))
                 {
                     offeredChannels[relayChannel.ChannelId] = relayChannel;
                     session.RegisterOfferedChannel(relayChannel);
-                    var excludes = lanPeerIds.Count > 0 ? lanPeerIds.ToList() : null;
+                    var excludes = directPeerIds.Count > 0 ? directPeerIds.ToList() : null;
                     var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
                         transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
                         baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
                     ct.ThrowIfCancellationRequested();
                     _ = await relayChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
-                    offeredPeerCount = lanPeerIds.Union(relayPeerIds).Count();
+                    offeredPeerCount = directPeerIds.Union(relayPeerIds).Count();
                 }
 
-                var initialOfferTimeout = lanChannels.Count > 0
-                    ? ProtocolConstants.FileOfferLanTimeoutMs
+                var initialOfferTimeout = directPeerIds.Count > 0
+                    ? Math.Max(ProtocolConstants.FileOfferLanTimeoutMs, ProtocolConstants.P2pOfferTimeoutMs)
                     : ProtocolConstants.FileOfferRelayTimeoutMs;
 
                 await session.WaitForOfferResponsesAsync(
@@ -237,12 +332,12 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                     timeoutMs: initialOfferTimeout,
                     ct: ct).ConfigureAwait(false);
 
-                // Failover unresponded LAN peers to Relay if Relay has them online
-                if (lanChannels.Count > 0 && relayChannel is not null)
+                // Failover unresponded LAN / P2P peers to Relay if Relay has them online
+                if (directPeerIds.Count > 0 && relayChannel is not null)
                 {
                     var respondedPeers = session.GetRespondedPeerIds();
-                    var missingLanPeers = lanPeerIds.Where(id => !respondedPeers.Contains(id) && relayPeerIds.Contains(id)).ToList();
-                    if (missingLanPeers.Count > 0)
+                    var missingDirectPeers = directPeerIds.Where(id => !respondedPeers.Contains(id) && relayPeerIds.Contains(id)).ToList();
+                    if (missingDirectPeers.Count > 0)
                     {
                         if (!offeredChannels.ContainsKey(relayChannel.ChannelId))
                         {
@@ -273,13 +368,9 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             }
 
             var hasLan = activeChannels.Any(c => c.IsLan);
-            var hasRelay = activeChannels.Any(c => !c.IsLan);
-            finalTransportLabel = (hasLan, hasRelay) switch
-            {
-                (true, true) => "局域网+中转",
-                (true, false) => "局域网",
-                _ => "中转"
-            };
+            var hasP2p = activeChannels.Any(c => c.IsP2p);
+            var hasRelay = activeChannels.Any(c => c.IsRelay);
+            finalTransportLabel = FormatCombinedTransportLabel(hasLan, hasP2p, hasRelay);
             transferItem.UpdateProgress(0, 0, finalTransportLabel, "发送中 0%");
 
             // Phase 2: Stream chunks with sliding-window backpressure
@@ -397,7 +488,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                 throw new TransferAbortedException("等待对端校验确认超时", remoteCancelled: false);
             }
 
-            var doneStatus = hasLan && !hasRelay ? "已直连送达" : "已送达";
+            var doneStatus = (hasLan || hasP2p) && !hasRelay ? "已直连送达" : "已送达";
             AppLogger.Info("FileStream", $"Sent file ok: id={transferId}, name={safeName}, bytes={totalBytes}, transport={finalTransportLabel}");
             transferItem.MarkCompleted(safeName, localFilePath, finalTransportLabel, doneStatus);
             return null;
@@ -614,9 +705,112 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
         foreach (var inSession in _incoming.Values)
         {
-            if (!inSession.ReplyChannel.IsLan && !onlineIds.Contains(inSession.Offer.SenderId))
+            if (inSession.ReplyChannel.IsRelay && !onlineIds.Contains(inSession.Offer.SenderId))
                 inSession.AbortFromDisconnect("发送方已离线，已清理临时文件");
         }
+    }
+
+    private async Task<StreamTransportChannel?> TryResolveP2pChannelAsync(
+        string peerId,
+        long totalBytes,
+        FileTransferItem transferItem,
+        bool showProbingStatus,
+        CancellationToken ct)
+    {
+        var cached = _getCachedP2pChannel?.Invoke(peerId);
+        if (cached is not null)
+            return cached;
+
+        if (_tryAcquireP2pChannelAsync is null || _canAttemptP2p?.Invoke(peerId, totalBytes) != true)
+            return null;
+
+        if (showProbingStatus)
+            transferItem.UpdateProgress(0, 0, "P2P 探测", "正在尝试 P2P 直连...");
+
+        try
+        {
+            return await _tryAcquireP2pChannelAsync(peerId, totalBytes, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("FileStream", $"P2P acquire failed for {peerId}, falling back to Relay: {ex.Message}");
+            return null;
+        }
+    }
+
+    private async Task<List<(string PeerId, StreamTransportChannel Channel)>> AcquireP2pChannelsForPeersAsync(
+        IReadOnlyList<string> candidatePeerIds,
+        long totalBytes,
+        FileTransferItem transferItem,
+        bool showProbingStatus,
+        CancellationToken ct)
+    {
+        var resolved = new List<(string PeerId, StreamTransportChannel Channel)>();
+        var toPunch = new List<string>();
+
+        foreach (var peerId in candidatePeerIds)
+        {
+            var cached = _getCachedP2pChannel?.Invoke(peerId);
+            if (cached is not null)
+                resolved.Add((peerId, cached));
+            else if (_tryAcquireP2pChannelAsync is not null && _canAttemptP2p?.Invoke(peerId, totalBytes) == true)
+                toPunch.Add(peerId);
+        }
+
+        if (toPunch.Count == 0 || _tryAcquireP2pChannelAsync is null)
+            return resolved;
+
+        if (showProbingStatus && resolved.Count == 0)
+            transferItem.UpdateProgress(0, 0, "P2P 探测", "正在尝试 P2P 直连...");
+
+        var tasks = toPunch.Select(async peerId =>
+        {
+            try
+            {
+                var ch = await _tryAcquireP2pChannelAsync(peerId, totalBytes, ct).ConfigureAwait(false);
+                return (peerId, ch);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("FileStream", $"P2P acquire failed for {peerId}: {ex.Message}");
+                return (peerId, (StreamTransportChannel?)null);
+            }
+        }).ToArray();
+
+        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        foreach (var (peerId, ch) in results)
+        {
+            if (ch is not null)
+                resolved.Add((peerId, ch));
+        }
+
+        return resolved;
+    }
+
+    internal static string FormatCombinedTransportLabel(bool hasLan, bool hasP2p, bool hasRelay)
+    {
+        var activeCount = (hasLan ? 1 : 0) + (hasP2p ? 1 : 0) + (hasRelay ? 1 : 0);
+        if (activeCount == 0) return "离线";
+        if (activeCount == 1)
+        {
+            if (hasLan) return "局域网";
+            if (hasP2p) return "P2P 直连";
+            return "中转";
+        }
+
+        var parts = new List<string>(3);
+        if (hasLan) parts.Add("局域网");
+        if (hasP2p) parts.Add("P2P");
+        if (hasRelay) parts.Add("中转");
+        return string.Join("+", parts);
     }
 
     private async Task RunIncomingReceiveLoopAsync(IncomingSession session)
@@ -1078,7 +1272,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             lock (_gate)
             {
                 var toRemove = _receivers.Values
-                    .Where(r => !r.Channel.IsLan && !onlineRelayPeerIds.Contains(r.DeviceId))
+                    .Where(r => r.Channel.IsRelay && !onlineRelayPeerIds.Contains(r.DeviceId))
                     .Select(r => r.DeviceId)
                     .ToList();
                 foreach (var id in toRemove)

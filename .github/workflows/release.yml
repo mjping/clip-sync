@@ -63,6 +63,10 @@ jobs:
           fi
           printf '%s\n' "$notes" > publish/update-notes.md
 
+      - name: Fetch Verified libdatachannel (win-x64)
+        shell: pwsh
+        run: ./dotnet/scripts/fetch-libdatachannel.ps1
+
       - name: Install Velopack CLI (vpk)
         shell: pwsh
         run: dotnet tool install -g vpk --version 1.2.161
