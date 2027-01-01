@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace ClipSync.Protocol.Wire;
@@ -65,6 +67,83 @@ public static class FileStreamCodec
             throw new InvalidDataException($"Invalid file_offer totalChunks: {offer.TotalChunks} (expected {expectedChunks})");
         if (string.IsNullOrWhiteSpace(offer.BaseNonce) || string.IsNullOrWhiteSpace(offer.EncryptedMeta))
             throw new InvalidDataException("Missing baseNonce or encryptedMeta in file_offer.");
+    }
+
+    /// <summary>
+    /// 计算用于断点续传匹配的文件快速指纹（小于等于 192 KiB 哈希全文，大文件采样头/中/尾各 64 KiB + 总长度）。
+    /// </summary>
+    public static string ComputeFileFingerprint(Stream seekableStream, long totalBytes)
+    {
+        if (totalBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(totalBytes), "File size must be positive.");
+        if (!seekableStream.CanSeek)
+            throw new ArgumentException("Stream must support seeking to compute file fingerprint.", nameof(seekableStream));
+
+        const int sampleBytes = ProtocolConstants.FileResumeFingerprintSampleBytes;
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hasher.AppendData(Encoding.UTF8.GetBytes($"v1|file-fp|{totalBytes}|"));
+
+        var buf = new byte[sampleBytes];
+        if (totalBytes <= (long)sampleBytes * 3L)
+        {
+            seekableStream.Seek(0, SeekOrigin.Begin);
+            var remaining = totalBytes;
+            while (remaining > 0)
+            {
+                var toRead = (int)Math.Min(buf.Length, remaining);
+                var n = ReadExact(seekableStream, buf, toRead);
+                if (n != toRead)
+                    throw new IOException("Unexpected EOF while computing file fingerprint.");
+                hasher.AppendData(buf, 0, n);
+                remaining -= n;
+            }
+        }
+        else
+        {
+            ReadOnlySpan<long> offsets =
+            [
+                0L,
+                (totalBytes - sampleBytes) / 2L,
+                totalBytes - sampleBytes
+            ];
+            foreach (var offset in offsets)
+            {
+                seekableStream.Seek(offset, SeekOrigin.Begin);
+                var n = ReadExact(seekableStream, buf, sampleBytes);
+                if (n != sampleBytes)
+                    throw new IOException("Unexpected EOF while sampling file fingerprint.");
+                hasher.AppendData(buf, 0, n);
+            }
+        }
+
+        return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// 基于发送方、文件名、总长度、分片大小与快速指纹生成确定性 32 位十六进制断点续传标识。
+    /// </summary>
+    public static string ComputeResumeKey(
+        string senderId,
+        string fileName,
+        long totalBytes,
+        int chunkSize,
+        string fileFingerprint)
+    {
+        var raw = Encoding.UTF8.GetBytes($"v1|resume|{senderId}|{fileName}|{totalBytes}|{chunkSize}|{fileFingerprint}");
+        var hash = SHA256.HashData(raw);
+        return Convert.ToHexString(hash.AsSpan(0, 16)).ToLowerInvariant();
+    }
+
+    private static int ReadExact(Stream stream, byte[] buffer, int count)
+    {
+        var total = 0;
+        while (total < count)
+        {
+            var n = stream.Read(buffer, total, count - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
     }
 
     private static void ValidateHeader(FileChunkHeader header)

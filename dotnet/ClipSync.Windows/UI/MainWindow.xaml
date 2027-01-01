@@ -979,8 +979,27 @@
                                             </ProgressBar>
                                         </StackPanel>
 
-                                        <!-- Cancel / Open / Reveal / Delete Buttons -->
+                                        <!-- Pause / Resume / Cancel / Open / Reveal / Delete Buttons -->
                                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Button x:Name="PauseTransferBtn"
+                                                    Content="暂停"
+                                                    Style="{StaticResource SubtleActionButton}"
+                                                    ToolTip="暂停传输（保留已传进度，稍后可继续）"
+                                                    Margin="0,0,6,0"
+                                                    Visibility="Collapsed"
+                                                    Tag="{Binding}"
+                                                    Click="OnPauseFileTransferClick"/>
+                                            <Button x:Name="ResumeTransferBtn"
+                                                    Content="继续"
+                                                    Style="{StaticResource PillButton}"
+                                                    Height="28"
+                                                    FontSize="11.5"
+                                                    Padding="12,0"
+                                                    ToolTip="从断点继续传输"
+                                                    Margin="0,0,6,0"
+                                                    Visibility="Collapsed"
+                                                    Tag="{Binding}"
+                                                    Click="OnResumeFileTransferClick"/>
                                             <Button x:Name="CancelTransferBtn"
                                                     Content="取消"
                                                     Style="{StaticResource DangerGhostButton}"
@@ -1044,9 +1063,23 @@
                                         <Setter TargetName="ExtText" Property="Foreground" Value="#1D4ED8"/>
                                         <Setter TargetName="FileProgressBar" Property="Foreground" Value="#2563EB"/>
                                     </DataTrigger>
-                                    <DataTrigger Binding="{Binding IsInProgress}" Value="True">
+                                    <DataTrigger Binding="{Binding ShowProgressBar}" Value="True">
                                         <Setter TargetName="FileProgressBar" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsPaused}" Value="True">
+                                        <Setter TargetName="FileProgressBar" Property="Foreground" Value="#D97706"/>
+                                        <Setter TargetName="FileStatusTxt" Property="Foreground" Value="#B45309"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding ShowPauseButton}" Value="True">
+                                        <Setter TargetName="PauseTransferBtn" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding ShowResumeButton}" Value="True">
+                                        <Setter TargetName="ResumeTransferBtn" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding ShowCancelButton}" Value="True">
                                         <Setter TargetName="CancelTransferBtn" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding ShowDeleteButton}" Value="False">
                                         <Setter TargetName="DeleteFileBtn" Property="Visibility" Value="Collapsed"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding CanOpenFile}" Value="True">

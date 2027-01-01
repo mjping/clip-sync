@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using ClipSync.Protocol.Crypto;
 using ClipSync.Protocol.Wire;
 
@@ -13,6 +14,8 @@ public sealed class FileTransferItem : INotifyPropertyChanged
     private string _statusLabel;
     private bool _isError;
     private bool _isInProgress;
+    private bool _isPaused;
+    private bool _canResume;
     private bool _isCancelled;
     private bool _isUnread;
     private string _localFilePath;
@@ -26,6 +29,14 @@ public sealed class FileTransferItem : INotifyPropertyChanged
     public string Mime { get; }
     public string SenderName { get; }
     public long ByteSize { get; }
+    /// <summary>定向发送的目标设备 ID（用于重启或暂停后恢复发往同一设备）。</summary>
+    public string? TargetDeviceId { get; set; }
+    /// <summary>定向发送的目标设备展示名称。</summary>
+    public string? TargetDeviceName { get; set; }
+    /// <summary>接收端对应的断点续传标识键（用于匹配 `.part` 与删除记录时清理残留）。</summary>
+    public string? ResumeKey { get; set; }
+    /// <summary>接收文件的发送方设备 ID（用于接收端点击「继续」时向发送方发起续传请求）。</summary>
+    public string? SenderDeviceId { get; set; }
 
     public string DirectionBadge => IsIncoming ? "收" : "发";
     public string TimeLabel =>
@@ -97,6 +108,8 @@ public sealed class FileTransferItem : INotifyPropertyChanged
                 _isError = value;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(CanOpenFile));
+                OnPropertyChanged(nameof(ShowProgressBar));
+                OnPropertyChanged(nameof(ProgressSummaryText));
             }
         }
     }
@@ -111,6 +124,48 @@ public sealed class FileTransferItem : INotifyPropertyChanged
                 _isInProgress = value;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(CanOpenFile));
+                OnPropertyChanged(nameof(ShowProgressBar));
+                OnPropertyChanged(nameof(ShowPauseButton));
+                OnPropertyChanged(nameof(ShowResumeButton));
+                OnPropertyChanged(nameof(ShowCancelButton));
+                OnPropertyChanged(nameof(ShowDeleteButton));
+                OnPropertyChanged(nameof(ProgressSummaryText));
+            }
+        }
+    }
+
+    /// <summary>当前传输是否处于已暂停状态（保留进度与临时分片，可点击继续）。</summary>
+    public bool IsPaused
+    {
+        get => _isPaused;
+        set
+        {
+            if (_isPaused != value)
+            {
+                _isPaused = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(CanOpenFile));
+                OnPropertyChanged(nameof(ShowProgressBar));
+                OnPropertyChanged(nameof(ShowResumeButton));
+                OnPropertyChanged(nameof(ShowCancelButton));
+                OnPropertyChanged(nameof(ShowDeleteButton));
+                OnPropertyChanged(nameof(ProgressSummaryText));
+            }
+        }
+    }
+
+    /// <summary>是否允许用户点击「继续」从断点恢复传输。</summary>
+    public bool CanResume
+    {
+        get => _canResume;
+        set
+        {
+            if (_canResume != value)
+            {
+                _canResume = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(ShowProgressBar));
+                OnPropertyChanged(nameof(ShowResumeButton));
                 OnPropertyChanged(nameof(ProgressSummaryText));
             }
         }
@@ -189,18 +244,24 @@ public sealed class FileTransferItem : INotifyPropertyChanged
     }
 
     public bool CanOpenFile =>
-        !IsInProgress && !IsError && !IsCancelled && !string.IsNullOrWhiteSpace(LocalFilePath);
+        !IsInProgress && !IsPaused && !IsError && !IsCancelled && !string.IsNullOrWhiteSpace(LocalFilePath);
+
+    public bool ShowProgressBar => IsInProgress || IsPaused || (IsError && CanResume);
+    public bool ShowPauseButton => IsInProgress;
+    public bool ShowResumeButton => !IsInProgress && CanResume;
+    public bool ShowCancelButton => IsInProgress || IsPaused;
+    public bool ShowDeleteButton => !IsInProgress && !IsPaused;
 
     public string ProgressSummaryText
     {
         get
         {
-            if (!IsInProgress) return SizeLabel;
+            if (!ShowProgressBar) return SizeLabel;
             var pct = Math.Clamp(ProgressPercent, 0, 100);
             var baseText = $"{FileSaveHelper.FormatSize(TransferredBytes)} / {SizeLabel}";
-            return string.IsNullOrWhiteSpace(SpeedLabel)
-                ? $"{baseText} ({pct:F0}%)"
-                : $"{baseText} · {SpeedLabel} ({pct:F0}%)";
+            return IsInProgress && !string.IsNullOrWhiteSpace(SpeedLabel)
+                ? $"{baseText} · {SpeedLabel} ({pct:F0}%)"
+                : $"{baseText} ({pct:F0}%)";
         }
     }
 
@@ -219,7 +280,13 @@ public sealed class FileTransferItem : INotifyPropertyChanged
         bool isInProgress = false,
         bool isCancelled = false,
         long? transferredBytes = null,
-        double? progressPercent = null)
+        double? progressPercent = null,
+        bool isPaused = false,
+        bool canResume = false,
+        string? targetDeviceId = null,
+        string? targetDeviceName = null,
+        string? resumeKey = null,
+        string? senderDeviceId = null)
     {
         EventId = eventId;
         LocalTime = localTime;
@@ -233,9 +300,15 @@ public sealed class FileTransferItem : INotifyPropertyChanged
         _statusLabel = statusLabel;
         _isError = isError;
         _isInProgress = isInProgress;
+        _isPaused = isPaused;
+        _canResume = canResume;
         _isCancelled = isCancelled;
-        _transferredBytes = transferredBytes ?? (isInProgress ? 0 : byteSize);
-        _progressPercent = progressPercent ?? (isInProgress ? 0 : 100);
+        TargetDeviceId = targetDeviceId;
+        TargetDeviceName = targetDeviceName;
+        ResumeKey = resumeKey;
+        SenderDeviceId = senderDeviceId;
+        _transferredBytes = transferredBytes ?? (isInProgress || isPaused ? 0 : byteSize);
+        _progressPercent = progressPercent ?? (isInProgress || isPaused ? 0 : 100);
     }
 
     public void UpdateProgress(long transferredBytes, double speedBytesPerSec, string? transportLabel = null, string? statusLabel = null)
@@ -250,6 +323,47 @@ public sealed class FileTransferItem : INotifyPropertyChanged
         });
     }
 
+    public void MarkResuming(string transportLabel, string statusLabel, long? transferredBytes = null)
+    {
+        RunOnUi(() =>
+        {
+            if (transferredBytes.HasValue)
+            {
+                TransferredBytes = Math.Clamp(transferredBytes.Value, 0, ByteSize);
+                ProgressPercent = ByteSize > 0 ? Math.Clamp(TransferredBytes * 100.0 / ByteSize, 0, 100) : 0;
+            }
+            SpeedLabel = string.Empty;
+            IsPaused = false;
+            IsError = false;
+            IsCancelled = false;
+            CanResume = false;
+            IsInProgress = true;
+            TransportLabel = transportLabel;
+            StatusLabel = statusLabel;
+        });
+    }
+
+    public void MarkPaused(string statusLabel, string? transportLabel = null, bool canResume = true, long? transferredBytes = null)
+    {
+        RunOnUi(() =>
+        {
+            if (transferredBytes.HasValue)
+            {
+                TransferredBytes = Math.Clamp(transferredBytes.Value, 0, ByteSize);
+                ProgressPercent = ByteSize > 0 ? Math.Clamp(TransferredBytes * 100.0 / ByteSize, 0, 100) : 0;
+            }
+            SpeedLabel = string.Empty;
+            IsInProgress = false;
+            IsError = false;
+            IsCancelled = false;
+            IsPaused = true;
+            CanResume = canResume;
+            if (transportLabel is not null) TransportLabel = transportLabel;
+            StatusLabel = statusLabel;
+            TerminalStateChanged?.Invoke(this);
+        });
+    }
+
     public void MarkCompleted(string finalFileName, string localFilePath, string transportLabel, string statusLabel)
     {
         RunOnUi(() =>
@@ -260,21 +374,26 @@ public sealed class FileTransferItem : INotifyPropertyChanged
             ProgressPercent = 100;
             SpeedLabel = string.Empty;
             IsInProgress = false;
+            IsPaused = false;
             IsError = false;
             IsCancelled = false;
+            CanResume = false;
+            ResumeKey = null;
             TransportLabel = transportLabel;
             StatusLabel = statusLabel;
             TerminalStateChanged?.Invoke(this);
         });
     }
 
-    public void MarkFailed(string transportLabel, string statusLabel)
+    public void MarkFailed(string transportLabel, string statusLabel, bool canResume = false)
     {
         RunOnUi(() =>
         {
             SpeedLabel = string.Empty;
             IsInProgress = false;
+            IsPaused = false;
             IsError = true;
+            CanResume = canResume;
             TransportLabel = transportLabel;
             StatusLabel = statusLabel;
             TerminalStateChanged?.Invoke(this);
@@ -287,8 +406,11 @@ public sealed class FileTransferItem : INotifyPropertyChanged
         {
             SpeedLabel = string.Empty;
             IsInProgress = false;
+            IsPaused = false;
             IsCancelled = true;
             IsError = false;
+            CanResume = false;
+            ResumeKey = null;
             if (transportLabel is not null) TransportLabel = transportLabel;
             StatusLabel = statusLabel;
             TerminalStateChanged?.Invoke(this);
@@ -309,8 +431,43 @@ public sealed class FileTransferItem : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
+/// <summary>
+/// 接收端断点续传旁路元数据（与 `.clipsync.part` 同目录落盘，用于校验文件匹配与已落盘分片数）。
+/// </summary>
+public sealed record IncomingResumeMetadata(
+    string ResumeKey,
+    string SenderId,
+    string SenderName,
+    string FileName,
+    string Mime,
+    long TotalBytes,
+    int ChunkSize,
+    long TotalChunks,
+    string FileFingerprint,
+    long ReceivedChunks,
+    string? UiEventId,
+    long UpdatedAtMs);
+
+/// <summary>
+/// 打开的可续传接收临时文件句柄与已确认分片进度。
+/// </summary>
+public sealed record ResumableIncomingFile(
+    string TempPath,
+    string? MetaPath,
+    string? ResumeKey,
+    FileStream Stream,
+    long ResumeChunks,
+    string? ExistingUiEventId);
+
 public static class FileSaveHelper
 {
+    private const string PartsSubDirName = ".clipsync-parts";
+    private static readonly JsonSerializerOptions ResumeJsonOpts = new()
+    {
+        WriteIndented = false,
+        PropertyNameCaseInsensitive = true
+    };
+
     public static string SaveIncomingFile(string targetDir, string? rawFileName, byte[] data)
     {
         var candidate = ReserveUniqueTargetPath(targetDir, rawFileName);
@@ -334,7 +491,113 @@ public static class FileSaveHelper
         return (tempPath, stream);
     }
 
-    public static string CommitIncomingTempFile(string tempPath, string targetDir, string? rawFileName)
+    /// <summary>
+    /// 按断点键打开或复用下载目录 `.clipsync-parts` 下的 `.part` 临时文件（自动按完整分片边界截断对齐）。
+    /// </summary>
+    public static ResumableIncomingFile OpenResumableIncomingTempFile(
+        string targetDir,
+        string transferId,
+        string? resumeKey,
+        FileStreamMeta meta)
+    {
+        if (string.IsNullOrWhiteSpace(resumeKey) || string.IsNullOrWhiteSpace(meta.FileFingerprint))
+        {
+            var (legacyPath, legacyStream) = OpenIncomingTempFile(targetDir, transferId);
+            return new ResumableIncomingFile(legacyPath, null, null, legacyStream, 0, null);
+        }
+
+        var partsDir = GetPartsDir(targetDir);
+        Directory.CreateDirectory(partsDir);
+        TryMarkDirectoryHidden(partsDir);
+
+        var safeKey = ClipboardPayload.SanitizeFileName(resumeKey);
+        var partPath = Path.Combine(partsDir, $".{safeKey}.clipsync.part");
+        var metaPath = Path.Combine(partsDir, $".{safeKey}.clipsync.resume.json");
+
+        long resumeChunks = 0;
+        string? existingUiEventId = null;
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var saved = TryReadResumeMetadata(metaPath);
+
+        if (saved is not null &&
+            File.Exists(partPath) &&
+            nowMs - saved.UpdatedAtMs <= ProtocolConstants.FileResumePartTtlMs &&
+            string.Equals(saved.ResumeKey, resumeKey, StringComparison.Ordinal) &&
+            string.Equals(saved.SenderId, meta.SenderId, StringComparison.Ordinal) &&
+            string.Equals(saved.FileName, meta.FileName, StringComparison.Ordinal) &&
+            saved.TotalBytes == meta.TotalBytes &&
+            saved.ChunkSize == meta.ChunkSize &&
+            saved.TotalChunks == meta.TotalChunks &&
+            string.Equals(saved.FileFingerprint, meta.FileFingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            var actualLen = new FileInfo(partPath).Length;
+            var chunksOnDisk = actualLen / meta.ChunkSize;
+            var maxResumable = Math.Max(0L, meta.TotalChunks - 1L);
+            resumeChunks = Math.Clamp(Math.Min(saved.ReceivedChunks, chunksOnDisk), 0L, maxResumable);
+            existingUiEventId = saved.UiEventId;
+        }
+
+        var stream = new FileStream(
+            partPath,
+            FileMode.OpenOrCreate,
+            FileAccess.ReadWrite,
+            FileShare.None,
+            bufferSize: 256 * 1024,
+            useAsync: true);
+
+        var alignedOffset = resumeChunks * meta.ChunkSize;
+        if (stream.Length != alignedOffset)
+            stream.SetLength(alignedOffset);
+        stream.Seek(alignedOffset, SeekOrigin.Begin);
+
+        return new ResumableIncomingFile(partPath, metaPath, resumeKey, stream, resumeChunks, existingUiEventId);
+    }
+
+    public static void SaveResumeMetadata(string? metaPath, IncomingResumeMetadata meta)
+    {
+        if (string.IsNullOrWhiteSpace(metaPath)) return;
+        try
+        {
+            var dir = Path.GetDirectoryName(metaPath);
+            if (!string.IsNullOrWhiteSpace(dir))
+                Directory.CreateDirectory(dir);
+            var tmp = metaPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(meta, ResumeJsonOpts));
+            File.Move(tmp, metaPath, overwrite: true);
+        }
+        catch
+        {
+            // Ignore transient metadata persistence failure.
+        }
+    }
+
+    public static IncomingResumeMetadata? TryReadResumeMetadataByKey(string? targetDir, string? resumeKey)
+    {
+        if (string.IsNullOrWhiteSpace(resumeKey)) return null;
+        var partsDir = GetPartsDir(targetDir ?? string.Empty);
+        var safeKey = ClipboardPayload.SanitizeFileName(resumeKey);
+        var metaPath = Path.Combine(partsDir, $".{safeKey}.clipsync.resume.json");
+        var partPath = Path.Combine(partsDir, $".{safeKey}.clipsync.part");
+        if (!File.Exists(partPath)) return null;
+        var meta = TryReadResumeMetadata(metaPath);
+        if (meta is null) return null;
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        return nowMs - meta.UpdatedAtMs <= ProtocolConstants.FileResumePartTtlMs ? meta : null;
+    }
+
+    public static bool HasValidResumePart(string? targetDir, string? resumeKey) =>
+        TryReadResumeMetadataByKey(targetDir, resumeKey) is { ReceivedChunks: > 0 };
+
+    public static void DeleteResumeArtifacts(string? targetDir, string? resumeKey)
+    {
+        if (string.IsNullOrWhiteSpace(resumeKey)) return;
+        var partsDir = GetPartsDir(targetDir ?? string.Empty);
+        var safeKey = ClipboardPayload.SanitizeFileName(resumeKey);
+        DeleteTempFileQuietly(Path.Combine(partsDir, $".{safeKey}.clipsync.part"));
+        DeleteTempFileQuietly(Path.Combine(partsDir, $".{safeKey}.clipsync.resume.json"));
+    }
+
+    public static string CommitIncomingTempFile(string tempPath, string targetDir, string? rawFileName, string? metaPath = null)
     {
         var dir = ResolveDownloadDir(targetDir);
         Directory.CreateDirectory(dir);
@@ -355,6 +618,7 @@ public static class FileSaveHelper
             try
             {
                 File.Move(tempPath, candidate);
+                DeleteTempFileQuietly(metaPath);
                 return candidate;
             }
             catch (IOException) when (File.Exists(candidate))
@@ -365,6 +629,7 @@ public static class FileSaveHelper
 
         var fallback = Path.Combine(dir, $"{baseName} ({Guid.NewGuid().ToString("N")[..6]}){ext}");
         File.Move(tempPath, fallback, overwrite: false);
+        DeleteTempFileQuietly(metaPath);
         return fallback;
     }
 
@@ -383,7 +648,7 @@ public static class FileSaveHelper
     }
 
     /// <summary>
-    /// 启动时清理接收目录中因进程异常退出遗留的 `.clipsync.part` 孤儿临时文件。
+    /// 启动时清理根目录遗留旧格式 `.clipsync.part` 及 `.clipsync-parts` 中超过 24 小时或损坏的过期断点文件。
     /// </summary>
     public static void CleanupOrphanTempFiles(string? targetDir)
     {
@@ -395,11 +660,77 @@ public static class FileSaveHelper
             {
                 DeleteTempFileQuietly(path);
             }
+
+            var partsDir = Path.Combine(dir, PartsSubDirName);
+            if (!Directory.Exists(partsDir)) return;
+
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var validPartFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var metaPath in Directory.EnumerateFiles(partsDir, "*.clipsync.resume.json"))
+            {
+                var meta = TryReadResumeMetadata(metaPath);
+                var expectedPart = metaPath.Replace(".clipsync.resume.json", ".clipsync.part", StringComparison.OrdinalIgnoreCase);
+                if (meta is null ||
+                    meta.ReceivedChunks <= 0 ||
+                    nowMs - meta.UpdatedAtMs > ProtocolConstants.FileResumePartTtlMs ||
+                    !File.Exists(expectedPart))
+                {
+                    DeleteTempFileQuietly(metaPath);
+                    DeleteTempFileQuietly(expectedPart);
+                }
+                else
+                {
+                    validPartFiles.Add(expectedPart);
+                }
+            }
+
+            foreach (var partPath in Directory.EnumerateFiles(partsDir, "*.clipsync.part"))
+            {
+                if (!validPartFiles.Contains(partPath))
+                {
+                    DeleteTempFileQuietly(partPath);
+                }
+            }
+
+            foreach (var tmpPath in Directory.EnumerateFiles(partsDir, "*.tmp"))
+            {
+                DeleteTempFileQuietly(tmpPath);
+            }
         }
         catch
         {
             // Ignore cleanup failures.
         }
+    }
+
+    private static string GetPartsDir(string targetDir) =>
+        Path.Combine(ResolveDownloadDir(targetDir), PartsSubDirName);
+
+    private static IncomingResumeMetadata? TryReadResumeMetadata(string metaPath)
+    {
+        try
+        {
+            if (!File.Exists(metaPath)) return null;
+            var json = File.ReadAllText(metaPath);
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            return JsonSerializer.Deserialize<IncomingResumeMetadata>(json, ResumeJsonOpts);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void TryMarkDirectoryHidden(string dir)
+    {
+        try
+        {
+            var attrs = File.GetAttributes(dir);
+            if ((attrs & FileAttributes.Hidden) == 0)
+                File.SetAttributes(dir, attrs | FileAttributes.Hidden);
+        }
+        catch { }
     }
 
     private static string ResolveDownloadDir(string targetDir) =>

@@ -1463,9 +1463,26 @@ public sealed class HybridSyncEngine : IAsyncDisposable
             .ToList();
     }
 
-    public void CancelFileTransfer(string transferId)
+    public void PauseFileTransfer(string transferId)
     {
-        _fileTransferManager?.CancelTransfer(transferId);
+        _fileTransferManager?.PauseTransfer(transferId);
+    }
+
+    public Task<string?> ResumeFileTransferAsync(FileTransferItem item)
+    {
+        return _fileTransferManager is not null
+            ? _fileTransferManager.ResumeTransferAsync(item.EventId, item)
+            : Task.FromResult<string?>("同步服务尚未就绪");
+    }
+
+    public void DeletePartialForFileTransfer(string? resumeKey, string? uiEventId = null)
+    {
+        _fileTransferManager?.DeletePartialForRecord(resumeKey, uiEventId);
+    }
+
+    public void CancelFileTransfer(string transferId, FileTransferItem? fallbackItem = null)
+    {
+        _fileTransferManager?.CancelTransfer(transferId, fallbackItem);
     }
 
     private sealed record DeliveryResult(int LanTargetCount, int AckedLanCount, bool SentToRelay, int RelayPeerCount);

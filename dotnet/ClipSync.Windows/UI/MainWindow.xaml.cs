@@ -89,7 +89,10 @@ public partial class MainWindow : Window
     public event Action<SyncHistoryItem>? HistoryDeleteRequested;
     public event Action<IReadOnlyList<string>, FileTargetDevice?>? FilesSendRequested;
     public event Action<string>? FileTargetSelected;
-    public event Action<string>? FileCancelRequested;
+    public event Action<string>? FilePauseRequested;
+    public event Action<FileTransferItem>? FileResumeRequested;
+    public event Action<FileTransferItem>? FileCancelRequested;
+    public event Action<string?, string>? FilePartialCleanupRequested;
     public event Action? ScanLanDevicesRequested;
     public event Action<DiscoveredLanDevice>? ConnectLanDeviceRequested;
     public event Action<string>? DisconnectLanDeviceRequested;
@@ -640,7 +643,7 @@ public partial class MainWindow : Window
                 var dropIdx = -1;
                 for (var i = _files.Count - 1; i >= 0; i--)
                 {
-                    if (!_files[i].IsInProgress)
+                    if (!_files[i].IsInProgress && !_files[i].IsPaused)
                     {
                         dropIdx = i;
                         break;
@@ -1487,12 +1490,12 @@ public partial class MainWindow : Window
 
     private async void OnClearFilesClick(object sender, RoutedEventArgs e)
     {
-        var finishedItems = _files.Where(f => !f.IsInProgress).ToList();
-        var inProgressItems = _files.Where(f => f.IsInProgress).ToList();
+        var finishedItems = _files.Where(f => !f.IsInProgress && !f.IsPaused).ToList();
+        var inProgressItems = _files.Where(f => f.IsInProgress || f.IsPaused).ToList();
         if (finishedItems.Count == 0)
         {
             ShowNotice(inProgressItems.Count > 0
-                ? "当前暂无可清空的已完成记录（进行中的传输不受影响）"
+                ? "当前暂无可清空的已完成记录（进行中或已暂停的传输不受影响）"
                 : "文件传输记录已经是空的");
             return;
         }
@@ -1528,12 +1531,14 @@ public partial class MainWindow : Window
         var removedFinishedItems = new List<FileTransferItem>();
         for (var i = _files.Count - 1; i >= 0; i--)
         {
-            if (!_files[i].IsInProgress)
+            if (!_files[i].IsInProgress && !_files[i].IsPaused)
             {
                 var item = _files[i];
                 item.TerminalStateChanged -= OnFileTransferTerminalStateChanged;
                 _files.RemoveAt(i);
                 removedFinishedItems.Add(item);
+                if (!string.IsNullOrWhiteSpace(item.ResumeKey))
+                    FilePartialCleanupRequested?.Invoke(item.ResumeKey, item.EventId);
                 removedCount++;
             }
         }
@@ -1609,10 +1614,26 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnPauseFileTransferClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
+        FilePauseRequested?.Invoke(item.EventId);
+        ShowNotice($"正在暂停传输 {item.FileName}...");
+    }
+
+    private void OnResumeFileTransferClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
+        FileResumeRequested?.Invoke(item);
+        ShowNotice($"正在继续传输 {item.FileName}...");
+    }
+
     private void OnCancelFileTransferClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
-        FileCancelRequested?.Invoke(item.EventId);
+        FileCancelRequested?.Invoke(item);
         ShowNotice($"正在取消传输 {item.FileName}...");
     }
 
@@ -1620,7 +1641,7 @@ public partial class MainWindow : Window
     {
         e.Handled = true;
         if (sender is not FrameworkElement { Tag: FileTransferItem item }) return;
-        if (item.IsInProgress) return;
+        if (item.IsInProgress || item.IsPaused) return;
 
         var canDeleteLocalFile =
             item.IsIncoming &&
@@ -1635,6 +1656,8 @@ public partial class MainWindow : Window
 
         item.TerminalStateChanged -= OnFileTransferTerminalStateChanged;
         if (!_files.Remove(item)) return;
+        if (!string.IsNullOrWhiteSpace(item.ResumeKey))
+            FilePartialCleanupRequested?.Invoke(item.ResumeKey, item.EventId);
 
         if (item.IsUnread && _unreadReceivedFileCount > 0)
         {

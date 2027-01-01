@@ -282,7 +282,8 @@ data class FileStreamMeta(
     val mime: String,
     val totalBytes: Long,
     val chunkSize: Int,
-    val totalChunks: Long
+    val totalChunks: Long,
+    val fileFingerprint: String? = null
 )
 
 @Serializable
@@ -317,7 +318,8 @@ data class FileAckMessage(
     val ackedChunk: Long,
     val accepted: Boolean = true,
     val completed: Boolean = false,
-    val reason: String? = null
+    val reason: String? = null,
+    val resumeRequest: Boolean = false
 )
 
 @Serializable
@@ -337,7 +339,8 @@ data class FileCancelMessage(
     val senderId: String,
     val actorId: String,
     val targetDeviceId: String? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    val pause: Boolean = false
 )
 
 /**

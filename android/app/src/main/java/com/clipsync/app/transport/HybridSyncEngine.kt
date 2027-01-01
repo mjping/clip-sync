@@ -1092,8 +1092,20 @@ class HybridSyncEngine(
         )
     }
 
+    fun pauseFileTransfer(transferId: String) {
+        fileStreamManager.pauseTransfer(transferId)
+    }
+
+    suspend fun resumeFileTransfer(item: FileTransferItem): String? {
+        return fileStreamManager.resumeTransfer(item)
+    }
+
     fun cancelFileTransfer(transferId: String) {
         fileStreamManager.cancelTransfer(transferId)
+    }
+
+    fun deletePartialForFileTransfer(resumeKey: String?, uiEventId: String? = null) {
+        fileStreamManager.deletePartialForRecord(resumeKey, uiEventId)
     }
 
     private data class DeliveryResult(

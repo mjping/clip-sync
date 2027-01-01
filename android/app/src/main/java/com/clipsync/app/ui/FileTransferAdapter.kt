@@ -19,6 +19,8 @@ import java.util.Locale
 
 class FileTransferAdapter(
     private val onClick: (FileTransferItem) -> Unit,
+    private val onPause: (FileTransferItem) -> Unit,
+    private val onResume: (FileTransferItem) -> Unit,
     private val onCancel: (FileTransferItem) -> Unit,
     private val onDelete: (FileTransferItem) -> Unit
 ) : ListAdapter<FileTransferItem, FileTransferAdapter.VH>(Diff) {
@@ -48,19 +50,27 @@ class FileTransferAdapter(
             tvFileDirection.backgroundTintList = ColorStateList.valueOf(tileBg)
             tvFileDirection.setTextColor(tileFg)
 
+            val showProgress = item.isInProgress || item.isPaused || (item.isError && item.canResume)
             tvFileName.text = item.fileName
-            tvFileMeta.text = if (item.isInProgress) {
-                val base = "${FileTransferStore.formatSize(item.transferredBytes)} / ${FileTransferStore.formatSize(item.byteSize)}"
-                if (item.speedLabel.isNotBlank()) "$base · ${item.speedLabel}" else "$base (${item.progressPercent}%)"
-            } else {
-                "${FileTransferStore.formatSize(item.byteSize)} · ${item.senderName} · ${formatTimeLabel(item.timeMillis)}"
+            tvFileMeta.text = when {
+                item.isInProgress -> {
+                    val base = "${FileTransferStore.formatSize(item.transferredBytes)} / ${FileTransferStore.formatSize(item.byteSize)}"
+                    if (item.speedLabel.isNotBlank()) "$base · ${item.speedLabel}" else "$base (${item.progressPercent}%)"
+                }
+                item.isPaused || (item.isError && item.canResume) -> {
+                    "${FileTransferStore.formatSize(item.transferredBytes)} / ${FileTransferStore.formatSize(item.byteSize)} (${item.progressPercent}%)"
+                }
+                else -> {
+                    "${FileTransferStore.formatSize(item.byteSize)} · ${item.senderName} · ${formatTimeLabel(item.timeMillis)}"
+                }
             }
 
             val (statusBgRes, statusFgRes) = when {
                 item.isError -> R.color.rose_soft to R.color.rose_text
+                item.isPaused -> R.color.amber_soft to R.color.amber_text
                 item.transportLabel == "局域网" -> R.color.accent_emerald_soft to R.color.accent_emerald_text
                 item.transportLabel == "P2P 直连" -> R.color.blue_soft to R.color.blue_text
-                item.transportLabel == "P2P 探测" -> R.color.violet_soft to R.color.violet_text
+                item.transportLabel == "P2P 探测" || item.transportLabel == "自动续传" -> R.color.violet_soft to R.color.violet_text
                 else -> R.color.canvas_bg to R.color.slate_text
             }
             val statusBg = ContextCompat.getColor(ctx, statusBgRes)
@@ -69,22 +79,36 @@ class FileTransferAdapter(
             tvFileTransportStatus.backgroundTintList = ColorStateList.valueOf(statusBg)
             tvFileTransportStatus.setTextColor(statusFg)
 
-            if (item.isInProgress) {
+            if (showProgress) {
                 pbFileProgress.visibility = View.VISIBLE
                 pbFileProgress.progress = item.progressPercent
-                val barColor = ContextCompat.getColor(ctx, if (item.isIncoming) R.color.blue_text else R.color.accent_emerald)
-                pbFileProgress.progressTintList = ColorStateList.valueOf(barColor)
-                btnCancelTransfer.visibility = View.VISIBLE
-                btnCancelTransfer.setOnClickListener { onCancel(item) }
-                btnDeleteTransfer.visibility = View.GONE
-                btnDeleteTransfer.setOnClickListener(null)
+                val barColorRes = when {
+                    item.isPaused -> R.color.amber_text
+                    item.isError -> R.color.rose_text
+                    item.isIncoming -> R.color.blue_text
+                    else -> R.color.accent_emerald
+                }
+                pbFileProgress.progressTintList = ColorStateList.valueOf(ContextCompat.getColor(ctx, barColorRes))
             } else {
                 pbFileProgress.visibility = View.GONE
-                btnCancelTransfer.visibility = View.GONE
-                btnCancelTransfer.setOnClickListener(null)
-                btnDeleteTransfer.visibility = View.VISIBLE
-                btnDeleteTransfer.setOnClickListener { onDelete(item) }
             }
+
+            val showPause = item.isInProgress
+            val showResume = !item.isInProgress && item.canResume
+            val showCancel = item.isInProgress || item.isPaused
+            val showDelete = !item.isInProgress && !item.isPaused
+
+            btnPauseTransfer.visibility = if (showPause) View.VISIBLE else View.GONE
+            btnPauseTransfer.setOnClickListener(if (showPause) View.OnClickListener { onPause(item) } else null)
+
+            btnResumeTransfer.visibility = if (showResume) View.VISIBLE else View.GONE
+            btnResumeTransfer.setOnClickListener(if (showResume) View.OnClickListener { onResume(item) } else null)
+
+            btnCancelTransfer.visibility = if (showCancel) View.VISIBLE else View.GONE
+            btnCancelTransfer.setOnClickListener(if (showCancel) View.OnClickListener { onCancel(item) } else null)
+
+            btnDeleteTransfer.visibility = if (showDelete) View.VISIBLE else View.GONE
+            btnDeleteTransfer.setOnClickListener(if (showDelete) View.OnClickListener { onDelete(item) } else null)
 
             root.setOnClickListener {
                 if (item.canOpenFile) onClick(item)

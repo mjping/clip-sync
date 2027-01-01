@@ -177,7 +177,28 @@ public partial class App : System.Windows.Application
             _settings.LastFileTargetDeviceId = deviceId;
             AppSettingsStore.Save(_settings);
         };
-        _mainWindow.FileCancelRequested += transferId => _syncEngine?.CancelFileTransfer(transferId);
+        _mainWindow.FilePauseRequested += transferId => _syncEngine?.PauseFileTransfer(transferId);
+        _mainWindow.FileResumeRequested += item => _ = ResumeFileTransferAsync(item);
+        _mainWindow.FileCancelRequested += item =>
+        {
+            if (_syncEngine is not null)
+            {
+                _syncEngine.CancelFileTransfer(item.EventId, item);
+            }
+            else if (item.IsPaused || item.CanResume)
+            {
+                if (!string.IsNullOrWhiteSpace(item.ResumeKey))
+                    FileSaveHelper.DeleteResumeArtifacts(_settings.FileDownloadDir, item.ResumeKey);
+                item.MarkCancelled("已取消");
+            }
+        };
+        _mainWindow.FilePartialCleanupRequested += (resumeKey, uiEventId) =>
+        {
+            if (_syncEngine is not null)
+                _syncEngine.DeletePartialForFileTransfer(resumeKey, uiEventId);
+            else if (!string.IsNullOrWhiteSpace(resumeKey))
+                FileSaveHelper.DeleteResumeArtifacts(_settings.FileDownloadDir, resumeKey);
+        };
         _mainWindow.ScanLanDevicesRequested += () => _ = RefreshLobbyRoomsAsync();
         _mainWindow.ConnectLanDeviceRequested += device => _ = ConnectOrPairLanDeviceAsync(device);
         _mainWindow.DisconnectLanDeviceRequested += deviceId => _ = DisconnectLanDeviceAsync(deviceId);
@@ -854,6 +875,16 @@ public partial class App : System.Windows.Application
             if (err is not null)
                 _mainWindow?.ShowNotice(err);
         }
+    }
+
+    private async Task ResumeFileTransferAsync(FileTransferItem item)
+    {
+        if (!GuardNotSwitchingRoom("正在切换房间，请稍后再继续传输")) return;
+        if (_syncEngine is null) return;
+
+        var err = await _syncEngine.ResumeFileTransferAsync(item).ConfigureAwait(true);
+        if (err is not null)
+            _mainWindow?.ShowNotice(err);
     }
 
     private async void CopyPairingTextLocally(string text, string notice)

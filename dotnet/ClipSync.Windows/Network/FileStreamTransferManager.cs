@@ -48,6 +48,12 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
     private readonly ConcurrentDictionary<string, OutgoingSession> _outgoing = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, IncomingSession> _incoming = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _uiToActiveWire = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ResumableOutgoingRecord> _resumableOutgoing = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ResumableIncomingRecord> _resumableIncoming = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, FileTransferItem> _resumeKeyToIncomingItem = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, IncomingSession> _activeIncomingByResumeKey = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _outgoingUiInFlight = new(StringComparer.Ordinal);
     private volatile bool _disposed;
 
     public event Action<FileTransferItem>? FileTransferAdded;
@@ -106,33 +112,13 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         var peerDisplayLabel = targetDisplayName is not null ? $"发给 {targetDisplayName}" : _localDeviceName;
 
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var transferId = EventIdGenerator.Next();
+        var uiEventId = EventIdGenerator.Next();
         var safeName = ClipboardPayload.SanitizeFileName(info.Name);
         var mime = FileSaveHelper.GuessMimeFromFileName(safeName);
         var totalBytes = info.Length;
-        var chunkSize = ProtocolConstants.FileStreamChunkSizeBytes;
-        var totalChunks = (totalBytes + chunkSize - 1L) / chunkSize;
-        var baseNonce = SyncCrypto.GenerateStreamBaseNonce();
-
-        var streamMeta = new FileStreamMeta(
-            transferId,
-            _localDeviceId,
-            _localDeviceName,
-            nowMs,
-            safeName,
-            mime,
-            totalBytes,
-            chunkSize,
-            totalChunks);
-
-        var encryptedMeta = SyncCrypto.EncryptFileMeta(_keys, baseNonce, streamMeta);
-        var baseNonceB64 = Convert.ToBase64String(baseNonce);
-        var encryptedMetaB64 = Convert.ToBase64String(encryptedMeta);
-
-        _dedup.TryMarkSeen(transferId);
 
         var transferItem = new FileTransferItem(
-            transferId,
+            uiEventId,
             DateTime.Now,
             isIncoming: false,
             safeName,
@@ -143,402 +129,814 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             "准备中",
             targetDisplayName is not null ? $"等待 {targetDisplayName} 响应..." : "等待对端响应...",
             isError: false,
-            isInProgress: true);
+            isInProgress: true,
+            targetDeviceId: normalizedTargetId,
+            targetDeviceName: targetDisplayName);
         FileTransferAdded?.Invoke(transferItem);
 
-        var lanChannels = _getLanChannels();
-        var relayChannel = _getRelayChannel();
-        var lanPeerIds = lanChannels.SelectMany(c => c.PeerIds).ToHashSet(StringComparer.Ordinal);
-        var relayPeerIds = relayChannel?.PeerIds.ToHashSet(StringComparer.Ordinal) ?? [];
+        return await SendFileCoreAsync(
+            transferItem,
+            localFilePath,
+            normalizedTargetId,
+            targetDisplayName,
+            isResumingExisting: false).ConfigureAwait(false);
+    }
 
-        StreamTransportChannel? targetedLanChannel = null;
-        var relayHasTarget = false;
-        if (normalizedTargetId is not null)
+    /// <summary>
+    /// 从断点恢复指定的暂停/中断传输（发送端直接续传，接收端向发送方发出续传请求）。
+    /// </summary>
+    public async Task<string?> ResumeTransferAsync(string uiEventId, FileTransferItem? fallbackItem = null)
+    {
+        if (_disposed) return "同步服务已停止";
+        if (string.IsNullOrWhiteSpace(uiEventId)) return null;
+
+        if (_resumableOutgoing.TryGetValue(uiEventId, out var outRec))
         {
-            targetedLanChannel = lanChannels.FirstOrDefault(c => c.PeerIds.Contains(normalizedTargetId, StringComparer.Ordinal));
-            relayHasTarget = relayChannel is not null && relayPeerIds.Contains(normalizedTargetId);
-            if (targetedLanChannel is null && !relayHasTarget)
+            if (!File.Exists(outRec.LocalFilePath))
             {
-                transferItem.MarkFailed("离线", $"目标设备 {targetDisplayName} 未在线");
-                return $"目标设备 {targetDisplayName} 未在线，未能发送：{safeName}";
+                _resumableOutgoing.TryRemove(uiEventId, out _);
+                outRec.Item.MarkFailed("文件缺失", "源文件不存在，无法续传", canResume: false);
+                return $"源文件不存在，无法续传：{outRec.Item.FileName}";
+            }
+            return await SendFileCoreAsync(
+                outRec.Item,
+                outRec.LocalFilePath,
+                outRec.TargetDeviceId,
+                outRec.TargetDeviceName,
+                isResumingExisting: true).ConfigureAwait(false);
+        }
+
+        if (_resumableIncoming.TryGetValue(uiEventId, out var inRec))
+        {
+            return await RequestRemoteResumeAsync(inRec.Item, inRec.SenderId, inRec.LastWireTransferId, inRec.ResumeKey, inRec.ReceivedChunks).ConfigureAwait(false);
+        }
+
+        // Cold-start fallback: item persisted across app restart
+        if (fallbackItem is not null && fallbackItem.CanResume)
+        {
+            if (!fallbackItem.IsIncoming)
+            {
+                if (string.IsNullOrWhiteSpace(fallbackItem.LocalFilePath) || !File.Exists(fallbackItem.LocalFilePath))
+                {
+                    fallbackItem.MarkFailed("文件缺失", "源文件不存在，无法续传", canResume: false);
+                    return $"源文件不存在，无法续传：{fallbackItem.FileName}";
+                }
+                return await SendFileCoreAsync(
+                    fallbackItem,
+                    fallbackItem.LocalFilePath,
+                    fallbackItem.TargetDeviceId,
+                    fallbackItem.TargetDeviceName,
+                    isResumingExisting: true).ConfigureAwait(false);
+            }
+
+            if (!string.IsNullOrWhiteSpace(fallbackItem.ResumeKey) && !string.IsNullOrWhiteSpace(fallbackItem.SenderDeviceId))
+            {
+                var meta = FileSaveHelper.TryReadResumeMetadataByKey(_getDownloadDir(), fallbackItem.ResumeKey);
+                if (meta is not null && meta.ReceivedChunks > 0)
+                {
+                    _resumeKeyToIncomingItem[fallbackItem.ResumeKey] = fallbackItem;
+                    return await RequestRemoteResumeAsync(
+                        fallbackItem,
+                        fallbackItem.SenderDeviceId,
+                        fallbackItem.EventId,
+                        fallbackItem.ResumeKey,
+                        meta.ReceivedChunks).ConfigureAwait(false);
+                }
+                fallbackItem.MarkFailed("断点失效", "临时分片已过期，请在发送端重发", canResume: false);
+                return "临时分片已过期，请在发送端重新发送";
             }
         }
-        else if (lanPeerIds.Count == 0 && relayPeerIds.Count == 0)
+
+        return null;
+    }
+
+    private async Task<string?> RequestRemoteResumeAsync(
+        FileTransferItem item,
+        string senderId,
+        string wireTransferId,
+        string resumeKey,
+        long receivedChunks)
+    {
+        var lanCh = _getLanChannels().FirstOrDefault(c => c.PeerIds.Contains(senderId, StringComparer.Ordinal));
+        var relayCh = _getRelayChannel();
+        var relayHasSender = relayCh is not null && relayCh.PeerIds.Contains(senderId, StringComparer.Ordinal);
+        var channel = lanCh ?? (relayHasSender ? relayCh : null);
+        if (channel is null)
         {
-            transferItem.MarkFailed("离线", "无在线设备，发送失败");
-            return $"未找到在线设备，未能发送：{safeName}";
+            return "发送方当前不在线，待上线后可点击继续";
         }
 
-        var session = new OutgoingSession(transferId, totalChunks, transferItem, normalizedTargetId);
-        _outgoing[transferId] = session;
+        item.MarkResuming(channel.TransportLabel, "请求发送方续传...");
+        var reqJson = ControlMessageParser.Serialize(FileAckMessage.Create(
+            transferId: wireTransferId,
+            senderId: senderId,
+            receiverId: _localDeviceId,
+            ackedChunk: Math.Max(0L, receivedChunks - 1L),
+            accepted: true,
+            completed: false,
+            reason: resumeKey,
+            resumeRequest: true));
 
-        var activeChannels = new List<StreamTransportChannel>();
-        var finalTransportLabel = "离线";
-        var sentCancelToRemote = false;
+        var ok = await channel.SendTextAsync(reqJson, CancellationToken.None).ConfigureAwait(false);
+        if (!ok)
+        {
+            item.MarkPaused("已暂停，发送方未响应", channel.TransportLabel, canResume: true);
+            return "发送续传请求失败，请在发送端点击继续";
+        }
+
+        // Wait briefly for the sender to reply with a fresh file_offer; if not received (e.g. sender restarted), restore paused state cleanly.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(5_000).ConfigureAwait(false);
+            if (!_disposed && item.IsInProgress && !_activeIncomingByResumeKey.ContainsKey(resumeKey))
+            {
+                var pct = item.ByteSize > 0 ? item.TransferredBytes * 100.0 / item.ByteSize : 0;
+                item.MarkPaused($"已暂停 ({pct:F0}%)，请在发送端继续", channel.TransportLabel, canResume: true);
+            }
+        });
+        return null;
+    }
+
+    private async Task<string?> SendFileCoreAsync(
+        FileTransferItem transferItem,
+        string localFilePath,
+        string? normalizedTargetId,
+        string? targetDisplayName,
+        bool isResumingExisting)
+    {
+        var uiEventId = transferItem.EventId;
+        if (!_outgoingUiInFlight.TryAdd(uiEventId, 1))
+            return null;
 
         try
         {
-            var ct = session.Cts.Token;
-
-            // Phase 1: Offer negotiation (LAN > P2P > Relay automatic priority & fallback)
-            if (normalizedTargetId is not null)
+            if (!File.Exists(localFilePath))
             {
-                var targetIds = new List<string> { normalizedTargetId };
-                if (targetedLanChannel is not null)
+                transferItem.MarkFailed("文件缺失", "源文件不存在", canResume: false);
+                return $"文件不存在：{transferItem.FileName}";
+            }
+
+            FileInfo info;
+            try
+            {
+                info = new FileInfo(localFilePath);
+            }
+            catch (Exception ex)
+            {
+                transferItem.MarkFailed("失败", $"读取文件失败: {ex.Message}", canResume: false);
+                return $"读取文件信息失败：{ex.Message}";
+            }
+
+            if (info.Length <= 0)
+            {
+                transferItem.MarkFailed("失败", "无法发送空文件", canResume: false);
+                return $"无法发送空文件：{info.Name}";
+            }
+
+            var safeName = transferItem.FileName;
+            var mime = transferItem.Mime;
+            var totalBytes = info.Length;
+            var chunkSize = ProtocolConstants.FileStreamChunkSizeBytes;
+            var totalChunks = (totalBytes + chunkSize - 1L) / chunkSize;
+
+            string? fileFingerprint = null;
+            try
+            {
+                await using var fpStream = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                fileFingerprint = FileStreamCodec.ComputeFileFingerprint(fpStream, totalBytes);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("FileStream", $"Failed computing fingerprint for {safeName}: {ex.Message}");
+            }
+
+            var resumeKey = !string.IsNullOrWhiteSpace(fileFingerprint)
+                ? FileStreamCodec.ComputeResumeKey(_localDeviceId, safeName, totalBytes, chunkSize, fileFingerprint)
+                : null;
+
+            if (isResumingExisting)
+            {
+                transferItem.MarkResuming(
+                    "准备中",
+                    targetDisplayName is not null ? $"正在续传，等待 {targetDisplayName} 响应..." : "正在续传，等待对端响应...");
+            }
+
+            var resumableRecord = new ResumableOutgoingRecord(
+                transferItem,
+                localFilePath,
+                normalizedTargetId,
+                targetDisplayName,
+                fileFingerprint,
+                resumeKey,
+                uiEventId);
+            _resumableOutgoing[uiEventId] = resumableRecord;
+
+            for (var attempt = 0; attempt <= ProtocolConstants.FileAutoResumeMaxRetries; attempt++)
+            {
+                if (_disposed) return "同步服务已停止";
+
+                var lanChannels = _getLanChannels();
+                var relayChannel = _getRelayChannel();
+                var lanPeerIds = lanChannels.SelectMany(c => c.PeerIds).ToHashSet(StringComparer.Ordinal);
+                var relayPeerIds = relayChannel?.PeerIds.ToHashSet(StringComparer.Ordinal) ?? [];
+
+                StreamTransportChannel? targetedLanChannel = null;
+                var relayHasTarget = false;
+                if (normalizedTargetId is not null)
                 {
-                    session.RegisterOfferedChannel(targetedLanChannel);
-                    var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                        transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                        baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
-                    ct.ThrowIfCancellationRequested();
-                    _ = await targetedLanChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
-
-                    await session.WaitForOfferResponsesAsync(
-                        expectedPeerCount: 1,
-                        timeoutMs: ProtocolConstants.FileOfferLanTimeoutMs,
-                        ct: ct).ConfigureAwait(false);
-
-                    if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected && relayHasTarget && relayChannel is not null)
+                    targetedLanChannel = lanChannels.FirstOrDefault(c => c.PeerIds.Contains(normalizedTargetId, StringComparer.Ordinal));
+                    relayHasTarget = relayChannel is not null && relayPeerIds.Contains(normalizedTargetId);
+                    if (targetedLanChannel is null && !relayHasTarget)
                     {
-                        var p2pChannel = await TryResolveP2pChannelAsync(normalizedTargetId, totalBytes, transferItem, showProbingStatus: true, ct).ConfigureAwait(false);
-                        if (p2pChannel is not null)
+                        if (attempt < ProtocolConstants.FileAutoResumeMaxRetries && attempt > 0)
                         {
-                            session.RegisterOfferedChannel(p2pChannel);
-                            var p2pOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                                transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                            transferItem.UpdateProgress(transferItem.TransferredBytes, 0, "重连中", $"等待 {targetDisplayName} 重连续传...");
+                            await Task.Delay(attempt == 1 ? 1_500 : 3_000).ConfigureAwait(false);
+                            continue;
+                        }
+                        transferItem.MarkFailed("离线", $"目标设备 {targetDisplayName} 未在线，可继续", canResume: true);
+                        return $"目标设备 {targetDisplayName} 未在线，未能发送：{safeName}";
+                    }
+                }
+                else if (lanPeerIds.Count == 0 && relayPeerIds.Count == 0)
+                {
+                    if (attempt < ProtocolConstants.FileAutoResumeMaxRetries && attempt > 0)
+                    {
+                        transferItem.UpdateProgress(transferItem.TransferredBytes, 0, "重连中", "等待设备重连续传...");
+                        await Task.Delay(attempt == 1 ? 1_500 : 3_000).ConfigureAwait(false);
+                        continue;
+                    }
+                    transferItem.MarkFailed("离线", "无在线设备，可继续", canResume: true);
+                    return $"未找到在线设备，未能发送：{safeName}";
+                }
+
+                var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var wireTransferId = (attempt == 0 && !isResumingExisting) ? uiEventId : EventIdGenerator.Next();
+                var baseNonce = SyncCrypto.GenerateStreamBaseNonce();
+
+                var streamMeta = new FileStreamMeta(
+                    wireTransferId,
+                    _localDeviceId,
+                    _localDeviceName,
+                    nowMs,
+                    safeName,
+                    mime,
+                    totalBytes,
+                    chunkSize,
+                    totalChunks,
+                    fileFingerprint);
+
+                var encryptedMeta = SyncCrypto.EncryptFileMeta(_keys, baseNonce, streamMeta);
+                var baseNonceB64 = Convert.ToBase64String(baseNonce);
+                var encryptedMetaB64 = Convert.ToBase64String(encryptedMeta);
+                _dedup.TryMarkSeen(wireTransferId);
+
+                var session = new OutgoingSession(wireTransferId, totalChunks, transferItem, normalizedTargetId);
+                _outgoing[wireTransferId] = session;
+                _uiToActiveWire[uiEventId] = wireTransferId;
+                _resumableOutgoing[uiEventId] = resumableRecord with { LastWireTransferId = wireTransferId };
+
+                var activeChannels = new List<StreamTransportChannel>();
+                var finalTransportLabel = "离线";
+                var sentCancelToRemote = false;
+                var shouldAutoRetry = false;
+                string? terminalError = null;
+
+                try
+                {
+                    var ct = session.Cts.Token;
+
+                    // Phase 1: Offer negotiation (LAN > P2P > Relay automatic priority & fallback)
+                    if (normalizedTargetId is not null)
+                    {
+                        var targetIds = new List<string> { normalizedTargetId };
+                        if (targetedLanChannel is not null)
+                        {
+                            session.RegisterOfferedChannel(targetedLanChannel);
+                            var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                wireTransferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
                                 baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
                             ct.ThrowIfCancellationRequested();
-                            if (await p2pChannel.SendTextAsync(p2pOfferJson, CancellationToken.None).ConfigureAwait(false))
+                            _ = await targetedLanChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
+
+                            await session.WaitForOfferResponsesAsync(
+                                expectedPeerCount: 1,
+                                timeoutMs: ProtocolConstants.FileOfferLanTimeoutMs,
+                                ct: ct).ConfigureAwait(false);
+
+                            if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected && relayHasTarget && relayChannel is not null)
                             {
-                                await session.WaitForOfferResponsesAsync(1, ProtocolConstants.P2pOfferTimeoutMs, ct).ConfigureAwait(false);
+                                var p2pChannel = await TryResolveP2pChannelAsync(normalizedTargetId, totalBytes, transferItem, showProbingStatus: true, ct).ConfigureAwait(false);
+                                if (p2pChannel is not null)
+                                {
+                                    session.RegisterOfferedChannel(p2pChannel);
+                                    var p2pOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                        wireTransferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                        baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                                    ct.ThrowIfCancellationRequested();
+                                    if (await p2pChannel.SendTextAsync(p2pOfferJson, CancellationToken.None).ConfigureAwait(false))
+                                    {
+                                        await session.WaitForOfferResponsesAsync(1, ProtocolConstants.P2pOfferTimeoutMs, ct).ConfigureAwait(false);
+                                    }
+                                }
+
+                                if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected)
+                                {
+                                    transferItem.UpdateProgress(transferItem.TransferredBytes, 0, "中转", "切换中转等待对端响应...");
+                                    session.RegisterOfferedChannel(relayChannel);
+                                    var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                        wireTransferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                        baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                                    ct.ThrowIfCancellationRequested();
+                                    _ = await relayChannel.SendTextAsync(fallbackOfferJson, CancellationToken.None).ConfigureAwait(false);
+                                    await session.WaitForAnyAcceptAsync(ProtocolConstants.FileOfferRelayTimeoutMs, ct).ConfigureAwait(false);
+                                }
+                            }
+                        }
+                        else if (relayHasTarget && relayChannel is not null)
+                        {
+                            var attemptedP2p = false;
+                            // On auto-retry after P2P dropped mid-transfer, try P2P again only if cached or first attempt; otherwise prefer Relay fast recovery.
+                            var p2pChannel = _getCachedP2pChannel?.Invoke(normalizedTargetId);
+                            if (p2pChannel is null && attempt == 0 && _canAttemptP2p?.Invoke(normalizedTargetId, totalBytes) == true)
+                            {
+                                attemptedP2p = true;
+                                p2pChannel = await TryResolveP2pChannelAsync(normalizedTargetId, totalBytes, transferItem, showProbingStatus: true, ct).ConfigureAwait(false);
+                            }
+
+                            if (p2pChannel is not null)
+                            {
+                                attemptedP2p = true;
+                                session.RegisterOfferedChannel(p2pChannel);
+                                var p2pOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                    wireTransferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                    baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                                ct.ThrowIfCancellationRequested();
+                                if (await p2pChannel.SendTextAsync(p2pOfferJson, CancellationToken.None).ConfigureAwait(false))
+                                {
+                                    await session.WaitForOfferResponsesAsync(1, ProtocolConstants.P2pOfferTimeoutMs, ct).ConfigureAwait(false);
+                                }
+                            }
+
+                            if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected)
+                            {
+                                if (attemptedP2p)
+                                    transferItem.UpdateProgress(transferItem.TransferredBytes, 0, "中转", "P2P 未连通，自动切换中转...");
+                                session.RegisterOfferedChannel(relayChannel);
+                                var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                    wireTransferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                    baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
+                                ct.ThrowIfCancellationRequested();
+                                _ = await relayChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
+                                await session.WaitForOfferResponsesAsync(
+                                    expectedPeerCount: 1,
+                                    timeoutMs: ProtocolConstants.FileOfferRelayTimeoutMs,
+                                    ct: ct).ConfigureAwait(false);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var offeredChannels = new Dictionary<string, StreamTransportChannel>(StringComparer.Ordinal);
+                        foreach (var ch in lanChannels)
+                        {
+                            offeredChannels[ch.ChannelId] = ch;
+                            session.RegisterOfferedChannel(ch);
+                            var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                wireTransferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                baseNonceB64, encryptedMetaB64, excludeDeviceIds: null));
+                            ct.ThrowIfCancellationRequested();
+                            _ = await ch.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
+                        }
+
+                        var p2pPeerIds = new HashSet<string>(StringComparer.Ordinal);
+                        var nonLanRelayPeers = relayPeerIds.Where(id => !lanPeerIds.Contains(id)).ToList();
+                        if (relayChannel is not null && nonLanRelayPeers.Count > 0 && attempt == 0)
+                        {
+                            var p2pChannels = await AcquireP2pChannelsForPeersAsync(
+                                nonLanRelayPeers, totalBytes, transferItem, showProbingStatus: lanChannels.Count == 0, ct).ConfigureAwait(false);
+
+                            foreach (var (peerId, p2pCh) in p2pChannels)
+                            {
+                                offeredChannels[p2pCh.ChannelId] = p2pCh;
+                                session.RegisterOfferedChannel(p2pCh);
+                                var p2pOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                    wireTransferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                    baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: [peerId]));
+                                ct.ThrowIfCancellationRequested();
+                                if (await p2pCh.SendTextAsync(p2pOfferJson, CancellationToken.None).ConfigureAwait(false))
+                                {
+                                    p2pPeerIds.Add(peerId);
+                                }
                             }
                         }
 
-                        if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected)
-                        {
-                            transferItem.UpdateProgress(0, 0, "中转", "切换中转等待对端响应...");
-                            session.RegisterOfferedChannel(relayChannel);
-                            var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                                transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                                baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
-                            ct.ThrowIfCancellationRequested();
-                            _ = await relayChannel.SendTextAsync(fallbackOfferJson, CancellationToken.None).ConfigureAwait(false);
-                            await session.WaitForAnyAcceptAsync(ProtocolConstants.FileOfferRelayTimeoutMs, ct).ConfigureAwait(false);
-                        }
-                    }
-                }
-                else if (relayHasTarget && relayChannel is not null)
-                {
-                    var attemptedP2p = false;
-                    var p2pChannel = _getCachedP2pChannel?.Invoke(normalizedTargetId);
-                    if (p2pChannel is null && _canAttemptP2p?.Invoke(normalizedTargetId, totalBytes) == true)
-                    {
-                        attemptedP2p = true;
-                        p2pChannel = await TryResolveP2pChannelAsync(normalizedTargetId, totalBytes, transferItem, showProbingStatus: true, ct).ConfigureAwait(false);
-                    }
+                        var directPeerIds = new HashSet<string>(lanPeerIds, StringComparer.Ordinal);
+                        directPeerIds.UnionWith(p2pPeerIds);
 
-                    if (p2pChannel is not null)
-                    {
-                        attemptedP2p = true;
-                        session.RegisterOfferedChannel(p2pChannel);
-                        var p2pOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
-                        ct.ThrowIfCancellationRequested();
-                        if (await p2pChannel.SendTextAsync(p2pOfferJson, CancellationToken.None).ConfigureAwait(false))
-                        {
-                            await session.WaitForOfferResponsesAsync(1, ProtocolConstants.P2pOfferTimeoutMs, ct).ConfigureAwait(false);
-                        }
-                    }
-
-                    if (session.AcceptedReceiverCount == 0 && !session.WasExplicitlyRejected)
-                    {
-                        if (attemptedP2p)
-                            transferItem.UpdateProgress(0, 0, "中转", "P2P 未连通，自动切换中转...");
-                        session.RegisterOfferedChannel(relayChannel);
-                        var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: targetIds));
-                        ct.ThrowIfCancellationRequested();
-                        _ = await relayChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
-                        await session.WaitForOfferResponsesAsync(
-                            expectedPeerCount: 1,
-                            timeoutMs: ProtocolConstants.FileOfferRelayTimeoutMs,
-                            ct: ct).ConfigureAwait(false);
-                    }
-                }
-            }
-            else
-            {
-                var offeredChannels = new Dictionary<string, StreamTransportChannel>(StringComparer.Ordinal);
-                foreach (var ch in lanChannels)
-                {
-                    offeredChannels[ch.ChannelId] = ch;
-                    session.RegisterOfferedChannel(ch);
-                    var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                        transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                        baseNonceB64, encryptedMetaB64, excludeDeviceIds: null));
-                    ct.ThrowIfCancellationRequested();
-                    _ = await ch.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
-                }
-
-                // Attempt P2P concurrently for eligible non-LAN relay peers within a single bounded budget
-                var p2pPeerIds = new HashSet<string>(StringComparer.Ordinal);
-                var nonLanRelayPeers = relayPeerIds.Where(id => !lanPeerIds.Contains(id)).ToList();
-                if (relayChannel is not null && nonLanRelayPeers.Count > 0)
-                {
-                    var p2pChannels = await AcquireP2pChannelsForPeersAsync(
-                        nonLanRelayPeers, totalBytes, transferItem, showProbingStatus: lanChannels.Count == 0, ct).ConfigureAwait(false);
-
-                    foreach (var (peerId, p2pCh) in p2pChannels)
-                    {
-                        offeredChannels[p2pCh.ChannelId] = p2pCh;
-                        session.RegisterOfferedChannel(p2pCh);
-                        var p2pOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: null, targetDeviceIds: [peerId]));
-                        ct.ThrowIfCancellationRequested();
-                        if (await p2pCh.SendTextAsync(p2pOfferJson, CancellationToken.None).ConfigureAwait(false))
-                        {
-                            p2pPeerIds.Add(peerId);
-                        }
-                    }
-                }
-
-                var directPeerIds = new HashSet<string>(lanPeerIds, StringComparer.Ordinal);
-                directPeerIds.UnionWith(p2pPeerIds);
-
-                var offeredPeerCount = directPeerIds.Count;
-                var hasRemainingRelayPeers = relayChannel is not null && relayPeerIds.Any(id => !directPeerIds.Contains(id));
-                if (relayChannel is not null && (directPeerIds.Count == 0 || hasRemainingRelayPeers))
-                {
-                    offeredChannels[relayChannel.ChannelId] = relayChannel;
-                    session.RegisterOfferedChannel(relayChannel);
-                    var excludes = directPeerIds.Count > 0 ? directPeerIds.ToList() : null;
-                    var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                        transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                        baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
-                    ct.ThrowIfCancellationRequested();
-                    _ = await relayChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
-                    offeredPeerCount = directPeerIds.Union(relayPeerIds).Count();
-                }
-
-                var initialOfferTimeout = directPeerIds.Count > 0
-                    ? Math.Max(ProtocolConstants.FileOfferLanTimeoutMs, ProtocolConstants.P2pOfferTimeoutMs)
-                    : ProtocolConstants.FileOfferRelayTimeoutMs;
-
-                await session.WaitForOfferResponsesAsync(
-                    expectedPeerCount: offeredPeerCount,
-                    timeoutMs: initialOfferTimeout,
-                    ct: ct).ConfigureAwait(false);
-
-                // Failover unresponded LAN / P2P peers to Relay if Relay has them online
-                if (directPeerIds.Count > 0 && relayChannel is not null)
-                {
-                    var respondedPeers = session.GetRespondedPeerIds();
-                    var missingDirectPeers = directPeerIds.Where(id => !respondedPeers.Contains(id) && relayPeerIds.Contains(id)).ToList();
-                    if (missingDirectPeers.Count > 0)
-                    {
-                        if (!offeredChannels.ContainsKey(relayChannel.ChannelId))
+                        var offeredPeerCount = directPeerIds.Count;
+                        var hasRemainingRelayPeers = relayChannel is not null && relayPeerIds.Any(id => !directPeerIds.Contains(id));
+                        if (relayChannel is not null && (directPeerIds.Count == 0 || hasRemainingRelayPeers))
                         {
                             offeredChannels[relayChannel.ChannelId] = relayChannel;
                             session.RegisterOfferedChannel(relayChannel);
+                            var excludes = directPeerIds.Count > 0 ? directPeerIds.ToList() : null;
+                            var offerJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                wireTransferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
+                            ct.ThrowIfCancellationRequested();
+                            _ = await relayChannel.SendTextAsync(offerJson, CancellationToken.None).ConfigureAwait(false);
+                            offeredPeerCount = directPeerIds.Union(relayPeerIds).Count();
                         }
 
-                        var excludes = respondedPeers.Count > 0 ? respondedPeers.ToList() : null;
-                        var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
-                            transferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
-                            baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
-                        ct.ThrowIfCancellationRequested();
-                        _ = await relayChannel.SendTextAsync(fallbackOfferJson, CancellationToken.None).ConfigureAwait(false);
+                        var initialOfferTimeout = directPeerIds.Count > 0
+                            ? Math.Max(ProtocolConstants.FileOfferLanTimeoutMs, ProtocolConstants.P2pOfferTimeoutMs)
+                            : ProtocolConstants.FileOfferRelayTimeoutMs;
 
-                        var failoverWait = session.AcceptedReceiverCount > 0 ? 2_500 : ProtocolConstants.FileOfferRelayTimeoutMs;
-                        await session.WaitForAnyAcceptAsync(failoverWait, ct).ConfigureAwait(false);
+                        await session.WaitForOfferResponsesAsync(
+                            expectedPeerCount: offeredPeerCount,
+                            timeoutMs: initialOfferTimeout,
+                            ct: ct).ConfigureAwait(false);
+
+                        if (directPeerIds.Count > 0 && relayChannel is not null)
+                        {
+                            var respondedPeers = session.GetRespondedPeerIds();
+                            var missingDirectPeers = directPeerIds.Where(id => !respondedPeers.Contains(id) && relayPeerIds.Contains(id)).ToList();
+                            if (missingDirectPeers.Count > 0)
+                            {
+                                if (!offeredChannels.ContainsKey(relayChannel.ChannelId))
+                                {
+                                    offeredChannels[relayChannel.ChannelId] = relayChannel;
+                                    session.RegisterOfferedChannel(relayChannel);
+                                }
+
+                                var excludes = respondedPeers.Count > 0 ? respondedPeers.ToList() : null;
+                                var fallbackOfferJson = ControlMessageParser.Serialize(FileOfferMessage.Create(
+                                    wireTransferId, _localDeviceId, nowMs, totalBytes, chunkSize, totalChunks,
+                                    baseNonceB64, encryptedMetaB64, excludeDeviceIds: excludes));
+                                ct.ThrowIfCancellationRequested();
+                                _ = await relayChannel.SendTextAsync(fallbackOfferJson, CancellationToken.None).ConfigureAwait(false);
+
+                                var failoverWait = session.AcceptedReceiverCount > 0 ? 2_500 : ProtocolConstants.FileOfferRelayTimeoutMs;
+                                await session.WaitForAnyAcceptAsync(failoverWait, ct).ConfigureAwait(false);
+                            }
+                        }
                     }
-                }
-            }
 
-            activeChannels = session.GetActiveAcceptedChannels();
-            if (activeChannels.Count == 0)
-            {
-                var rejectReason = session.LastRejectReason;
-                var msg = string.IsNullOrWhiteSpace(rejectReason) ? "对端未响应，发送失败" : $"对端拒绝接收: {rejectReason}";
-                transferItem.MarkFailed("离线", msg);
-                return $"{msg}（{safeName}）";
-            }
-
-            var hasLan = activeChannels.Any(c => c.IsLan);
-            var hasP2p = activeChannels.Any(c => c.IsP2p);
-            var hasRelay = activeChannels.Any(c => c.IsRelay);
-            finalTransportLabel = FormatCombinedTransportLabel(hasLan, hasP2p, hasRelay);
-            transferItem.UpdateProgress(0, 0, finalTransportLabel, "发送中 0%");
-
-            // Phase 2: Stream chunks with sliding-window backpressure
-            await using var fs = new FileStream(
-                localFilePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                bufferSize: chunkSize,
-                useAsync: true);
-
-            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var readBuf = new byte[chunkSize];
-            var sw = Stopwatch.StartNew();
-            var lastUiMs = 0L;
-            var lastSpeedMs = 0L;
-            var lastSpeedBytes = 0L;
-            var currentSpeed = 0.0;
-            var totalSent = 0L;
-
-            for (long chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++)
-            {
-                ct.ThrowIfCancellationRequested();
-
-                // Enforce sliding window: allow at most FileStreamWindowChunks unacked chunks in flight
-                while (chunkIndex - session.GetMinAckedChunk() >= ProtocolConstants.FileStreamWindowChunks)
-                {
-                    var progressed = await session.WaitForWindowSpaceAsync(chunkIndex, ProtocolConstants.FileStreamAckTimeoutMs, ct).ConfigureAwait(false);
-                    if (!progressed)
+                    activeChannels = session.GetActiveAcceptedChannels();
+                    if (activeChannels.Count == 0)
                     {
-                        if (session.ActiveReceiverCount == 0)
-                            throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled);
-                        throw new TransferAbortedException("接收确认超时", remoteCancelled: false);
+                        var rejectReason = session.LastRejectReason;
+                        if (session.WasExplicitlyRejected)
+                        {
+                            _resumableOutgoing.TryRemove(uiEventId, out _);
+                            var msg = string.IsNullOrWhiteSpace(rejectReason) ? "对端拒绝接收" : $"对端拒绝接收: {rejectReason}";
+                            transferItem.MarkFailed("离线", msg, canResume: false);
+                            return $"{msg}（{safeName}）";
+                        }
+
+                        if (attempt < ProtocolConstants.FileAutoResumeMaxRetries)
+                        {
+                            shouldAutoRetry = true;
+                        }
+                        else
+                        {
+                            transferItem.MarkFailed("离线", "对端未响应，可继续", canResume: true);
+                            terminalError = $"对端未响应，发送失败（{safeName}）";
+                        }
+                    }
+                    else
+                    {
+                        var hasLan = activeChannels.Any(c => c.IsLan);
+                        var hasP2p = activeChannels.Any(c => c.IsP2p);
+                        var hasRelay = activeChannels.Any(c => c.IsRelay);
+                        finalTransportLabel = FormatCombinedTransportLabel(hasLan, hasP2p, hasRelay);
+
+                        var minInitialAck = session.GetMinAckedChunk();
+                        var startChunk = Math.Clamp(minInitialAck + 1L, 0L, totalChunks - 1L);
+                        var resumedOffset = startChunk * chunkSize;
+
+                        // Phase 2: Stream chunks with sliding-window backpressure (hashing skipped prefix for full SHA-256)
+                        await using var fs = new FileStream(
+                            localFilePath,
+                            FileMode.Open,
+                            FileAccess.Read,
+                            FileShare.Read,
+                            bufferSize: chunkSize,
+                            useAsync: true);
+
+                        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        var readBuf = new byte[chunkSize];
+                        var totalSent = 0L;
+
+                        if (startChunk > 0)
+                        {
+                            var initPct = resumedOffset * 100.0 / totalBytes;
+                            transferItem.UpdateProgress(resumedOffset, 0, finalTransportLabel, $"续传校验中 ({initPct:F0}%)...");
+                            for (long skipIdx = 0; skipIdx < startChunk; skipIdx++)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                var n = await ReadExactOrEofAsync(fs, readBuf, chunkSize, ct).ConfigureAwait(false);
+                                if (n != chunkSize)
+                                    throw new TransferAbortedException("源文件在续传校验过程中发生变化", remoteCancelled: false, remotePaused: false, allowAutoRetry: false);
+                                hasher.AppendData(readBuf, 0, n);
+                                totalSent += n;
+                            }
+                            AppLogger.Info("FileStream", $"Resuming outgoing file {safeName} from chunk {startChunk}/{totalChunks} ({resumedOffset}/{totalBytes}B) via {finalTransportLabel}");
+                        }
+
+                        var initSendPct = totalSent * 100.0 / totalBytes;
+                        transferItem.UpdateProgress(totalSent, 0, finalTransportLabel, startChunk > 0 ? $"续传中 {initSendPct:F0}%" : "发送中 0%");
+
+                        var sw = Stopwatch.StartNew();
+                        var lastUiMs = 0L;
+                        var lastSpeedMs = 0L;
+                        var lastSpeedBytes = totalSent;
+                        var currentSpeed = 0.0;
+
+                        for (long chunkIndex = startChunk; chunkIndex < totalChunks; chunkIndex++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+
+                            while (chunkIndex - session.GetMinAckedChunk() >= ProtocolConstants.FileStreamWindowChunks)
+                            {
+                                var progressed = await session.WaitForWindowSpaceAsync(chunkIndex, ProtocolConstants.FileStreamAckTimeoutMs, ct).ConfigureAwait(false);
+                                if (!progressed)
+                                {
+                                    if (session.ActiveReceiverCount == 0)
+                                        throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled, session.WasRemotePaused, allowAutoRetry: !session.WasRemoteCancelled && !session.WasRemotePaused);
+                                    throw new TransferAbortedException("接收确认超时", remoteCancelled: false, remotePaused: false, allowAutoRetry: true);
+                                }
+                            }
+
+                            if (session.ActiveReceiverCount == 0)
+                                throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled, session.WasRemotePaused, allowAutoRetry: !session.WasRemoteCancelled && !session.WasRemotePaused);
+
+                            var expectedChunkLen = (int)Math.Min(chunkSize, totalBytes - totalSent);
+                            var bytesRead = await ReadExactOrEofAsync(fs, readBuf, expectedChunkLen, ct).ConfigureAwait(false);
+                            if (bytesRead != expectedChunkLen)
+                                throw new TransferAbortedException("源文件在发送过程中发生变化", remoteCancelled: false, remotePaused: false, allowAutoRetry: false);
+
+                            hasher.AppendData(readBuf, 0, bytesRead);
+                            var isFinal = chunkIndex == totalChunks - 1;
+                            var cipherChunk = SyncCrypto.EncryptFileChunk(
+                                _keys, baseNonce, wireTransferId, _localDeviceId, chunkIndex, isFinal, readBuf.AsSpan(0, bytesRead));
+                            var frame = FileStreamCodec.EncodeChunkFrame(
+                                new FileChunkHeader(wireTransferId, _localDeviceId, chunkIndex, isFinal),
+                                cipherChunk);
+
+                            var channelsNow = session.GetActiveAcceptedChannels();
+                            if (channelsNow.Count == 0)
+                                throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled, session.WasRemotePaused, allowAutoRetry: !session.WasRemoteCancelled && !session.WasRemotePaused);
+
+                            foreach (var ch in channelsNow)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                var ok = await ch.SendBinaryAsync(frame, CancellationToken.None).ConfigureAwait(false);
+                                ct.ThrowIfCancellationRequested();
+                                if (!ok)
+                                    session.RemoveChannel(ch.ChannelId, "连接中断");
+                            }
+
+                            if (session.ActiveReceiverCount == 0)
+                                throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled, session.WasRemotePaused, allowAutoRetry: !session.WasRemoteCancelled && !session.WasRemotePaused);
+
+                            totalSent += bytesRead;
+                            var elapsedMs = sw.ElapsedMilliseconds;
+                            if (elapsedMs - lastSpeedMs >= 400)
+                            {
+                                var dtSec = (elapsedMs - lastSpeedMs) / 1000.0;
+                                if (dtSec > 0)
+                                    currentSpeed = (totalSent - lastSpeedBytes) / dtSec;
+                                lastSpeedMs = elapsedMs;
+                                lastSpeedBytes = totalSent;
+                            }
+
+                            if (isFinal || elapsedMs - lastUiMs >= 120)
+                            {
+                                lastUiMs = elapsedMs;
+                                var pct = totalSent * 100.0 / totalBytes;
+                                transferItem.UpdateProgress(totalSent, currentSpeed, finalTransportLabel, $"发送中 {pct:F0}%");
+                            }
+                        }
+
+                        // Phase 3: Send encrypted final SHA-256 & wait for receiver commit ACK
+                        var sha256Hex = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+                        var finalMeta = new FileStreamFinal(wireTransferId, totalBytes, totalChunks, sha256Hex);
+                        var encryptedFinal = SyncCrypto.EncryptFileFinal(_keys, baseNonce, _localDeviceId, finalMeta);
+                        var doneJson = ControlMessageParser.Serialize(FileDoneMessage.Create(
+                            wireTransferId,
+                            _localDeviceId,
+                            totalBytes,
+                            totalChunks,
+                            Convert.ToBase64String(encryptedFinal)));
+
+                        transferItem.UpdateProgress(totalBytes, currentSpeed, finalTransportLabel, "等待对端校验保存...");
+
+                        foreach (var ch in session.GetActiveAcceptedChannels())
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            var ok = await ch.SendTextAsync(doneJson, CancellationToken.None).ConfigureAwait(false);
+                            ct.ThrowIfCancellationRequested();
+                            if (!ok)
+                                session.RemoveChannel(ch.ChannelId, "连接中断");
+                        }
+
+                        var completed = await session.WaitForCompletionAsync(ProtocolConstants.FileStreamAckTimeoutMs, ct).ConfigureAwait(false);
+                        if (!completed)
+                        {
+                            if (session.ActiveReceiverCount == 0)
+                                throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled, session.WasRemotePaused, allowAutoRetry: !session.WasRemoteCancelled && !session.WasRemotePaused);
+                            throw new TransferAbortedException("等待对端校验确认超时", remoteCancelled: false, remotePaused: false, allowAutoRetry: true);
+                        }
+
+                        var doneStatus = (hasLan || hasP2p) && !hasRelay ? "已直连送达" : "已送达";
+                        AppLogger.Info("FileStream", $"Sent file ok: id={wireTransferId}, name={safeName}, bytes={totalBytes}, startChunk={startChunk}, transport={finalTransportLabel}");
+                        _resumableOutgoing.TryRemove(uiEventId, out _);
+                        transferItem.MarkCompleted(safeName, localFilePath, finalTransportLabel, doneStatus);
+                        return null;
                     }
                 }
-
-                if (session.ActiveReceiverCount == 0)
-                    throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled);
-
-                var expectedChunkLen = (int)Math.Min(chunkSize, totalBytes - totalSent);
-                var bytesRead = await ReadExactOrEofAsync(fs, readBuf, expectedChunkLen, ct).ConfigureAwait(false);
-                if (bytesRead != expectedChunkLen)
-                    throw new TransferAbortedException("源文件在发送过程中发生变化", remoteCancelled: false);
-
-                hasher.AppendData(readBuf, 0, bytesRead);
-                var isFinal = chunkIndex == totalChunks - 1;
-                var cipherChunk = SyncCrypto.EncryptFileChunk(
-                    _keys, baseNonce, transferId, _localDeviceId, chunkIndex, isFinal, readBuf.AsSpan(0, bytesRead));
-                var frame = FileStreamCodec.EncodeChunkFrame(
-                    new FileChunkHeader(transferId, _localDeviceId, chunkIndex, isFinal),
-                    cipherChunk);
-
-                var channelsNow = session.GetActiveAcceptedChannels();
-                if (channelsNow.Count == 0)
-                    throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled);
-
-                foreach (var ch in channelsNow)
+                catch (OperationCanceledException)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    var ok = await ch.SendBinaryAsync(frame, CancellationToken.None).ConfigureAwait(false);
-                    ct.ThrowIfCancellationRequested();
-                    if (!ok)
-                        session.RemoveChannel(ch.ChannelId, "连接中断");
+                    sentCancelToRemote = true;
+                    if (session.LocallyPaused)
+                    {
+                        AppLogger.Info("FileStream", $"Send paused locally: id={wireTransferId}, name={safeName}");
+                        await BroadcastCancelAsync(activeChannels, wireTransferId, _localDeviceId, normalizedTargetId, "发送方已暂停", pause: true).ConfigureAwait(false);
+                        var pct = totalBytes > 0 ? transferItem.TransferredBytes * 100.0 / totalBytes : 0;
+                        transferItem.MarkPaused($"已暂停 ({pct:F0}%)", finalTransportLabel == "离线" ? "已暂停" : finalTransportLabel, canResume: true);
+                        return null;
+                    }
+
+                    AppLogger.Info("FileStream", $"Send cancelled locally: id={wireTransferId}, name={safeName}");
+                    _resumableOutgoing.TryRemove(uiEventId, out _);
+                    await BroadcastCancelAsync(activeChannels, wireTransferId, _localDeviceId, normalizedTargetId, "发送方已取消", pause: false).ConfigureAwait(false);
+                    transferItem.MarkCancelled("已取消", finalTransportLabel == "离线" ? "取消" : finalTransportLabel);
+                    return null;
+                }
+                catch (TransferAbortedException ex)
+                {
+                    AppLogger.Warn("FileStream", $"Send aborted: id={wireTransferId}, name={safeName}, remoteCancelled={ex.RemoteCancelled}, remotePaused={ex.RemotePaused}, reason={ex.Message}");
+                    if (ex.RemotePaused)
+                    {
+                        var pct = totalBytes > 0 ? transferItem.TransferredBytes * 100.0 / totalBytes : 0;
+                        transferItem.MarkPaused($"{ex.Message} ({pct:F0}%)", finalTransportLabel, canResume: true);
+                        return null;
+                    }
+                    if (ex.RemoteCancelled)
+                    {
+                        _resumableOutgoing.TryRemove(uiEventId, out _);
+                        transferItem.MarkCancelled(ex.Message, finalTransportLabel);
+                        return null;
+                    }
+
+                    if (ex.AllowAutoRetry && attempt < ProtocolConstants.FileAutoResumeMaxRetries && !_disposed)
+                    {
+                        shouldAutoRetry = true;
+                    }
+                    else
+                    {
+                        if (!sentCancelToRemote)
+                            await BroadcastCancelAsync(activeChannels, wireTransferId, _localDeviceId, normalizedTargetId, ex.Message, pause: true).ConfigureAwait(false);
+                        transferItem.MarkFailed(finalTransportLabel, $"{ex.Message}，可继续", canResume: ex.AllowAutoRetry);
+                        if (!ex.AllowAutoRetry) _resumableOutgoing.TryRemove(uiEventId, out _);
+                        terminalError = $"{safeName}：{ex.Message}";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Error("FileStream", $"Send failed: id={wireTransferId}, name={safeName}", ex);
+                    if (!sentCancelToRemote)
+                        await BroadcastCancelAsync(activeChannels, wireTransferId, _localDeviceId, normalizedTargetId, ex.Message, pause: true).ConfigureAwait(false);
+                    transferItem.MarkFailed(finalTransportLabel, $"发送失败: {ex.Message}", canResume: true);
+                    terminalError = $"发送失败（{safeName}）：{ex.Message}";
+                }
+                finally
+                {
+                    _outgoing.TryRemove(wireTransferId, out _);
+                    _uiToActiveWire.TryRemove(new KeyValuePair<string, string>(uiEventId, wireTransferId));
+                    session.Dispose();
                 }
 
-                if (session.ActiveReceiverCount == 0)
-                    throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled);
-
-                totalSent += bytesRead;
-                var elapsedMs = sw.ElapsedMilliseconds;
-                if (elapsedMs - lastSpeedMs >= 400)
+                if (shouldAutoRetry)
                 {
-                    var dtSec = (elapsedMs - lastSpeedMs) / 1000.0;
-                    if (dtSec > 0)
-                        currentSpeed = (totalSent - lastSpeedBytes) / dtSec;
-                    lastSpeedMs = elapsedMs;
-                    lastSpeedBytes = totalSent;
+                    var delayMs = attempt == 0 ? 1_500 : 3_000;
+                    transferItem.UpdateProgress(transferItem.TransferredBytes, 0, "自动续传", "连接中断，正在自动续传...");
+                    await Task.Delay(delayMs).ConfigureAwait(false);
+                    continue;
                 }
 
-                if (isFinal || elapsedMs - lastUiMs >= 120)
-                {
-                    lastUiMs = elapsedMs;
-                    var pct = totalSent * 100.0 / totalBytes;
-                    transferItem.UpdateProgress(totalSent, currentSpeed, finalTransportLabel, $"发送中 {pct:F0}%");
-                }
+                return terminalError;
             }
 
-            // Phase 3: Send encrypted final SHA-256 & wait for receiver commit ACK
-            var sha256Hex = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
-            var finalMeta = new FileStreamFinal(transferId, totalBytes, totalChunks, sha256Hex);
-            var encryptedFinal = SyncCrypto.EncryptFileFinal(_keys, baseNonce, _localDeviceId, finalMeta);
-            var doneJson = ControlMessageParser.Serialize(FileDoneMessage.Create(
-                transferId,
-                _localDeviceId,
-                totalBytes,
-                totalChunks,
-                Convert.ToBase64String(encryptedFinal)));
-
-            transferItem.UpdateProgress(totalBytes, currentSpeed, finalTransportLabel, "等待对端校验保存...");
-
-            foreach (var ch in session.GetActiveAcceptedChannels())
-            {
-                ct.ThrowIfCancellationRequested();
-                var ok = await ch.SendTextAsync(doneJson, CancellationToken.None).ConfigureAwait(false);
-                ct.ThrowIfCancellationRequested();
-                if (!ok)
-                    session.RemoveChannel(ch.ChannelId, "连接中断");
-            }
-
-            var completed = await session.WaitForCompletionAsync(ProtocolConstants.FileStreamAckTimeoutMs, ct).ConfigureAwait(false);
-            if (!completed)
-            {
-                if (session.ActiveReceiverCount == 0)
-                    throw new TransferAbortedException(session.AbortReason ?? "连接中断", session.WasRemoteCancelled);
-                throw new TransferAbortedException("等待对端校验确认超时", remoteCancelled: false);
-            }
-
-            var doneStatus = (hasLan || hasP2p) && !hasRelay ? "已直连送达" : "已送达";
-            AppLogger.Info("FileStream", $"Sent file ok: id={transferId}, name={safeName}, bytes={totalBytes}, transport={finalTransportLabel}");
-            transferItem.MarkCompleted(safeName, localFilePath, finalTransportLabel, doneStatus);
             return null;
-        }
-        catch (OperationCanceledException)
-        {
-            sentCancelToRemote = true;
-            AppLogger.Info("FileStream", $"Send cancelled locally: id={transferId}, name={safeName}");
-            await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, normalizedTargetId, "发送方已取消").ConfigureAwait(false);
-            transferItem.MarkCancelled("已取消", finalTransportLabel == "离线" ? "取消" : finalTransportLabel);
-            return null;
-        }
-        catch (TransferAbortedException ex)
-        {
-            AppLogger.Warn("FileStream", $"Send aborted: id={transferId}, name={safeName}, remoteCancelled={ex.RemoteCancelled}, reason={ex.Message}");
-            if (ex.RemoteCancelled)
-            {
-                transferItem.MarkCancelled(ex.Message, finalTransportLabel);
-                return null;
-            }
-
-            if (!sentCancelToRemote)
-                await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, normalizedTargetId, ex.Message).ConfigureAwait(false);
-            transferItem.MarkFailed(finalTransportLabel, ex.Message);
-            return $"{safeName}：{ex.Message}";
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error("FileStream", $"Send failed: id={transferId}, name={safeName}", ex);
-            if (!sentCancelToRemote)
-                await BroadcastCancelAsync(activeChannels, transferId, _localDeviceId, normalizedTargetId, ex.Message).ConfigureAwait(false);
-            transferItem.MarkFailed(finalTransportLabel, $"发送失败: {ex.Message}");
-            return $"发送失败（{safeName}）：{ex.Message}";
         }
         finally
         {
-            _outgoing.TryRemove(transferId, out _);
-            session.Dispose();
+            _outgoingUiInFlight.TryRemove(uiEventId, out _);
         }
     }
 
-    public void CancelTransfer(string transferId)
+    public void PauseTransfer(string transferId)
     {
         if (string.IsNullOrWhiteSpace(transferId)) return;
+        var activeWireId = _uiToActiveWire.TryGetValue(transferId, out var mapped) ? mapped : transferId;
 
-        if (_outgoing.TryGetValue(transferId, out var outSession))
+        if (_outgoing.TryGetValue(activeWireId, out var outSession))
+            outSession.PauseLocally();
+
+        if (_incoming.TryGetValue(activeWireId, out var inSession))
+            inSession.PauseLocally("接收方已暂停");
+    }
+
+    public void CancelTransfer(string transferId, FileTransferItem? fallbackItem = null)
+    {
+        if (string.IsNullOrWhiteSpace(transferId)) return;
+        var activeWireId = _uiToActiveWire.TryGetValue(transferId, out var mapped) ? mapped : transferId;
+
+        var cancelledActive = false;
+        if (_outgoing.TryGetValue(activeWireId, out var outSession))
+        {
             outSession.CancelLocally();
+            cancelledActive = true;
+        }
 
-        if (_incoming.TryGetValue(transferId, out var inSession))
+        if (_incoming.TryGetValue(activeWireId, out var inSession))
+        {
             inSession.CancelLocally("接收方已取消");
+            cancelledActive = true;
+        }
+
+        if (cancelledActive) return;
+
+        // Cancel a currently paused/interrupted resumable transfer and clean up its partial file.
+        if (_resumableOutgoing.TryRemove(transferId, out var outRec))
+        {
+            outRec.Item.MarkCancelled("已取消");
+            _ = NotifyPeerCancelPausedAsync(outRec.LastWireTransferId, _localDeviceId, outRec.TargetDeviceId, "发送方已取消");
+            return;
+        }
+
+        if (_resumableIncoming.TryRemove(transferId, out var inRec))
+        {
+            _resumeKeyToIncomingItem.TryRemove(inRec.ResumeKey, out _);
+            FileSaveHelper.DeleteResumeArtifacts(_getDownloadDir(), inRec.ResumeKey);
+            inRec.Item.MarkCancelled("已取消");
+            _ = NotifyPeerCancelPausedAsync(inRec.LastWireTransferId, inRec.SenderId, inRec.SenderId, "接收方已取消");
+            return;
+        }
+
+        // Cold-start fallback: item reloaded from disk while paused/resumable
+        if (fallbackItem is not null && (fallbackItem.IsPaused || fallbackItem.CanResume))
+        {
+            if (!string.IsNullOrWhiteSpace(fallbackItem.ResumeKey))
+            {
+                _resumeKeyToIncomingItem.TryRemove(fallbackItem.ResumeKey, out _);
+                FileSaveHelper.DeleteResumeArtifacts(_getDownloadDir(), fallbackItem.ResumeKey);
+            }
+            fallbackItem.MarkCancelled("已取消");
+            if (fallbackItem.IsIncoming && !string.IsNullOrWhiteSpace(fallbackItem.SenderDeviceId))
+            {
+                _ = NotifyPeerCancelPausedAsync(transferId, fallbackItem.SenderDeviceId, fallbackItem.SenderDeviceId, "接收方已取消");
+            }
+            else if (!fallbackItem.IsIncoming)
+            {
+                _ = NotifyPeerCancelPausedAsync(transferId, _localDeviceId, fallbackItem.TargetDeviceId, "发送方已取消");
+            }
+        }
+    }
+
+    public void DeletePartialForRecord(string? resumeKey, string? uiEventId = null)
+    {
+        if (!string.IsNullOrWhiteSpace(uiEventId))
+        {
+            _resumableOutgoing.TryRemove(uiEventId, out _);
+            _resumableIncoming.TryRemove(uiEventId, out _);
+        }
+        if (!string.IsNullOrWhiteSpace(resumeKey))
+        {
+            _resumeKeyToIncomingItem.TryRemove(resumeKey, out _);
+            FileSaveHelper.DeleteResumeArtifacts(_getDownloadDir(), resumeKey);
+        }
+    }
+
+    private async Task NotifyPeerCancelPausedAsync(string wireTransferId, string senderId, string? targetDeviceId, string reason)
+    {
+        var cancelJson = ControlMessageParser.Serialize(FileCancelMessage.Create(
+            wireTransferId, senderId, _localDeviceId, targetDeviceId: targetDeviceId, reason: reason, pause: false));
+        foreach (var ch in _getLanChannels())
+        {
+            if (targetDeviceId is null || ch.PeerIds.Contains(targetDeviceId, StringComparer.Ordinal))
+            {
+                try { await ch.SendTextAsync(cancelJson, CancellationToken.None).ConfigureAwait(false); } catch { }
+            }
+        }
+        var relay = _getRelayChannel();
+        if (relay is not null && (targetDeviceId is null || relay.PeerIds.Contains(targetDeviceId, StringComparer.Ordinal)))
+        {
+            try { await relay.SendTextAsync(cancelJson, CancellationToken.None).ConfigureAwait(false); } catch { }
+        }
     }
 
     public void HandleIncomingOffer(
@@ -568,68 +966,131 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             return;
         }
 
-        string tempPath;
-        FileStream fileStream;
-        try
-        {
-            (tempPath, fileStream) = FileSaveHelper.OpenIncomingTempFile(_getDownloadDir(), offer.TransferId);
-        }
-        catch (Exception ex)
-        {
-            _ = SendRejectAckAsync(replyChannel, offer, $"无法创建临时文件: {ex.Message}");
-            return;
-        }
-
-        var item = new FileTransferItem(
-            offer.TransferId,
-            DateTime.Now,
-            isIncoming: true,
-            meta.FileName,
-            meta.Mime,
-            meta.SenderName,
-            string.Empty,
-            meta.TotalBytes,
-            replyChannel.TransportLabel,
-            "接收中 0%",
-            isError: false,
-            isInProgress: true);
-
-        var session = new IncomingSession(
-            offer,
-            meta,
-            baseNonce,
-            tempPath,
-            fileStream,
-            replyChannel,
-            item);
-
-        if (!_incoming.TryAdd(offer.TransferId, session))
-        {
-            fileStream.Dispose();
-            FileSaveHelper.DeleteTempFileQuietly(tempPath);
-            return;
-        }
-
-        FileTransferAdded?.Invoke(item);
-
-        var acceptAckJson = ControlMessageParser.Serialize(FileAckMessage.Create(
-            offer.TransferId,
-            offer.SenderId,
-            _localDeviceId,
-            ackedChunk: -1,
-            accepted: true,
-            completed: false));
+        var resumeKey = !string.IsNullOrWhiteSpace(meta.FileFingerprint)
+            ? FileStreamCodec.ComputeResumeKey(offer.SenderId, meta.FileName, offer.TotalBytes, offer.ChunkSize, meta.FileFingerprint)
+            : null;
 
         _ = Task.Run(async () =>
         {
+            // If a previous incoming session for the same resumeKey is still winding down on a stale channel, suspend it first so FileStream releases cleanly.
+            if (resumeKey is not null && _activeIncomingByResumeKey.TryGetValue(resumeKey, out var prevSession))
+            {
+                prevSession.SuspendForTakeover();
+                try
+                {
+                    await prevSession.ClosedTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                }
+                catch { }
+            }
+
+            ResumableIncomingFile opened;
+            try
+            {
+                opened = FileSaveHelper.OpenResumableIncomingTempFile(_getDownloadDir(), offer.TransferId, resumeKey, meta);
+            }
+            catch (Exception ex)
+            {
+                _dedup.Remove(offer.TransferId);
+                await SendRejectAckAsync(replyChannel, offer, $"无法创建临时文件: {ex.Message}").ConfigureAwait(false);
+                return;
+            }
+
+            var resumeChunks = opened.ResumeChunks;
+            var resumedBytes = resumeChunks * offer.ChunkSize;
+            var initPct = offer.TotalBytes > 0 ? resumedBytes * 100.0 / offer.TotalBytes : 0;
+
+            FileTransferItem item;
+            var reusedExistingItem = false;
+            if (resumeKey is not null && _resumeKeyToIncomingItem.TryGetValue(resumeKey, out var existingItem))
+            {
+                item = existingItem;
+                item.ResumeKey = resumeKey;
+                item.SenderDeviceId = offer.SenderId;
+                item.MarkResuming(
+                    replyChannel.TransportLabel,
+                    resumeChunks > 0 ? $"续传接收中 {initPct:F0}%" : "接收中 0%",
+                    transferredBytes: resumedBytes);
+                reusedExistingItem = true;
+            }
+            else
+            {
+                var uiId = !string.IsNullOrWhiteSpace(opened.ExistingUiEventId) ? opened.ExistingUiEventId : offer.TransferId;
+                item = new FileTransferItem(
+                    uiId,
+                    DateTime.Now,
+                    isIncoming: true,
+                    meta.FileName,
+                    meta.Mime,
+                    meta.SenderName,
+                    string.Empty,
+                    meta.TotalBytes,
+                    replyChannel.TransportLabel,
+                    resumeChunks > 0 ? $"续传接收中 {initPct:F0}%" : "接收中 0%",
+                    isError: false,
+                    isInProgress: true,
+                    transferredBytes: resumedBytes,
+                    progressPercent: initPct,
+                    resumeKey: resumeKey,
+                    senderDeviceId: offer.SenderId);
+                if (resumeKey is not null)
+                    _resumeKeyToIncomingItem[resumeKey] = item;
+            }
+
+            var session = new IncomingSession(
+                offer,
+                meta,
+                baseNonce,
+                opened.TempPath,
+                opened.MetaPath,
+                resumeKey,
+                opened.Stream,
+                resumeChunks,
+                replyChannel,
+                item);
+
+            if (!_incoming.TryAdd(offer.TransferId, session))
+            {
+                await CleanupIncomingAsync(session, committed: false, preserveForResume: resumeChunks > 0).ConfigureAwait(false);
+                session.MarkClosed();
+                session.Dispose();
+                return;
+            }
+
+            _uiToActiveWire[item.EventId] = offer.TransferId;
+            if (resumeKey is not null)
+                _activeIncomingByResumeKey[resumeKey] = session;
+
+            if (!reusedExistingItem)
+                FileTransferAdded?.Invoke(item);
+
+            var acceptAckJson = ControlMessageParser.Serialize(FileAckMessage.Create(
+                offer.TransferId,
+                offer.SenderId,
+                _localDeviceId,
+                ackedChunk: resumeChunks - 1L,
+                accepted: true,
+                completed: false));
+
             var ackSent = await replyChannel.SendTextAsync(acceptAckJson, CancellationToken.None).ConfigureAwait(false);
             if (!ackSent)
             {
-                await CleanupIncomingAsync(session, committed: false).ConfigureAwait(false);
+                await CleanupIncomingAsync(session, committed: false, preserveForResume: resumeChunks > 0).ConfigureAwait(false);
                 _incoming.TryRemove(offer.TransferId, out _);
+                _uiToActiveWire.TryRemove(new KeyValuePair<string, string>(item.EventId, offer.TransferId));
+                if (resumeKey is not null)
+                    _activeIncomingByResumeKey.TryRemove(new KeyValuePair<string, IncomingSession>(resumeKey, session));
                 _dedup.Remove(offer.TransferId);
+                session.MarkClosed();
                 session.Dispose();
-                session.Item.MarkFailed(replyChannel.TransportLabel, "连接中断，已清理临时文件");
+                if (resumeChunks > 0 && resumeKey is not null)
+                {
+                    _resumableIncoming[item.EventId] = new ResumableIncomingRecord(item, offer.SenderId, resumeKey, offer.TransferId, resumeChunks, offer.TotalChunks, offer.TotalBytes);
+                    item.MarkFailed(replyChannel.TransportLabel, $"连接中断 ({initPct:F0}%)，可继续", canResume: true);
+                }
+                else
+                {
+                    item.MarkFailed(replyChannel.TransportLabel, "连接中断");
+                }
                 return;
             }
             await RunIncomingReceiveLoopAsync(session).ConfigureAwait(false);
@@ -662,10 +1123,24 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
     public void HandleIncomingAck(FileAckMessage ack, string channelId)
     {
-        if (!_outgoing.TryGetValue(ack.TransferId, out var session))
+        if (!string.Equals(ack.SenderId, _localDeviceId, StringComparison.Ordinal))
             return;
 
-        if (!string.Equals(ack.SenderId, _localDeviceId, StringComparison.Ordinal))
+        if (ack.ResumeRequest)
+        {
+            var matched = _resumableOutgoing.Values.FirstOrDefault(r =>
+                string.Equals(r.LastWireTransferId, ack.TransferId, StringComparison.Ordinal) ||
+                string.Equals(r.Item.EventId, ack.TransferId, StringComparison.Ordinal) ||
+                (!string.IsNullOrWhiteSpace(ack.Reason) && string.Equals(r.ResumeKey, ack.Reason, StringComparison.Ordinal)));
+            if (matched is not null)
+            {
+                AppLogger.Info("FileStream", $"Received resume request from {ack.ReceiverId} for {matched.Item.FileName}; resuming transfer.");
+                _ = Task.Run(() => ResumeTransferAsync(matched.Item.EventId));
+            }
+            return;
+        }
+
+        if (!_outgoing.TryGetValue(ack.TransferId, out var session))
             return;
 
         session.OnAckReceived(ack, channelId);
@@ -675,13 +1150,36 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
     {
         if (_outgoing.TryGetValue(cancel.TransferId, out var outSession))
         {
-            outSession.OnRemoteCancel(cancel.ActorId, cancel.Reason ?? "对端已取消");
+            outSession.OnRemoteCancel(cancel.ActorId, cancel.Reason ?? (cancel.Pause ? "对端已暂停" : "对端已取消"), cancel.Pause);
+        }
+        else if (!cancel.Pause)
+        {
+            var pausedOut = _resumableOutgoing.Values.FirstOrDefault(r =>
+                string.Equals(r.LastWireTransferId, cancel.TransferId, StringComparison.Ordinal) ||
+                string.Equals(r.Item.EventId, cancel.TransferId, StringComparison.Ordinal));
+            if (pausedOut is not null && _resumableOutgoing.TryRemove(pausedOut.Item.EventId, out _))
+            {
+                pausedOut.Item.MarkCancelled(cancel.Reason ?? "对端已取消");
+            }
         }
 
         if (_incoming.TryGetValue(cancel.TransferId, out var inSession))
         {
             if (string.Equals(cancel.ActorId, inSession.Offer.SenderId, StringComparison.Ordinal))
-                inSession.CancelFromRemote(cancel.Reason ?? "发送方已取消");
+                inSession.CancelFromRemote(cancel.Reason ?? (cancel.Pause ? "发送方已暂停" : "发送方已取消"), cancel.Pause);
+        }
+        else if (!cancel.Pause)
+        {
+            var pausedIn = _resumableIncoming.Values.FirstOrDefault(r =>
+                (string.Equals(r.LastWireTransferId, cancel.TransferId, StringComparison.Ordinal) ||
+                 string.Equals(r.Item.EventId, cancel.TransferId, StringComparison.Ordinal)) &&
+                string.Equals(r.SenderId, cancel.ActorId, StringComparison.Ordinal));
+            if (pausedIn is not null && _resumableIncoming.TryRemove(pausedIn.Item.EventId, out _))
+            {
+                _resumeKeyToIncomingItem.TryRemove(pausedIn.ResumeKey, out _);
+                FileSaveHelper.DeleteResumeArtifacts(_getDownloadDir(), pausedIn.ResumeKey);
+                pausedIn.Item.MarkCancelled(cancel.Reason ?? "发送方已取消");
+            }
         }
     }
 
@@ -693,7 +1191,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         foreach (var inSession in _incoming.Values)
         {
             if (string.Equals(inSession.ReplyChannel.ChannelId, channelId, StringComparison.Ordinal))
-                inSession.AbortFromDisconnect("连接中断，已清理临时文件");
+                inSession.AbortFromDisconnect("连接中断");
         }
     }
 
@@ -706,7 +1204,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         foreach (var inSession in _incoming.Values)
         {
             if (inSession.ReplyChannel.IsRelay && !onlineIds.Contains(inSession.Offer.SenderId))
-                inSession.AbortFromDisconnect("发送方已离线，已清理临时文件");
+                inSession.AbortFromDisconnect("发送方已离线");
         }
     }
 
@@ -725,7 +1223,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             return null;
 
         if (showProbingStatus)
-            transferItem.UpdateProgress(0, 0, "P2P 探测", "正在尝试 P2P 直连...");
+            transferItem.UpdateProgress(transferItem.TransferredBytes, 0, "P2P 探测", "正在尝试 P2P 直连...");
 
         try
         {
@@ -765,7 +1263,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             return resolved;
 
         if (showProbingStatus && resolved.Count == 0)
-            transferItem.UpdateProgress(0, 0, "P2P 探测", "正在尝试 P2P 直连...");
+            transferItem.UpdateProgress(transferItem.TransferredBytes, 0, "P2P 探测", "正在尝试 P2P 直连...");
 
         var tasks = toPunch.Select(async peerId =>
         {
@@ -819,15 +1317,55 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         var sw = Stopwatch.StartNew();
         var lastUiMs = 0L;
         var lastSpeedMs = 0L;
-        var lastSpeedBytes = 0L;
         var currentSpeed = 0.0;
 
-        long expectedChunk = 0;
-        long bytesWritten = 0;
+        long expectedChunk = session.InitialResumeChunks;
+        long bytesWritten = session.InitialResumeChunks * session.Offer.ChunkSize;
+        var lastSpeedBytes = bytesWritten;
         var committed = false;
+        var preservePartial = false;
+
+        void PersistResumeProgress(long completedChunks)
+        {
+            if (session.ResumeKey is null || session.MetaPath is null || string.IsNullOrWhiteSpace(session.Meta.FileFingerprint))
+                return;
+            if (completedChunks <= 0) return;
+            FileSaveHelper.SaveResumeMetadata(session.MetaPath, new IncomingResumeMetadata(
+                ResumeKey: session.ResumeKey,
+                SenderId: session.Offer.SenderId,
+                SenderName: session.Meta.SenderName,
+                FileName: session.Meta.FileName,
+                Mime: session.Meta.Mime,
+                TotalBytes: session.Offer.TotalBytes,
+                ChunkSize: session.Offer.ChunkSize,
+                TotalChunks: session.Offer.TotalChunks,
+                FileFingerprint: session.Meta.FileFingerprint,
+                ReceivedChunks: completedChunks,
+                UiEventId: session.Item.EventId,
+                UpdatedAtMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+        }
 
         try
         {
+            // Pre-hash existing resumed prefix on disk before appending new chunks so final SHA-256 validates full file integrity.
+            if (bytesWritten > 0)
+            {
+                session.FileStream.Seek(0, SeekOrigin.Begin);
+                var preBuf = new byte[session.Offer.ChunkSize];
+                var remaining = bytesWritten;
+                while (remaining > 0)
+                {
+                    var toRead = (int)Math.Min(preBuf.Length, remaining);
+                    var n = await ReadExactOrEofAsync(session.FileStream, preBuf, toRead, session.Cts.Token).ConfigureAwait(false);
+                    if (n != toRead)
+                        throw new InvalidDataException("本地断点临时文件损坏，请重新传输");
+                    hasher.AppendData(preBuf, 0, n);
+                    remaining -= n;
+                }
+                session.FileStream.Seek(bytesWritten, SeekOrigin.Begin);
+                AppLogger.Info("FileStream", $"Resuming incoming file {session.Meta.FileName} from chunk {expectedChunk}/{session.Offer.TotalChunks} ({bytesWritten}/{session.Offer.TotalBytes}B)");
+            }
+
             var reader = session.Events.Reader;
             while (true)
             {
@@ -841,21 +1379,52 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                 }
                 catch (OperationCanceledException) when (!session.Cts.IsCancellationRequested)
                 {
-                    throw new TransferAbortedException("传输超时，已清理临时文件", remoteCancelled: false);
+                    throw new TransferAbortedException("传输超时", remoteCancelled: false, remotePaused: false);
                 }
 
                 if (ev is IncomingCancelSignal cancelSignal)
                 {
+                    if (cancelSignal.ForTakeover)
+                    {
+                        preservePartial = expectedChunk > 0 && session.ResumeKey is not null;
+                        if (preservePartial)
+                        {
+                            try { await session.FileStream.FlushAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
+                            PersistResumeProgress(expectedChunk);
+                        }
+                        return;
+                    }
+                    if (cancelSignal.IsLocalPause)
+                    {
+                        throw new OperationCanceledException(cancelSignal.Reason);
+                    }
                     if (cancelSignal.FromRemote)
-                        throw new TransferAbortedException(cancelSignal.Reason, remoteCancelled: true);
+                        throw new TransferAbortedException(cancelSignal.Reason, remoteCancelled: !cancelSignal.IsPause, remotePaused: cancelSignal.IsPause);
                     if (cancelSignal.IsLocalUserCancel)
                         throw new OperationCanceledException(cancelSignal.Reason);
-                    throw new TransferAbortedException(cancelSignal.Reason, remoteCancelled: false);
+                    throw new TransferAbortedException(cancelSignal.Reason, remoteCancelled: false, remotePaused: false);
                 }
 
                 if (ev is DecodedFileChunkFrame chunk)
                 {
                     var h = chunk.Header;
+                    // Multi-receiver broadcast with mixed resume offsets: ignore already-persisted prefix chunks while still advancing ACK window.
+                    if (h.ChunkIndex < expectedChunk)
+                    {
+                        if ((h.ChunkIndex + 1) % ProtocolConstants.FileStreamAckStride == 0)
+                        {
+                            var skipAckJson = ControlMessageParser.Serialize(FileAckMessage.Create(
+                                session.Offer.TransferId,
+                                session.Offer.SenderId,
+                                _localDeviceId,
+                                ackedChunk: expectedChunk - 1,
+                                accepted: true,
+                                completed: false));
+                            _ = await session.ReplyChannel.SendTextAsync(skipAckJson, CancellationToken.None).ConfigureAwait(false);
+                        }
+                        continue;
+                    }
+
                     if (h.ChunkIndex != expectedChunk)
                         throw new InvalidDataException($"分片序号异常（期望 {expectedChunk}，收到 {h.ChunkIndex}）");
 
@@ -900,6 +1469,11 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
 
                     if ((h.ChunkIndex + 1) % ProtocolConstants.FileStreamAckStride == 0 || h.IsFinal)
                     {
+                        if (!h.IsFinal && session.ResumeKey is not null)
+                        {
+                            await session.FileStream.FlushAsync(session.Cts.Token).ConfigureAwait(false);
+                            PersistResumeProgress(expectedChunk);
+                        }
                         var ackJson = ControlMessageParser.Serialize(FileAckMessage.Create(
                             session.Offer.TransferId,
                             session.Offer.SenderId,
@@ -911,7 +1485,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                         var ackOk = await session.ReplyChannel.SendTextAsync(ackJson, CancellationToken.None).ConfigureAwait(false);
                         session.Cts.Token.ThrowIfCancellationRequested();
                         if (!ackOk)
-                            throw new TransferAbortedException("连接中断，已清理临时文件", remoteCancelled: false);
+                            throw new TransferAbortedException("连接中断", remoteCancelled: false, remotePaused: false);
                     }
                 }
                 else if (ev is FileDoneMessage done)
@@ -928,8 +1502,11 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                     await session.FileStream.DisposeAsync().ConfigureAwait(false);
                     session.StreamDisposed = true;
 
-                    var finalPath = FileSaveHelper.CommitIncomingTempFile(session.TempPath, _getDownloadDir(), session.Meta.FileName);
+                    var finalPath = FileSaveHelper.CommitIncomingTempFile(session.TempPath, _getDownloadDir(), session.Meta.FileName, session.MetaPath);
                     committed = true;
+                    if (session.ResumeKey is not null)
+                        _resumeKeyToIncomingItem.TryRemove(session.ResumeKey, out _);
+                    _resumableIncoming.TryRemove(session.Item.EventId, out _);
 
                     var completeAckJson = ControlMessageParser.Serialize(FileAckMessage.Create(
                         session.Offer.TransferId,
@@ -941,7 +1518,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                     _ = await session.ReplyChannel.SendTextAsync(completeAckJson, CancellationToken.None).ConfigureAwait(false);
 
                     session.Item.MarkCompleted(Path.GetFileName(finalPath), finalPath, session.ReplyChannel.TransportLabel, "已保存");
-                    AppLogger.Info("FileStream", $"Received file ok: id={session.Offer.TransferId}, name={Path.GetFileName(finalPath)}, bytes={session.Offer.TotalBytes}, transport={session.ReplyChannel.TransportLabel}");
+                    AppLogger.Info("FileStream", $"Received file ok: id={session.Offer.TransferId}, name={Path.GetFileName(finalPath)}, bytes={session.Offer.TotalBytes}, resumedFrom={session.InitialResumeChunks}, transport={session.ReplyChannel.TransportLabel}");
                     RemoteFileReceived?.Invoke(session.Item);
                     break;
                 }
@@ -949,64 +1526,153 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            if (session.ForTakeover)
+            {
+                preservePartial = expectedChunk > 0 && session.ResumeKey is not null;
+                if (preservePartial)
+                {
+                    try { await session.FileStream.FlushAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
+                    PersistResumeProgress(expectedChunk);
+                }
+                return;
+            }
+
+            if (session.LocallyPaused)
+            {
+                preservePartial = session.ResumeKey is not null && expectedChunk > 0;
+                if (preservePartial)
+                {
+                    try { await session.FileStream.FlushAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
+                    PersistResumeProgress(expectedChunk);
+                }
+                await CleanupIncomingAsync(session, committed: false, preserveForResume: preservePartial).ConfigureAwait(false);
+                var cancelJson = ControlMessageParser.Serialize(FileCancelMessage.Create(
+                    session.Offer.TransferId,
+                    session.Offer.SenderId,
+                    _localDeviceId,
+                    targetDeviceId: session.Offer.SenderId,
+                    reason: "接收方已暂停",
+                    pause: true));
+                _ = await session.ReplyChannel.SendTextAsync(cancelJson, CancellationToken.None).ConfigureAwait(false);
+
+                var pct = session.Offer.TotalBytes > 0 ? bytesWritten * 100.0 / session.Offer.TotalBytes : 0;
+                if (session.ResumeKey is not null)
+                {
+                    _resumableIncoming[session.Item.EventId] = new ResumableIncomingRecord(
+                        session.Item, session.Offer.SenderId, session.ResumeKey, session.Offer.TransferId,
+                        expectedChunk, session.Offer.TotalChunks, session.Offer.TotalBytes);
+                }
+                session.Item.MarkPaused($"已暂停 ({pct:F0}%)", session.ReplyChannel.TransportLabel, canResume: session.ResumeKey is not null, transferredBytes: bytesWritten);
+                AppLogger.Info("FileStream", $"Receive paused locally: id={session.Offer.TransferId}, name={session.Meta.FileName}, chunks={expectedChunk}/{session.Offer.TotalChunks}");
+                return;
+            }
+
             AppLogger.Info("FileStream", $"Receive cancelled locally: id={session.Offer.TransferId}, name={session.Meta.FileName}");
-            await CleanupIncomingAsync(session, committed).ConfigureAwait(false);
+            await CleanupIncomingAsync(session, committed: false, preserveForResume: false).ConfigureAwait(false);
+            if (session.ResumeKey is not null)
+                _resumeKeyToIncomingItem.TryRemove(session.ResumeKey, out _);
+            _resumableIncoming.TryRemove(session.Item.EventId, out _);
             var reason = session.LocalCancelReason ?? "已取消";
-            var cancelJson = ControlMessageParser.Serialize(FileCancelMessage.Create(
+            var cancelJson2 = ControlMessageParser.Serialize(FileCancelMessage.Create(
                 session.Offer.TransferId,
                 session.Offer.SenderId,
                 _localDeviceId,
                 targetDeviceId: session.Offer.SenderId,
-                reason: reason));
-            _ = await session.ReplyChannel.SendTextAsync(cancelJson, CancellationToken.None).ConfigureAwait(false);
+                reason: reason,
+                pause: false));
+            _ = await session.ReplyChannel.SendTextAsync(cancelJson2, CancellationToken.None).ConfigureAwait(false);
             session.Item.MarkCancelled("已取消");
         }
         catch (TransferAbortedException ex)
         {
-            AppLogger.Warn("FileStream", $"Receive aborted: id={session.Offer.TransferId}, name={session.Meta.FileName}, remoteCancelled={ex.RemoteCancelled}, reason={ex.Message}");
-            await CleanupIncomingAsync(session, committed).ConfigureAwait(false);
-            if (!committed && bytesWritten == 0 && !ex.RemoteCancelled)
-                _dedup.Remove(session.Offer.TransferId);
-            if (ex.RemoteCancelled)
+            AppLogger.Warn("FileStream", $"Receive aborted: id={session.Offer.TransferId}, name={session.Meta.FileName}, remoteCancelled={ex.RemoteCancelled}, remotePaused={ex.RemotePaused}, reason={ex.Message}");
+            var keepPart = !ex.RemoteCancelled && session.ResumeKey is not null && expectedChunk > 0;
+            preservePartial = keepPart;
+            if (keepPart)
             {
+                try { await session.FileStream.FlushAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
+                PersistResumeProgress(expectedChunk);
+            }
+            await CleanupIncomingAsync(session, committed: false, preserveForResume: keepPart).ConfigureAwait(false);
+            if (!committed && bytesWritten == 0 && !ex.RemoteCancelled && !ex.RemotePaused)
+                _dedup.Remove(session.Offer.TransferId);
+
+            var pct = session.Offer.TotalBytes > 0 ? bytesWritten * 100.0 / session.Offer.TotalBytes : 0;
+            if (ex.RemotePaused)
+            {
+                if (session.ResumeKey is not null)
+                {
+                    _resumableIncoming[session.Item.EventId] = new ResumableIncomingRecord(
+                        session.Item, session.Offer.SenderId, session.ResumeKey, session.Offer.TransferId,
+                        expectedChunk, session.Offer.TotalChunks, session.Offer.TotalBytes);
+                }
+                session.Item.MarkPaused($"{ex.Message} ({pct:F0}%)", session.ReplyChannel.TransportLabel, canResume: session.ResumeKey is not null, transferredBytes: bytesWritten);
+            }
+            else if (ex.RemoteCancelled)
+            {
+                if (session.ResumeKey is not null)
+                    _resumeKeyToIncomingItem.TryRemove(session.ResumeKey, out _);
+                _resumableIncoming.TryRemove(session.Item.EventId, out _);
                 session.Item.MarkCancelled(ex.Message);
+            }
+            else if (keepPart && session.ResumeKey is not null)
+            {
+                _resumableIncoming[session.Item.EventId] = new ResumableIncomingRecord(
+                    session.Item, session.Offer.SenderId, session.ResumeKey, session.Offer.TransferId,
+                    expectedChunk, session.Offer.TotalChunks, session.Offer.TotalBytes);
+                session.Item.MarkFailed(session.ReplyChannel.TransportLabel, $"{ex.Message} ({pct:F0}%)，可继续", canResume: true);
             }
             else
             {
+                if (session.ResumeKey is not null)
+                    _resumeKeyToIncomingItem.TryRemove(session.ResumeKey, out _);
+                _resumableIncoming.TryRemove(session.Item.EventId, out _);
                 session.Item.MarkFailed(session.ReplyChannel.TransportLabel, ex.Message);
             }
         }
         catch (Exception ex)
         {
             AppLogger.Error("FileStream", $"Receive failed: id={session.Offer.TransferId}, name={session.Meta.FileName}", ex);
-            await CleanupIncomingAsync(session, committed).ConfigureAwait(false);
+            // Data integrity error (corrupt part/SHA mismatch): wipe part so next retry starts cleanly.
+            await CleanupIncomingAsync(session, committed: false, preserveForResume: false).ConfigureAwait(false);
+            if (session.ResumeKey is not null)
+                _resumeKeyToIncomingItem.TryRemove(session.ResumeKey, out _);
+            _resumableIncoming.TryRemove(session.Item.EventId, out _);
             var cancelJson = ControlMessageParser.Serialize(FileCancelMessage.Create(
                 session.Offer.TransferId,
                 session.Offer.SenderId,
                 _localDeviceId,
                 targetDeviceId: session.Offer.SenderId,
-                reason: ex.Message));
+                reason: ex.Message,
+                pause: false));
             _ = await session.ReplyChannel.SendTextAsync(cancelJson, CancellationToken.None).ConfigureAwait(false);
             session.Item.MarkFailed(session.ReplyChannel.TransportLabel, $"接收失败: {ex.Message}");
         }
         finally
         {
             if (!committed)
-                await CleanupIncomingAsync(session, committed).ConfigureAwait(false);
+                await CleanupIncomingAsync(session, committed, preserveForResume: preservePartial).ConfigureAwait(false);
             _incoming.TryRemove(session.Offer.TransferId, out _);
+            _uiToActiveWire.TryRemove(new KeyValuePair<string, string>(session.Item.EventId, session.Offer.TransferId));
+            if (session.ResumeKey is not null)
+                _activeIncomingByResumeKey.TryRemove(new KeyValuePair<string, IncomingSession>(session.ResumeKey, session));
+            session.MarkClosed();
             session.Dispose();
         }
     }
 
-    private static async Task CleanupIncomingAsync(IncomingSession session, bool committed)
+    private static async Task CleanupIncomingAsync(IncomingSession session, bool committed, bool preserveForResume = false)
     {
         if (!session.StreamDisposed)
         {
             session.StreamDisposed = true;
             try { await session.FileStream.DisposeAsync().ConfigureAwait(false); } catch { }
         }
-        if (!committed)
+        if (!committed && !preserveForResume)
+        {
             FileSaveHelper.DeleteTempFileQuietly(session.TempPath);
+            FileSaveHelper.DeleteTempFileQuietly(session.MetaPath);
+        }
     }
 
     private async Task SendRejectAckAsync(StreamTransportChannel ch, FileOfferMessage offer, string reason)
@@ -1034,11 +1700,12 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         string transferId,
         string senderId,
         string? targetDeviceId,
-        string reason)
+        string reason,
+        bool pause = false)
     {
         if (channels.Count == 0) return;
         var cancelJson = ControlMessageParser.Serialize(FileCancelMessage.Create(
-            transferId, senderId, senderId, targetDeviceId: targetDeviceId, reason: reason));
+            transferId, senderId, senderId, targetDeviceId: targetDeviceId, reason: reason, pause: pause));
         foreach (var ch in channels)
         {
             try { await ch.SendTextAsync(cancelJson, CancellationToken.None).ConfigureAwait(false); } catch { }
@@ -1063,40 +1730,81 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         _disposed = true;
 
         foreach (var outSession in _outgoing.Values)
-            outSession.CancelLocally();
+            outSession.PauseLocally();
         foreach (var inSession in _incoming.Values)
-            inSession.AbortFromDisconnect("应用正在关闭，已清理临时文件");
+            inSession.AbortFromDisconnect("应用正在关闭");
 
-        await Task.Delay(50).ConfigureAwait(false);
+        await Task.Delay(80).ConfigureAwait(false);
     }
 
-    private sealed class TransferAbortedException(string message, bool remoteCancelled) : Exception(message)
+    private sealed record ResumableOutgoingRecord(
+        FileTransferItem Item,
+        string LocalFilePath,
+        string? TargetDeviceId,
+        string? TargetDeviceName,
+        string? FileFingerprint,
+        string? ResumeKey,
+        string LastWireTransferId);
+
+    private sealed record ResumableIncomingRecord(
+        FileTransferItem Item,
+        string SenderId,
+        string ResumeKey,
+        string LastWireTransferId,
+        long ReceivedChunks,
+        long TotalChunks,
+        long TotalBytes);
+
+    private sealed class TransferAbortedException(
+        string message,
+        bool remoteCancelled,
+        bool remotePaused = false,
+        bool allowAutoRetry = false) : Exception(message)
     {
         public bool RemoteCancelled { get; } = remoteCancelled;
+        public bool RemotePaused { get; } = remotePaused;
+        public bool AllowAutoRetry { get; } = allowAutoRetry;
     }
 
-    private sealed record IncomingCancelSignal(string Reason, bool FromRemote, bool IsLocalUserCancel);
+    private sealed record IncomingCancelSignal(
+        string Reason,
+        bool FromRemote,
+        bool IsLocalUserCancel,
+        bool IsLocalPause = false,
+        bool IsPause = false,
+        bool ForTakeover = false);
 
     private sealed class IncomingSession : IDisposable
     {
+        private readonly TaskCompletionSource _closedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public FileOfferMessage Offer { get; }
         public FileStreamMeta Meta { get; }
         public byte[] BaseNonce { get; }
         public string TempPath { get; }
+        public string? MetaPath { get; }
+        public string? ResumeKey { get; }
         public FileStream FileStream { get; }
+        public long InitialResumeChunks { get; }
         public StreamTransportChannel ReplyChannel { get; }
         public FileTransferItem Item { get; }
         public Channel<object> Events { get; }
         public CancellationTokenSource Cts { get; } = new();
         public bool StreamDisposed { get; set; }
         public string? LocalCancelReason { get; private set; }
+        public bool LocallyPaused { get; private set; }
+        public bool ForTakeover { get; private set; }
+        public Task ClosedTask => _closedTcs.Task;
 
         public IncomingSession(
             FileOfferMessage offer,
             FileStreamMeta meta,
             byte[] baseNonce,
             string tempPath,
+            string? metaPath,
+            string? resumeKey,
             FileStream fileStream,
+            long initialResumeChunks,
             StreamTransportChannel replyChannel,
             FileTransferItem item)
         {
@@ -1104,7 +1812,10 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             Meta = meta;
             BaseNonce = baseNonce;
             TempPath = tempPath;
+            MetaPath = metaPath;
+            ResumeKey = resumeKey;
             FileStream = fileStream;
+            InitialResumeChunks = initialResumeChunks;
             ReplyChannel = replyChannel;
             Item = item;
             Events = Channel.CreateBounded<object>(new BoundedChannelOptions(32)
@@ -1114,6 +1825,21 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             });
         }
 
+        public void PauseLocally(string reason)
+        {
+            LocallyPaused = true;
+            LocalCancelReason = reason;
+            Events.Writer.TryWrite(new IncomingCancelSignal(reason, FromRemote: false, IsLocalUserCancel: false, IsLocalPause: true, IsPause: true));
+            try { Cts.Cancel(); } catch { }
+        }
+
+        public void SuspendForTakeover()
+        {
+            ForTakeover = true;
+            Events.Writer.TryWrite(new IncomingCancelSignal("takeover", FromRemote: false, IsLocalUserCancel: false, ForTakeover: true));
+            try { Cts.Cancel(); } catch { }
+        }
+
         public void CancelLocally(string reason)
         {
             LocalCancelReason = reason;
@@ -1121,9 +1847,9 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             try { Cts.Cancel(); } catch { }
         }
 
-        public void CancelFromRemote(string reason)
+        public void CancelFromRemote(string reason, bool isPause)
         {
-            Events.Writer.TryWrite(new IncomingCancelSignal(reason, FromRemote: true, IsLocalUserCancel: false));
+            Events.Writer.TryWrite(new IncomingCancelSignal(reason, FromRemote: true, IsLocalUserCancel: false, IsPause: isPause));
         }
 
         public void AbortFromDisconnect(string reason)
@@ -1135,6 +1861,8 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         {
             Events.Writer.TryWrite(new IncomingCancelSignal(reason, FromRemote: false, IsLocalUserCancel: false));
         }
+
+        public void MarkClosed() => _closedTcs.TrySetResult();
 
         public void Dispose() => Cts.Dispose();
     }
@@ -1168,6 +1896,9 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
         public bool WasExplicitlyRejected { get; private set; }
         public string? AbortReason { get; private set; }
         public bool WasRemoteCancelled { get; private set; }
+        public bool WasRemotePaused { get; private set; }
+        public bool LocallyPaused { get; private set; }
+        public bool LocallyCancelled { get; private set; }
 
         public int AcceptedReceiverCount { get { lock (_gate) return _receivers.Count; } }
         public int ActiveReceiverCount { get { lock (_gate) return _receivers.Count; } }
@@ -1180,8 +1911,16 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             }
         }
 
+        public void PauseLocally()
+        {
+            LocallyPaused = true;
+            try { Cts.Cancel(); } catch { }
+            lock (_gate) NotifyLocked();
+        }
+
         public void CancelLocally()
         {
+            LocallyCancelled = true;
             try { Cts.Cancel(); } catch { }
             lock (_gate) NotifyLocked();
         }
@@ -1223,7 +1962,7 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
             }
         }
 
-        public void OnRemoteCancel(string actorId, string reason)
+        public void OnRemoteCancel(string actorId, string reason, bool isPause)
         {
             if (_expectedTargetDeviceId is not null &&
                 !string.Equals(actorId, _expectedTargetDeviceId, StringComparison.Ordinal))
@@ -1237,7 +1976,8 @@ public sealed class FileStreamTransferManager : IAsyncDisposable
                 if (_receivers.Remove(actorId) && _receivers.Count == 0)
                 {
                     AbortReason = reason;
-                    WasRemoteCancelled = true;
+                    WasRemotePaused = isPause;
+                    WasRemoteCancelled = !isPause;
                 }
                 else if (_receivers.Count == 0)
                 {

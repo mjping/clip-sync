@@ -1,7 +1,11 @@
 package com.clipsync.app.protocol
 
+import com.clipsync.app.crypto.SyncCrypto
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 data class DecodedFileChunkFrame(
     val header: FileChunkHeader,
@@ -68,6 +72,69 @@ object FileStreamCodec {
         if (offer.baseNonce.isBlank() || offer.encryptedMeta.isBlank()) {
             throw IOException("Missing baseNonce or encryptedMeta in file_offer.")
         }
+    }
+
+    /**
+     * 计算用于断点续传匹配的文件快速指纹（小于等于 192 KiB 哈希全文，大文件采样头/中/尾各 64 KiB + 总长度）。
+     */
+    fun computeFileFingerprint(channel: FileChannel, totalBytes: Long): String {
+        require(totalBytes > 0L) { "File size must be positive." }
+        val sampleBytes = ProtocolConstants.FILE_RESUME_FINGERPRINT_SAMPLE_BYTES
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update("v1|file-fp|$totalBytes|".toByteArray(StandardCharsets.UTF_8))
+
+        val buf = ByteArray(sampleBytes)
+        if (totalBytes <= sampleBytes.toLong() * 3L) {
+            channel.position(0L)
+            var remaining = totalBytes
+            while (remaining > 0L) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val n = readExact(channel, buf, toRead)
+                if (n != toRead) throw IOException("Unexpected EOF while computing file fingerprint.")
+                digest.update(buf, 0, n)
+                remaining -= n
+            }
+        } else {
+            val offsets = longArrayOf(
+                0L,
+                (totalBytes - sampleBytes.toLong()) / 2L,
+                totalBytes - sampleBytes.toLong()
+            )
+            for (offset in offsets) {
+                channel.position(offset)
+                val n = readExact(channel, buf, sampleBytes)
+                if (n != sampleBytes) throw IOException("Unexpected EOF while sampling file fingerprint.")
+                digest.update(buf, 0, n)
+            }
+        }
+
+        return SyncCrypto.toHexLower(digest.digest())
+    }
+
+    /**
+     * 基于发送方、文件名、总长度、分片大小与快速指纹生成确定性 32 位十六进制断点续传标识。
+     */
+    fun computeResumeKey(
+        senderId: String,
+        fileName: String,
+        totalBytes: Long,
+        chunkSize: Int,
+        fileFingerprint: String
+    ): String {
+        val raw = "v1|resume|$senderId|$fileName|$totalBytes|$chunkSize|$fileFingerprint".toByteArray(StandardCharsets.UTF_8)
+        val hash = MessageDigest.getInstance("SHA-256").digest(raw)
+        return SyncCrypto.toHexLower(hash.copyOfRange(0, 16))
+    }
+
+    private fun readExact(channel: FileChannel, dst: ByteArray, count: Int): Int {
+        val bb = ByteBuffer.wrap(dst, 0, count)
+        var total = 0
+        while (total < count) {
+            val n = channel.read(bb)
+            if (n <= 0) break
+            total += n
+        }
+        return total
     }
 
     private fun validateHeader(header: FileChunkHeader) {

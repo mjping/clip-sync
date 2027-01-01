@@ -38,6 +38,9 @@ object ProtocolConstants {
     const val FILE_OFFER_RELAY_TIMEOUT_MS = 15_000L
     const val FILE_STREAM_ACK_TIMEOUT_MS = 30_000L
     const val FILE_STREAM_RECEIVE_IDLE_TIMEOUT_MS = 45_000L
+    const val FILE_RESUME_PART_TTL_MS = 24L * 60L * 60L * 1000L     // 24h partial file retention
+    const val FILE_RESUME_FINGERPRINT_SAMPLE_BYTES = 64 * 1024      // 64 KiB head/mid/tail sample
+    const val FILE_AUTO_RESUME_MAX_RETRIES = 2                      // Auto-retry mid-transfer drops
     const val DISCOVERY_REPLAY_WINDOW_MS = 300_000L
     const val REASSEMBLY_TIMEOUT_MS = 60_000L
 

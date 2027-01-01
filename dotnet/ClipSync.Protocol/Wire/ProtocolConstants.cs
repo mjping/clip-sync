@@ -37,6 +37,9 @@ public static class ProtocolConstants
     public const int FileOfferRelayTimeoutMs = 15_000;
     public const int FileStreamAckTimeoutMs = 30_000;
     public const int FileStreamReceiveIdleTimeoutMs = 45_000;
+    public const long FileResumePartTtlMs = 24L * 60L * 60L * 1000L; // 24h partial file retention
+    public const int FileResumeFingerprintSampleBytes = 64 * 1024;   // 64 KiB head/mid/tail sample
+    public const int FileAutoResumeMaxRetries = 2;                   // Auto-retry mid-transfer drops
     public const int DiscoveryReplayWindowMs = 300_000;       // 5 min clock skew tolerance
     public const int ReassemblyTimeoutMs = 60_000;
 

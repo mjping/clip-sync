@@ -36,7 +36,13 @@ public sealed record FileTransferRecord(
     bool IsInProgress,
     bool IsCancelled,
     long TransferredBytes,
-    double ProgressPercent);
+    double ProgressPercent,
+    bool IsPaused = false,
+    bool CanResume = false,
+    string? TargetDeviceId = null,
+    string? TargetDeviceName = null,
+    string? ResumeKey = null,
+    string? SenderDeviceId = null);
 
 /// <summary>
 /// Windows 端文件传输记录的本地 JSON 原子持久化存储。
@@ -114,14 +120,38 @@ public static class FileTransferHistoryStore
                 var safeTransport = string.IsNullOrWhiteSpace(rec.TransportLabel) || rec.TransportLabel == "准备中"
                     ? "中断"
                     : rec.TransportLabel;
+                var resumable = CanResumeAfterColdStart(rec, downloadDir);
                 normalized.Add(rec with
                 {
                     IsInProgress = false,
+                    IsPaused = false,
                     IsError = true,
                     IsCancelled = false,
+                    CanResume = resumable,
                     TransportLabel = safeTransport,
-                    StatusLabel = rec.IsIncoming ? "接收中断" : "发送中断"
+                    StatusLabel = resumable
+                        ? (rec.IsIncoming ? "接收中断，可继续" : "发送中断，可继续")
+                        : (rec.IsIncoming ? "接收中断" : "发送中断")
                 });
+            }
+            else if (rec.IsPaused || rec.CanResume)
+            {
+                var resumable = CanResumeAfterColdStart(rec, downloadDir);
+                if (resumable != rec.CanResume || (rec.IsPaused && !resumable))
+                {
+                    modified = true;
+                    normalized.Add(rec with
+                    {
+                        IsPaused = resumable && rec.IsPaused,
+                        IsError = !resumable && !rec.IsCancelled,
+                        CanResume = resumable,
+                        StatusLabel = resumable ? rec.StatusLabel : (rec.IsIncoming ? "接收中断" : "源文件已失效")
+                    });
+                }
+                else
+                {
+                    normalized.Add(rec);
+                }
             }
             else
             {
@@ -174,6 +204,14 @@ public static class FileTransferHistoryStore
         }
     }
 
+    private static bool CanResumeAfterColdStart(FileTransferRecord rec, string? downloadDir)
+    {
+        if (rec.IsCancelled) return false;
+        if (!rec.IsIncoming)
+            return !string.IsNullOrWhiteSpace(rec.LocalFilePath) && File.Exists(rec.LocalFilePath);
+        return !string.IsNullOrWhiteSpace(rec.ResumeKey) && FileSaveHelper.HasValidResumePart(downloadDir, rec.ResumeKey);
+    }
+
     private static FileTransferRecord FromItem(FileTransferItem item)
     {
         var timeMs = new DateTimeOffset(item.LocalTime).ToUnixTimeMilliseconds();
@@ -192,7 +230,13 @@ public static class FileTransferHistoryStore
             IsInProgress: item.IsInProgress,
             IsCancelled: item.IsCancelled,
             TransferredBytes: item.TransferredBytes,
-            ProgressPercent: item.ProgressPercent);
+            ProgressPercent: item.ProgressPercent,
+            IsPaused: item.IsPaused,
+            CanResume: item.CanResume,
+            TargetDeviceId: item.TargetDeviceId,
+            TargetDeviceName: item.TargetDeviceName,
+            ResumeKey: item.ResumeKey,
+            SenderDeviceId: item.SenderDeviceId);
     }
 
     private static FileTransferItem ToItem(FileTransferRecord rec)
@@ -215,6 +259,12 @@ public static class FileTransferHistoryStore
             isInProgress: rec.IsInProgress,
             isCancelled: rec.IsCancelled,
             transferredBytes: rec.TransferredBytes,
-            progressPercent: rec.ProgressPercent);
+            progressPercent: rec.ProgressPercent,
+            isPaused: rec.IsPaused,
+            canResume: rec.CanResume,
+            targetDeviceId: rec.TargetDeviceId,
+            targetDeviceName: rec.TargetDeviceName,
+            resumeKey: rec.ResumeKey,
+            senderDeviceId: rec.SenderDeviceId);
     }
 }

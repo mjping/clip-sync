@@ -1,12 +1,24 @@
 package com.clipsync.app
 
+import com.clipsync.app.crypto.SyncCrypto
 import com.clipsync.app.data.FileTransferItem
 import com.clipsync.app.data.FileTransferStore
+import com.clipsync.app.data.IncomingResumeMetadata
+import com.clipsync.app.protocol.FileStreamCodec
+import com.clipsync.app.protocol.FileStreamMeta
+import com.clipsync.app.protocol.ProtocolConstants
+import com.clipsync.app.protocol.ProtocolJson
+import kotlinx.serialization.encodeToString
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
 
 /**
  * Android 文件传输记录本地持久化、重启中断归一化与高频进度防写盘单元测试。
@@ -302,5 +314,136 @@ class FileTransferStoreTest {
         assertFalse(recvFileDup.exists())
         assertTrue(recvFileInProg.exists())
         assertTrue(outSourceFile.exists())
+    }
+
+    @Test
+    fun resumableIncomingSink_truncatesResumesVerifiesShaCommitsAndCleansExpired() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files")
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+
+        val chunkSize = ProtocolConstants.FILE_STREAM_CHUNK_SIZE_BYTES
+        val payload = ByteArray(chunkSize * 2 + 75_712) { i -> ((i * 73 + 11) and 0xFF).toByte() }
+        val expectedSha = SyncCrypto.toHexLower(MessageDigest.getInstance("SHA-256").digest(payload))
+
+        val srcFile = File(dir, "source.bin").apply { writeBytes(payload) }
+        val fp = FileInputStream(srcFile).use { fis -> FileStreamCodec.computeFileFingerprint(fis.channel, payload.size.toLong()) }
+        val resumeKey = FileStreamCodec.computeResumeKey("win-1", "sample.bin", payload.size.toLong(), chunkSize, fp)
+        val meta = FileStreamMeta(
+            transferId = "tx-1",
+            senderId = "win-1",
+            senderName = "OfficePC",
+            ts = 1_700_000_000_000L,
+            fileName = "sample.bin",
+            mime = "application/octet-stream",
+            totalBytes = payload.size.toLong(),
+            chunkSize = chunkSize,
+            totalChunks = 3L,
+            fileFingerprint = fp
+        )
+
+        // Attempt 1: write 2 complete chunks + 1000 extra trailing bytes, save progress at 2 chunks
+        val firstSink = store.openResumableIncomingSink("tx-1", resumeKey, meta)
+        assertEquals(0L, firstSink.resumeChunks)
+        firstSink.writeChunk(payload.copyOfRange(0, chunkSize))
+        firstSink.writeChunk(payload.copyOfRange(chunkSize, chunkSize * 2))
+        firstSink.writeChunk(payload.copyOfRange(chunkSize * 2, chunkSize * 2 + 1000))
+        firstSink.suspendForResume(completedChunks = 2L, uiEventId = "ui-1")
+
+        assertTrue(store.hasValidResumePart(resumeKey))
+        assertEquals(2L, store.readResumeMetadata(resumeKey)?.receivedChunks)
+
+        // Attempt 2: reopen aligns to 2 whole chunks, pre-hashes prefix, appends final chunk, and commits
+        val resumedSink = store.openResumableIncomingSink("tx-2", resumeKey, meta)
+        assertEquals(2L, resumedSink.resumeChunks)
+        assertEquals("ui-1", resumedSink.existingUiEventId)
+        assertEquals(chunkSize * 2L, resumedSink.initialBytes)
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        resumedSink.preHashPrefix(digest)
+        val tail = payload.copyOfRange(chunkSize * 2, payload.size)
+        digest.update(tail)
+        resumedSink.writeChunk(tail)
+
+        assertEquals(expectedSha, SyncCrypto.toHexLower(digest.digest()))
+        val (finalName, finalUri) = resumedSink.commit()
+        assertEquals("sample.bin", finalName)
+        assertTrue(finalUri.startsWith("file:"))
+        assertArrayEquals(payload, File(java.net.URI(finalUri)).readBytes())
+        assertFalse(store.hasValidResumePart(resumeKey))
+
+        // Expired (> 24h) partial file is cleaned up on next cold start
+        val partsDir = File(dir, FileTransferStore.PARTS_DIR_NAME).apply { mkdirs() }
+        val expiredKey = "deadbeefdeadbeefdeadbeefdeadbeef"
+        val expiredPart = File(partsDir, ".$expiredKey.clipsync.part").apply { writeBytes(ByteArray(chunkSize)) }
+        val expiredMetaFile = File(partsDir, ".$expiredKey.clipsync.resume.json")
+        expiredMetaFile.writeText(
+            ProtocolJson.json.encodeToString(
+                IncomingResumeMetadata(
+                    resumeKey = expiredKey,
+                    senderId = "win-1",
+                    senderName = "OfficePC",
+                    fileName = "expired.bin",
+                    mime = "application/octet-stream",
+                    totalBytes = payload.size.toLong(),
+                    chunkSize = chunkSize,
+                    totalChunks = 3L,
+                    fileFingerprint = fp,
+                    receivedChunks = 1L,
+                    uiEventId = "ui-exp",
+                    updatedAtMs = System.currentTimeMillis() - ProtocolConstants.FILE_RESUME_PART_TTL_MS - 60_000L
+                )
+            ),
+            Charsets.UTF_8
+        )
+
+        val reloaded = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        assertFalse(expiredPart.exists())
+        assertFalse(expiredMetaFile.exists())
+        assertNull(reloaded.readResumeMetadata(expiredKey))
+    }
+
+    @Test
+    fun pausedItems_areProtectedFromClearAndDeleteAndValidatedOnColdStart() = withTempDir { dir ->
+        val fallbackDir = File(dir, "received_files")
+        val recordsFile = File(dir, FileTransferStore.RECORDS_FILE_NAME)
+        val store = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+
+        // Create a valid partial file on disk for the paused incoming item
+        val chunkSize = ProtocolConstants.FILE_STREAM_CHUNK_SIZE_BYTES
+        val resumeKey = "11223344556677889900aabbccddeeff"
+        val meta = FileStreamMeta("tx-p", "win-1", "OfficePC", 1L, "paused.zip", "application/zip", chunkSize * 2L, chunkSize, 2L, "fp-1")
+        val sink = store.openResumableIncomingSink("tx-p", resumeKey, meta)
+        sink.writeChunk(ByteArray(chunkSize))
+        sink.suspendForResume(completedChunks = 1L, uiEventId = "paused-1")
+
+        store.add(
+            sampleItem("paused-1", isIncoming = true, isInProgress = true, status = "接收中 50%", localUri = "")
+                .copy(byteSize = chunkSize * 2L, resumeKey = resumeKey, senderDeviceId = "win-1")
+        )
+        store.markPaused("paused-1", "已暂停 (50%)", "局域网", canResume = true, transferredBytes = chunkSize.toLong())
+        store.add(sampleItem("done-1", isIncoming = true, isInProgress = false))
+
+        // Paused item cannot be deleted or cleared
+        assertFalse(store.deleteRecord("paused-1").removedRecord)
+        val clearRes = store.clearFinishedWithResult(deleteLocalFiles = false)
+        assertEquals(1, clearRes.removedRecordCount)
+        assertEquals(listOf("paused-1"), store.items.value.map { it.eventId })
+
+        // Cold start keeps paused item resumable while valid .part exists
+        val reloaded1 = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        val kept = reloaded1.getByEventId("paused-1")
+        assertNotNull(kept)
+        assertTrue(kept!!.isPaused)
+        assertTrue(kept.canResume)
+
+        // If .part is deleted externally, next cold start degrades paused item to non-resumable error
+        reloaded1.deleteResumeArtifacts(resumeKey)
+        val reloaded2 = FileTransferStore(context = null, fallbackDir = fallbackDir, recordsFile = recordsFile)
+        val degraded = reloaded2.getByEventId("paused-1")
+        assertNotNull(degraded)
+        assertFalse(degraded!!.isPaused)
+        assertTrue(degraded.isError)
+        assertFalse(degraded.canResume)
     }
 }

@@ -10,6 +10,8 @@ import com.clipsync.app.data.HistoryStore
 import com.clipsync.app.data.SyncHistoryItem
 import com.clipsync.app.protocol.BinaryChunkCodec
 import com.clipsync.app.protocol.ChunkReassembler
+import com.clipsync.app.protocol.FileAckMessage
+import com.clipsync.app.protocol.FileCancelMessage
 import com.clipsync.app.protocol.FileChunkHeader
 import com.clipsync.app.protocol.FileDoneMessage
 import com.clipsync.app.protocol.FileOfferMessage
@@ -41,6 +43,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.FileInputStream
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -892,6 +895,62 @@ class ProtocolVectorsTest {
         // Legacy PeerInfo without capabilities
         val legacyPeer = ProtocolJson.decode<PeerInfo>("""{"deviceId":"old-1","deviceName":"OldPhone","platform":"android"}""")
         assertFalse(legacyPeer.supportsCapability(ProtocolConstants.CAPABILITY_P2P_V1))
+    }
+
+    @Test
+    fun fileResumeFingerprintAndWireCompat_matchCrossPlatformVectors() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "clipsync-fp-test-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val smallFile = File(tempDir, "small.bin")
+            val small = ByteArray(100_000) { i -> ((i * 31 + 17) and 0xFF).toByte() }
+            smallFile.writeBytes(small)
+            val smallFp = FileInputStream(smallFile).use { fis ->
+                FileStreamCodec.computeFileFingerprint(fis.channel, small.size.toLong())
+            }
+            assertEquals("fbafec83259d936ed81433ea7a9cd5d16a59f43274af461da5f6c2f1943186af", smallFp)
+
+            val largeFile = File(tempDir, "large.bin")
+            val large = ByteArray(600_000) { i -> ((i * 131 + 7) and 0xFF).toByte() }
+            largeFile.writeBytes(large)
+            val largeFp = FileInputStream(largeFile).use { fis ->
+                FileStreamCodec.computeFileFingerprint(fis.channel, large.size.toLong())
+            }
+            assertEquals("f02bb90072fdfdabc529bfa29506f59d211a0f6d996fef48a00b69dc02af2032", largeFp)
+
+            val resumeKey = FileStreamCodec.computeResumeKey("win-dev-01", "archive.zip", 600_000L, 262_144, largeFp)
+            assertEquals("dc2bfe928805d9ae150c4891b32a9f99", resumeKey)
+
+            // Legacy JSON without optional resume/pause fields must decode cleanly
+            val legacyMeta = ProtocolJson.decode<FileStreamMeta>(
+                """{"transferId":"t1","senderId":"s1","senderName":"PC","ts":1,"fileName":"a.bin","mime":"application/octet-stream","totalBytes":10,"chunkSize":262144,"totalChunks":1}"""
+            )
+            assertNull(legacyMeta.fileFingerprint)
+
+            val legacyAck = ProtocolJson.decode<FileAckMessage>(
+                """{"t":"file_ack","transferId":"t1","senderId":"s1","receiverId":"r1","ackedChunk":3,"accepted":true,"completed":false}"""
+            )
+            assertFalse(legacyAck.resumeRequest)
+
+            val legacyCancel = ProtocolJson.decode<FileCancelMessage>(
+                """{"t":"file_cancel","transferId":"t1","senderId":"s1","actorId":"r1","reason":"cancelled"}"""
+            )
+            assertFalse(legacyCancel.pause)
+
+            // New pause & resumeRequest fields round-trip cleanly
+            val pauseJson = ProtocolJson.encode(
+                FileCancelMessage(transferId = "t1", senderId = "s1", actorId = "r1", targetDeviceId = "s1", reason = "paused", pause = true)
+            )
+            assertTrue(ProtocolJson.decode<FileCancelMessage>(pauseJson).pause)
+
+            val resumeReqJson = ProtocolJson.encode(
+                FileAckMessage(transferId = "t1", senderId = "s1", receiverId = "r1", ackedChunk = 5L, accepted = true, completed = false, reason = resumeKey, resumeRequest = true)
+            )
+            val decodedReq = ProtocolJson.decode<FileAckMessage>(resumeReqJson)
+            assertTrue(decodedReq.resumeRequest)
+            assertEquals(resumeKey, decodedReq.reason)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     private fun findVectorFile(): File {

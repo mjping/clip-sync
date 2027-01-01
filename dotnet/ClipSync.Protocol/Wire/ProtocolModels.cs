@@ -323,7 +323,8 @@ public sealed record FileStreamMeta(
     string Mime,
     long TotalBytes,
     int ChunkSize,
-    long TotalChunks);
+    long TotalChunks,
+    string? FileFingerprint = null);
 
 public sealed record FileStreamFinal(
     string TransferId,
@@ -366,7 +367,8 @@ public sealed record FileAckMessage(
     long AckedChunk,
     bool Accepted = true,
     bool Completed = false,
-    string? Reason = null)
+    string? Reason = null,
+    bool ResumeRequest = false)
 {
     public static FileAckMessage Create(
         string transferId,
@@ -375,8 +377,9 @@ public sealed record FileAckMessage(
         long ackedChunk,
         bool accepted = true,
         bool completed = false,
-        string? reason = null) =>
-        new("file_ack", transferId, senderId, receiverId, ackedChunk, accepted, completed, reason);
+        string? reason = null,
+        bool resumeRequest = false) =>
+        new("file_ack", transferId, senderId, receiverId, ackedChunk, accepted, completed, reason, resumeRequest);
 }
 
 public sealed record FileDoneMessage(
@@ -402,15 +405,17 @@ public sealed record FileCancelMessage(
     string SenderId,
     string ActorId,
     string? TargetDeviceId = null,
-    string? Reason = null)
+    string? Reason = null,
+    bool Pause = false)
 {
     public static FileCancelMessage Create(
         string transferId,
         string senderId,
         string actorId,
         string? targetDeviceId = null,
-        string? reason = null) =>
-        new("file_cancel", transferId, senderId, actorId, targetDeviceId, reason);
+        string? reason = null,
+        bool pause = false) =>
+        new("file_cancel", transferId, senderId, actorId, targetDeviceId, reason, pause);
 }
 
 /// <summary>

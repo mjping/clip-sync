@@ -1015,6 +1015,85 @@ public class ProtocolTests
         Assert.Null(allFailSelector.GetCached(candidates));
     }
 
+    [Fact]
+    public void FileResumeFingerprintAndWireCompat_MatchCrossPlatformVectors()
+    {
+        var small = new byte[100_000];
+        for (var i = 0; i < small.Length; i++) small[i] = (byte)((i * 31 + 17) & 0xFF);
+        using var smallMs = new MemoryStream(small);
+        var smallFp = FileStreamCodec.ComputeFileFingerprint(smallMs, small.Length);
+        Assert.Equal("fbafec83259d936ed81433ea7a9cd5d16a59f43274af461da5f6c2f1943186af", smallFp);
+
+        var large = new byte[600_000];
+        for (var i = 0; i < large.Length; i++) large[i] = (byte)((i * 131 + 7) & 0xFF);
+        using var largeMs = new MemoryStream(large);
+        var largeFp = FileStreamCodec.ComputeFileFingerprint(largeMs, large.Length);
+        Assert.Equal("f02bb90072fdfdabc529bfa29506f59d211a0f6d996fef48a00b69dc02af2032", largeFp);
+
+        var resumeKey = FileStreamCodec.ComputeResumeKey("win-dev-01", "archive.zip", 600_000L, 262_144, largeFp);
+        Assert.Equal("dc2bfe928805d9ae150c4891b32a9f99", resumeKey);
+
+        // Legacy wire messages without new optional fields deserialize cleanly
+        var legacyMeta = ControlMessageParser.Deserialize<FileStreamMeta>(
+            """{"transferId":"t1","senderId":"s1","senderName":"PC","ts":1,"fileName":"a.bin","mime":"application/octet-stream","totalBytes":10,"chunkSize":262144,"totalChunks":1}""");
+        Assert.Null(legacyMeta.FileFingerprint);
+
+        var legacyAck = ControlMessageParser.Deserialize<FileAckMessage>(
+            """{"t":"file_ack","transferId":"t1","senderId":"s1","receiverId":"r1","ackedChunk":3,"accepted":true,"completed":false}""");
+        Assert.False(legacyAck.ResumeRequest);
+
+        var legacyCancel = ControlMessageParser.Deserialize<FileCancelMessage>(
+            """{"t":"file_cancel","transferId":"t1","senderId":"s1","actorId":"r1","reason":"cancelled"}""");
+        Assert.False(legacyCancel.Pause);
+
+        // New pause & resumeRequest fields round-trip cleanly
+        var pauseJson = ControlMessageParser.Serialize(FileCancelMessage.Create("t1", "s1", "r1", "s1", "paused", pause: true));
+        var parsedPause = ControlMessageParser.Deserialize<FileCancelMessage>(pauseJson);
+        Assert.True(parsedPause.Pause);
+
+        var resumeReqJson = ControlMessageParser.Serialize(FileAckMessage.Create("t1", "s1", "r1", 5, accepted: true, completed: false, reason: resumeKey, resumeRequest: true));
+        var parsedResumeReq = ControlMessageParser.Deserialize<FileAckMessage>(resumeReqJson);
+        Assert.True(parsedResumeReq.ResumeRequest);
+        Assert.Equal(resumeKey, parsedResumeReq.Reason);
+
+        // Encrypted FileStreamMeta with fileFingerprint + fresh-nonce resumed chunk stream round-trip
+        var keys = SyncCrypto.DeriveKeys("clipsync-resume-e2e-test-key");
+        var chunkSize = ProtocolConstants.FileStreamChunkSizeBytes;
+        var totalChunks = (large.Length + chunkSize - 1L) / chunkSize;
+        var expectedSha = Convert.ToHexString(SHA256.HashData(large)).ToLowerInvariant();
+
+        // Attempt 1 delivers chunks 0 and 1 with wireId1/nonce1
+        var nonce1 = SyncCrypto.GenerateStreamBaseNonce();
+        var meta1 = new FileStreamMeta("wire-1", "win-dev-01", "PC", 1_700_000_000_000L, "archive.zip", "application/zip", large.Length, chunkSize, totalChunks, largeFp);
+        var offer1 = FileOfferMessage.Create("wire-1", "win-dev-01", 1_700_000_000_000L, large.Length, chunkSize, totalChunks,
+            Convert.ToBase64String(nonce1), Convert.ToBase64String(SyncCrypto.EncryptFileMeta(keys, nonce1, meta1)));
+        var decMeta1 = SyncCrypto.DecryptFileMeta(keys, offer1);
+        Assert.Equal(largeFp, decMeta1.FileFingerprint);
+
+        using var partialDisk = new MemoryStream();
+        for (long idx = 0; idx < 2; idx++)
+        {
+            var slice = large.AsSpan((int)(idx * chunkSize), chunkSize);
+            var ct = SyncCrypto.EncryptFileChunk(keys, nonce1, "wire-1", "win-dev-01", idx, isFinal: false, slice);
+            var pt = SyncCrypto.DecryptFileChunk(keys, nonce1, "wire-1", "win-dev-01", idx, isFinal: false, ct);
+            partialDisk.Write(pt);
+        }
+
+        // Attempt 2 resumes from chunk 2 with brand-new wireId2/nonce2 and verifies full SHA-256 over prefix + resumed tail
+        var nonce2 = SyncCrypto.GenerateStreamBaseNonce();
+        Assert.NotEqual(nonce1, nonce2);
+        var tailOffset = (int)(2 * chunkSize);
+        var tailLen = large.Length - tailOffset;
+        var ctTail = SyncCrypto.EncryptFileChunk(keys, nonce2, "wire-2", "win-dev-01", 2, isFinal: true, large.AsSpan(tailOffset, tailLen));
+        var ptTail = SyncCrypto.DecryptFileChunk(keys, nonce2, "wire-2", "win-dev-01", 2, isFinal: true, ctTail);
+        partialDisk.Write(ptTail);
+
+        var finalBytes = partialDisk.ToArray();
+        Assert.Equal(large, finalBytes);
+        var actualSha = Convert.ToHexString(SHA256.HashData(finalBytes)).ToLowerInvariant();
+        Assert.Equal(expectedSha, actualSha);
+    }
+
     private static string FindRepoFile(string relativePath)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

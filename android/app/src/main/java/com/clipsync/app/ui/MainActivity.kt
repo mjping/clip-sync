@@ -386,6 +386,18 @@ class MainActivity : AppCompatActivity() {
 
         fileAdapter = FileTransferAdapter(
             onClick = { item -> openTransferredFile(item) },
+            onPause = { item ->
+                app.syncEngine.pauseFileTransfer(item.eventId)
+                Toast.makeText(this, "正在暂停传输 ${item.fileName}...", Toast.LENGTH_SHORT).show()
+            },
+            onResume = { item ->
+                lifecycleScope.launch {
+                    val err = app.syncEngine.resumeFileTransfer(item)
+                    if (!err.isNullOrBlank() && !isFinishing && !isDestroyed) {
+                        Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
             onCancel = { item ->
                 app.syncEngine.cancelFileTransfer(item.eventId)
                 Toast.makeText(this, "正在取消传输 ${item.fileName}...", Toast.LENGTH_SHORT).show()
@@ -532,7 +544,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDeleteFileTransferSheet(item: FileTransferItem) {
-        if (item.isInProgress) return
+        if (item.isInProgress || item.isPaused) return
         lifecycleScope.launch {
             val canDeleteLocal = withContext(Dispatchers.IO) {
                 app.fileTransferStore.canDeleteLocalFile(item)
@@ -588,9 +600,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun performDeleteFileTransferItem(item: FileTransferItem, deleteLocalFile: Boolean) {
-        if (item.isInProgress) return
+        if (item.isInProgress || item.isPaused) return
         lifecycleScope.launch {
             val res = withContext(Dispatchers.IO) {
+                app.syncEngine.deletePartialForFileTransfer(item.resumeKey, item.eventId)
                 app.fileTransferStore.deleteRecord(item.eventId, deleteLocalFile)
             }
             if (!res.removedRecord) return@launch
@@ -792,11 +805,11 @@ class MainActivity : AppCompatActivity() {
     private fun attachFileTransferSwipeToDelete() {
         attachLeftSwipeDelete(
             recyclerView = binding.rvFiles,
-            canSwipe = { pos -> fileAdapter.getItemAt(pos)?.isInProgress == false }
+            canSwipe = { pos -> fileAdapter.getItemAt(pos)?.let { !it.isInProgress && !it.isPaused } == true }
         ) { pos ->
             val item = fileAdapter.getItemAt(pos)
             if (pos != RecyclerView.NO_POSITION) fileAdapter.notifyItemChanged(pos)
-            if (item == null || item.isInProgress) return@attachLeftSwipeDelete
+            if (item == null || item.isInProgress || item.isPaused) return@attachLeftSwipeDelete
             showDeleteFileTransferSheet(item)
         }
     }
@@ -856,24 +869,24 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnClearFiles.setOnClickListener {
             lifecycleScope.launch {
-                val (finishedCount, inProgressCount, deletableReceivedCount) = withContext(Dispatchers.IO) {
+                val (finishedCount, activeOrPausedCount, deletableReceivedCount) = withContext(Dispatchers.IO) {
                     val items = app.fileTransferStore.items.value
-                    val inProg = items.count { it.isInProgress }
-                    val finished = items.size - inProg
+                    val active = items.count { it.isInProgress || it.isPaused }
+                    val finished = items.size - active
                     val deletable = if (finished > 0) app.fileTransferStore.countDeletableFinishedReceivedFiles() else 0
-                    Triple(finished, inProg, deletable)
+                    Triple(finished, active, deletable)
                 }
                 if (isFinishing || isDestroyed) return@launch
                 if (finishedCount <= 0) {
-                    val msg = if (inProgressCount > 0) {
-                        "当前暂无可清空的已完成记录（进行中的传输不受影响）"
+                    val msg = if (activeOrPausedCount > 0) {
+                        "当前暂无可清空的已完成记录（进行中或已暂停的传输不受影响）"
                     } else {
                         "文件传输记录已经是空的"
                     }
                     Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                     return@launch
                 }
-                showClearFilesBottomSheet(finishedCount, inProgressCount, deletableReceivedCount)
+                showClearFilesBottomSheet(finishedCount, activeOrPausedCount, deletableReceivedCount)
             }
         }
 
@@ -1760,7 +1773,7 @@ class MainActivity : AppCompatActivity() {
         val dialog = createCeramicBottomSheet(sheetBinding.root)
 
         sheetBinding.tvClearFilesSubtitle.text = if (inProgressCount > 0) {
-            "将清空本机 $finishedCount 条已完成记录（保留 $inProgressCount 个传输中任务）"
+            "将清空本机 $finishedCount 条已完成记录（保留 $inProgressCount 个进行中/已暂停任务）"
         } else {
             "将清空本机 $finishedCount 条已完成的文件传输记录"
         }
@@ -1785,6 +1798,12 @@ class MainActivity : AppCompatActivity() {
             dialog.dismiss()
             lifecycleScope.launch {
                 val res = withContext(Dispatchers.IO) {
+                    val toClear = app.fileTransferStore.items.value.filter { !it.isInProgress && !it.isPaused }
+                    for (item in toClear) {
+                        if (item.canResume || !item.resumeKey.isNullOrBlank()) {
+                            app.syncEngine.deletePartialForFileTransfer(item.resumeKey, item.eventId)
+                        }
+                    }
                     app.fileTransferStore.clearFinishedWithResult(deleteLocalFiles)
                 }
                 if (isFinishing || isDestroyed) return@launch
